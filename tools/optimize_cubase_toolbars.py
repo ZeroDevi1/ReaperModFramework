@@ -51,36 +51,46 @@ def replace_ini_section(text: str, section_name: str, new_body_lines: list[str])
 
 
 def build_main_toolbar_1() -> list[str]:
-    # 彻底移除 1/2/3/4/5 鼠标模式切换与 Cakewalk 光标跟随冗余按钮，保留纯正 Cubase 布局
+    # 1:1 复刻 Cubase Pro 主界面顶栏分区（撤销/重做 | 全局 M/S/R/W/A | 编辑操作 | 网格吸附/量化/走带 | 作曲核心 | 最右 4 区窗口布局开关）
     entries: list[tuple[str | None, str, int | None]] = [
+        # 1. 撤销 / 重做
         ("toolbar_cubase_39.png", "40029 撤销", None),
         ("toolbar_cubase_38.png", "40030 重做", None),
         (None, "-1", None),
-        ("toolbar_cubase_27.png", "50124 媒体资源管理器", None),
-        ("toolbar_cubase_26.png", "40078 调音台", None),
-        ("toolbar_cubase_24.png", "41882 监听 FX 链", None),
+        # 2. Cubase 全局状态区：M / S / R / W / A（全部取消静音/独奏 + 自动化读/写/旁通）
+        ("toolbar_mute_none_unmute.png", "40339 M 取消全部静音", None),
+        ("toolbar_solo_none_unsolo.png", "40340 S 取消全部独奏", None),
+        ("toolbar_cubase_51.png", "40086 R 全局自动化读取", None),
+        ("toolbar_cubase_58.png", "40090 W 全局自动化写入", None),
+        ("toolbar_cubase_62.png", "40908 A 旁通全部自动化", 5),
         (None, "-1", None),
-        ("toolbar_cubase_54.png", "40088 Trim", None),
-        ("toolbar_cubase_51.png", "40086 Read", None),
-        ("toolbar_cubase_58.png", "40090 Write", None),
-        ("toolbar_cubase_62.png", "40908 旁通全部自动化", 5),
-        (None, "-1", None),
+        # 3. 精简核心编辑操作（剔除冗余 1~5 模式切换）
         ("toolbar_cubase_41.png", "40012 分割对象", None),
         ("toolbar_cubase_14.png", "40362 粘合对象", None),
-        ("toolbar_cubase_59.png", "40697 删除对象/轨道/包络点", None),
-        ("toolbar_cubase_19.png", "40183 静音对象/轨道", None),
-        ("toolbar_cubase_32.png", "40281 独奏轨道", None),
+        ("toolbar_cubase_59.png", "40697 删除选中对象/包络点", None),
+        ("toolbar_cubase_19.png", "40183 静音选中对象", None),
         ("toolbar_cubase_57.png", "_RSfe1bf0553d60e2f504fd56d950deb851eeb1d084 调色板", None),
         (None, "-1", None),
-        ("toolbar_cubase_36.png", "_RSd680f5d2fe9b07b82c33846b31285f5de783b41d 滚动视图", None),
-        ("toolbar_marker_list.png", "_RSc1e895d871e15b931a1dac795d7d8f82129861f0 标记/区域", None),
-        ("toolbar_cubase_15.png", "_RS0cb3efd98a7774d07c59590428d364fbd9ae171e 工程网格", None),
-        ("toolbar_time_selection_loop_play.png", "40621 循环时间选区", None),
-        ("toolbar_cpu_properties_performance.png", "40240 性能监测", None),
+        # 4. Cubase 网格、磁力吸附、节拍器与走带控制区
+        ("toolbar_v3_snap_off.png", "1157 磁力吸附开关", None),
+        ("toolbar_cubase_15.png", "_RS0cb3efd98a7774d07c59590428d364fbd9ae171e 网格精度", None),
+        ("toolbar_audio_waveform_metronome.png", "40364 节拍器开关", None),
+        ("toolbar_time_selection_loop_play.png", "40621 循环播放", None),
+        ("toolbar_cubase_36.png", "40036 播放自动滚屏", None),
+        ("toolbar_marker_list.png", "40326 标记/区域管理器", None),
         (None, "-1", None),
+        # 5. RMF 作曲核心快捷区
         ("toolbar_cubase_50.png", "_RMF_INST_TOGGLE_MAIN 智能开关音源 (I)", None),
-        ("text", "_RMF_CT_OPEN_WORKBENCH 和弦", None),
+        ("text", "_RMF_CT_OPEN_WORKBENCH ♪和弦轨", None),
         ("toolbar_cubase_21.png", "40345 发送 Note-Off", None),
+        (None, "-1", None),
+        # 6. Cubase 最右「窗口布局区」开关（左区轨道管理 / 下区调音台 / 右区媒体库 / 停靠区总开关 / 控制室监听 / 性能监测）
+        ("toolbar_window_tab_docker_left.png", "40906 左区：轨道管理器", None),
+        ("toolbar_window_tab_docker_bottom.png", "40078 下区：调音台 (Mixer)", None),
+        ("toolbar_window_tab_docker_right.png", "50124 右区：媒体与音色库", None),
+        ("toolbar_window_tab_docker_show.png", "40279 窗口布局：切换停靠区", None),
+        ("toolbar_cubase_24.png", "41882 控制室：监听 FX 链", None),
+        ("toolbar_cpu_properties_performance.png", "40240 性能监测", None),
     ]
 
     lines = ["default=2bcb4157b56ed885"]
@@ -97,21 +107,32 @@ def build_main_toolbar_1() -> list[str]:
 
 
 def build_midi_toolbar_1() -> list[str]:
-    # 彻底移除 1/2/3/4 鼠标模式切换与重复冗余 CC 图标，接入 RMF 智能音源开关与音阶调式选择
+    # 1:1 复刻 Cubase 钢琴卷帘顶栏（撤销/重做 | 原生包络曲线工具 1~8 自动高亮 | 吸附/网格/量化/步进 | 音源/调式/轨道列表布局开关）
     entries: list[tuple[str | None, str]] = [
-        ("toolbar_midi_tracksel_off.png", "40818 轨道列表"),
-        ("toolbar_cubase_12.png", "_RS7d3c_d6c38dbd105c274d45496ee1b56d77777e720178 事件过滤"),
+        # 1. 撤销 / 重做
+        ("toolbar_cubase_39.png", "40013 撤销"),
+        ("toolbar_cubase_38.png", "40014 重做"),
+        (None, "-1"),
+        # 2. Cubase 钢琴卷帘包络工具条（支持激活高亮，与快捷键 1~8 联动）
+        ("text", "_RMF_PRE_MIDI_TOOL_SELECT ↖选择"),
+        ("toolbar_tool_pencil_draw.png", "_RMF_PRE_MIDI_TOOL_PENCIL 画笔(2)"),
+        ("toolbar_shape_linear.png", "_RMF_PRE_MIDI_TOOL_LINE 直线(3)"),
+        ("text", "_RMF_PRE_MIDI_TOOL_PARABOLA ⌒抛物线"),
+        ("text", "_RMF_PRE_MIDI_TOOL_SINE ∿正弦"),
+        ("toolbar_tool_erase_delete_remove.png", "_RMF_PRE_MIDI_TOOL_ERASE 擦除(8)"),
+        (None, "-1"),
+        # 3. 磁力吸附 / 网格 / 量化 / 步进输入 / CC跟随音符
+        ("toolbar_snap_off.png", "1014 磁力吸附到网格"),
+        ("toolbar_cubase_15.png", "_RS7d3c_e8fa520f41e41b79c248c4e4aad6737352bf3ac7 网格精度"),
         ("toolbar_quant_off.png", "_RS7d3c_01c1c9578170bbbfa4bbfd772e5eb5f701269f88 量化"),
-        ("toolbar_cubase_15.png", "_RS7d3c_e8fa520f41e41b79c248c4e4aad6737352bf3ac7 网格"),
-        ("toolbar_snap_off.png", "1014 吸附到网格"),
         ("toolbar_cubase_34.png", "40481 步进输入"),
+        ("toolbar_cubase_event_follow.png", "40472 CC 选择跟随音符"),
         (None, "-1"),
-        ("toolbar_cubase_event_follow.png", "40472 CC 选择跟随音符选择"),
-        ("toolbar_midi_lengthen_note_grid_unit.png", "_RS7d3c_6081f5fd023a2b0f6cef421dd7e4a4408b6bcd6d 音符长度"),
-        ("toolbar_track_next.png", "_RS7d3c_a98052b6700e9b9eb40e64c4467bb40cfc64ea65 MIDI 对象列表"),
-        (None, "-1"),
+        # 4. 作曲核心 & 窗口布局区开关（音源 / 调式 / 轨道列表 / 事件过滤 / Note-Off）
         ("toolbar_cubase_50.png", "_RMF_INST_TOGGLE_MIDI 智能开关音源 (I)"),
-        ("text", "_RMF_SA_MIDI_PICK_SCALE 调式"),
+        ("text", "_RMF_SA_MIDI_PICK_SCALE ♯调式"),
+        ("toolbar_window_tab_docker_left.png", "40818 轨道列表（多轨可见）"),
+        ("toolbar_cubase_12.png", "_RS7d3c_d6c38dbd105c274d45496ee1b56d77777e720178 事件过滤"),
         ("toolbar_cubase_21.png", "40435 发送 Note-Off"),
     ]
 

@@ -1098,18 +1098,18 @@ void ShowQuickScalePickerMenu() {
                     static_cast<UINT_PTR>(300 + d), degNames[d]);
     }
 
-    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(pcSub), L"选择主音 (Root)");
-    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(scaleSub), L"选择音阶 / 调式 (Scale)");
-    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(degSub), L"琴键音级标注样式");
+    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(pcSub), L"♪  选择主音 (Root)");
+    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(scaleSub), L"♯  选择音阶 / 调式 (Scale)");
+    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(degSub), L"≡  琴键音级标注样式");
     AppendMenuW(rootMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(rootMenu, MF_STRING | (st.mode == ScaleFollowMode::FollowChordTrack ? MF_CHECKED : 0),
-                401, L"自动跟随和弦轨 (Follow Chord Track)");
+                401, L"⇄  自动跟随和弦轨 (Follow Chord Track)");
     AppendMenuW(rootMenu, MF_STRING | (st.enabled ? MF_CHECKED : 0),
-                402, L"启用钢琴卷帘音阶引导");
+                402, L"◎  启用钢琴卷帘音阶引导");
     AppendMenuW(rootMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(rootMenu, MF_STRING, 403, L"将选中音符吸附到当前音阶");
-    AppendMenuW(rootMenu, MF_STRING, 404, L"选中所有调外音符");
-    AppendMenuW(rootMenu, MF_STRING, 405, L"打开 5 标签和弦与色彩和声工作台...");
+    AppendMenuW(rootMenu, MF_STRING, 403, L"⊞  将选中音符吸附到当前音阶");
+    AppendMenuW(rootMenu, MF_STRING, 404, L"⌖  选中所有调外音符");
+    AppendMenuW(rootMenu, MF_STRING, 405, L"♫  打开 5 标签和弦与色彩和声工作台...");
 
     POINT pt = {};
     GetCursorPos(&pt);
@@ -1177,7 +1177,7 @@ void ShowQuickScalePickerMenu() {
 
 void OnLightweightTimerTick() {
     const ULONGLONG now = GetTickCount64();
-    if (now - g_lastTickMs < 500) return;
+    if (g_lastTickMs != 0 && now - g_lastTickMs < 500) return;
     g_lastTickMs = now;
 
     if (!g_hooksInstalled.load(std::memory_order_acquire) &&
@@ -1210,7 +1210,8 @@ public:
             PublishPackedRenderStateLocked();
         }
 
-        const bool hookedNow = TryInstallNativeHooks();
+        // 延迟 AOB 扫描到首帧定时器回调，避免阻塞 REAPER 启动界面
+        const bool hookedNow = false;
 
         auto registerBoth = [&](const std::string& idMain,
                                 const std::string& idMidi,
@@ -1235,7 +1236,7 @@ public:
                 StateStore::SetBool("mod_scale_assistant_enabled", next, true);
                 StateStore::NotifyListeners();
             },
-            "启用钢琴卷帘音阶引导",
+            "◎  启用钢琴卷帘音阶引导",
             []() -> int {
                 return LoadPackedRenderState().enabled ? 1 : 0;
             });
@@ -1249,7 +1250,7 @@ public:
                 StateStore::SetBool("sa_free_input_mode", next, true);
                 StateStore::NotifyListeners();
             },
-            "仅视觉引导（允许自由输入调外音）",
+            "✎  仅视觉引导（允许自由输入调外音）",
             []() -> int {
                 return LoadPackedRenderState().freeInputMode ? 1 : 0;
             });
@@ -1259,7 +1260,7 @@ public:
             "RMF_SA_MIDI_PICK_SCALE",
             "RMF：音阶助理 - 弹出快速调性 / 音阶选择器",
             []() { ShowQuickScalePickerMenu(); },
-            "选择主音与音阶调性...");
+            "♯  选择主音与音阶调性...");
 
         registerBoth(
             "RMF_SA_CYCLE_MODE",
@@ -1276,7 +1277,7 @@ public:
                 SaveProjectScaleState();
                 RepaintAllMidiEditors();
             },
-            "切换 独立锁定 / 跟随和弦轨");
+            "⇄  切换 独立锁定 / 跟随和弦轨");
 
         registerBoth(
             "RMF_SA_CYCLE_DEGREE",
@@ -1292,21 +1293,21 @@ public:
                 SaveProjectScaleState();
                 RepaintAllMidiEditors();
             },
-            "切换琴键音级标注样式");
+            "≡  切换琴键音级标注样式");
 
         registerBoth(
             "RMF_SA_SNAP_SELECTED",
             "RMF_SA_MIDI_SNAP_SELECTED",
             "RMF：音阶助理 - 将选中 MIDI 音符吸附到当前音阶",
             []() { SnapSelectedNotesToCurrentScale(); },
-            "将选中音符吸附到当前音阶");
+            "⊞  将选中音符吸附到当前音阶");
 
         registerBoth(
             "RMF_SA_SELECT_OUT",
             "RMF_SA_MIDI_SELECT_OUT",
             "RMF：音阶助理 - 选中所有调外 MIDI 音符",
             []() { SelectOutOfScaleNotes(); },
-            "选中所有调外音符");
+            "⌖  选中所有调外音符");
 
         chordEventToken_ = EventBus::Subscribe("chord_track.active_chord_changed", [](const EventPayload& ev) {
             bool changed = false;

@@ -505,7 +505,7 @@ public:
                         ProcessDialogFit(target, true);
                     }
                 },
-                "适配当前弹窗所有列宽",
+                "⊞  适配当前弹窗所有列宽",
                 "弹窗表格列宽优化",
                 0) > 0) {
             ++actions;
@@ -515,7 +515,7 @@ public:
                 "RMF_DTA_RESET_ACTIVE",
                 "RMF：重置当前弹窗已保存的列宽记忆",
                 []() { ResetSavedWidthsForActiveDialog(); },
-                "重置当前弹窗已保存列宽",
+                "↺  重置当前弹窗已保存列宽",
                 "弹窗表格列宽优化",
                 0) > 0) {
             ++actions;
@@ -529,7 +529,7 @@ public:
                     StateStore::SetBool("mod_dialog_table_autofit_enabled", next, true);
                     StateStore::NotifyListeners();
                 },
-                "打开弹窗时自动适配列宽",
+                "◎  打开弹窗时自动适配列宽",
                 "弹窗表格列宽优化",
                 0,
                 []() -> int { return g_modEnabled.load(std::memory_order_acquire) ? 1 : 0; }) > 0) {
@@ -544,7 +544,7 @@ public:
                     StateStore::SetBool("dta_auto_widen_dialog", next, true);
                     StateStore::NotifyListeners();
                 },
-                "自动拓宽过窄的可缩放弹窗",
+                "↔  自动拓宽过窄的可缩放弹窗",
                 "弹窗表格列宽优化",
                 0,
                 []() -> int { return g_autoWidenDialog.load(std::memory_order_acquire) ? 1 : 0; }) > 0) {

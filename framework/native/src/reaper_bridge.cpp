@@ -124,7 +124,7 @@ void OnHookCustomMenu(const char* menustr, HMENU hMenu, int flag) {
         // 初次构造 Extensions 菜单
         g_rmfSubMenu = CreatePopupMenu();
         RebuildRmfSubMenu(g_rmfSubMenu);
-        AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(g_rmfSubMenu), L"ReaperModFramework");
+        AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(g_rmfSubMenu), L"⚙  ReaperModFramework");
     } else if (flag == 1 && g_rmfSubMenu) {
         // 每次展开前刷新勾选状态与动态项
         RebuildRmfSubMenu(g_rmfSubMenu);

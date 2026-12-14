@@ -76,11 +76,15 @@ MIDI_OVERRIDES: dict[str, int] = {
     "midi_ccbut": rgb_to_colorref("#D0D6E0"),
     "midi_ccbut_text": rgb_to_colorref("#D8DEE8"),
     "midi_ccbut_arrow": rgb_to_colorref("#D8DEE8"),
-    # 时间选区与深炭黑编辑指针
+    # 时间选区与高可见度编辑/播放指针（100% 实色不透明，消除原版 50% 半透明发虚问题）
     "midi_selbg": rgb_to_colorref("#3B82F6"),
     "midi_selbg_drawmode": drawmode_normal(0.14),
     "midi_editcurs": rgb_to_colorref("#14181E"),
     "midi_endpt": rgb_to_colorref("#6B7280"),
+    "col_cursor": rgb_to_colorref("#42A8FF"),
+    "col_cursor2": rgb_to_colorref("#42A8FF"),
+    "playcursor_color": rgb_to_colorref("#FFA51F"),
+    "playcursor_drawmode": drawmode_normal(1.0),
 }
 
 

@@ -29,11 +29,13 @@
 #define REAPERAPI_WANT_GetEnvelopeScalingMode
 #define REAPERAPI_WANT_GetEnvelopeStateChunk
 #define REAPERAPI_WANT_GetFXEnvelope
+#define REAPERAPI_WANT_GetItemFromPoint
 #define REAPERAPI_WANT_GetItemStateChunk
 #define REAPERAPI_WANT_GetLastTouchedFX
 #define REAPERAPI_WANT_GetLastTouchedTrack
 #define REAPERAPI_WANT_GetMainHwnd
 #define REAPERAPI_WANT_GetMediaItemInfo_Value
+#define REAPERAPI_WANT_GetMediaItem_Track
 #define REAPERAPI_WANT_GetMediaItemTake_Item
 #define REAPERAPI_WANT_GetMediaItemTake_Track
 #define REAPERAPI_WANT_GetParentTrack
@@ -43,6 +45,7 @@
 #define REAPERAPI_WANT_GetResourcePath
 #define REAPERAPI_WANT_GetSelectedTrack
 #define REAPERAPI_WANT_GetSetEnvelopeInfo_String
+#define REAPERAPI_WANT_GetSet_ArrangeView2
 #define REAPERAPI_WANT_GetSetMediaItemInfo_String
 #define REAPERAPI_WANT_GetSetMediaTrackInfo_String
 #define REAPERAPI_WANT_GetSetProjectGrid
@@ -76,6 +79,7 @@
 #define REAPERAPI_WANT_SetEnvelopePoint
 #define REAPERAPI_WANT_SetEnvelopeStateChunk
 #define REAPERAPI_WANT_SetMediaItemInfo_Value
+#define REAPERAPI_WANT_SetMediaItemSelected
 #define REAPERAPI_WANT_SetMediaTrackInfo_Value
 #define REAPERAPI_WANT_SetProjExtState
 #define REAPERAPI_WANT_ShowMessageBox

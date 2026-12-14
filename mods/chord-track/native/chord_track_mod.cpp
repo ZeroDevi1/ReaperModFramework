@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <commctrl.h>
 #include <cstdio>
 #include <dwmapi.h>
 #include <memory>
@@ -17,6 +18,7 @@ namespace rmf::mods {
 namespace {
 
 constexpr wchar_t kChordWndClass[] = L"RMF_ChordAssistant5TabClass";
+constexpr UINT_PTR kArrangeViewSubclassId = 0x524D4643u; // 'RMFC'
 constexpr char kChordTrackTagKey[] = "P_EXT:RMF_CHORD_TRACK";
 constexpr char kChordItemDataKey[] = "P_EXT:RMF_CHORD_DATA";
 
@@ -28,6 +30,9 @@ constexpr double kPi = 3.14159265358979323846;
 enum class HitKind {
     None = 0,
     Tab,
+    PrevChordSlot,
+    NextChordSlot,
+    ToggleAutoAdvance,
     DurCycle,
     BtnCreateTrack,
     BtnDetectMidi,
@@ -58,6 +63,7 @@ struct HitZone {
 struct WorkbenchState {
     int activeTab = 4; // 0=编辑, 1=列表(24), 2=邻近雷达(26), 3=五度圈(360°), 4=色彩和声
     int durIndex = 1;  // 0=1/2小节, 1=1小节, 2=2小节, 3=4小节
+    bool autoAdvanceCursor = true; // 写入和弦后自动将播放线推进到下一位置（关闭则原地试听替换）
     int keyRoot = 0;
     bool isMinor = false;
     int complexity = 0;
@@ -158,6 +164,17 @@ WorkbenchState g_wb;
 CachedCanvas g_canvas;
 std::vector<HitZone> g_hitZones;
 int g_hoverZoneIdx = -1;
+
+using TrackPopupMenuFn = BOOL(WINAPI*)(
+    HMENU hMenu, UINT uFlags, int x, int y, int nReserved, HWND hWnd, const RECT* prcRect);
+HookHandle g_tcpMenuHook;
+int g_cmdCreateAndOpen = 0;
+int g_cmdOpenWorkbench = 0;
+HWND g_arrangeViewHwnd = nullptr;
+bool g_arrangeSubclassed = false;
+int g_arrangeLastPlayX = -10000;
+int g_arrangeLastEditX = -10000;
+void ShowChordWorkbench();
 
 // 五度圈逻辑坐标参数
 constexpr float kCofCx = 224.0f;
@@ -302,6 +319,7 @@ bool ReadChordFromItem(MediaItem* item, theory::ChordSpec& out) {
 void SelectReferenceChord(const std::string& symbol, bool updatePrev) {
     theory::ParsedChord parsed;
     if (!theory::ParseChordSymbol(symbol, parsed)) return;
+    const theory::ChordSpec spec = theory::ChordSpecFromSymbol(symbol);
     int newRoot = 0;
     bool newMinor = false;
     uint16_t chordMask = 0;
@@ -317,6 +335,16 @@ void SelectReferenceChord(const std::string& symbol, bool updatePrev) {
         g_wb.keyRoot = parsed.root;
         g_wb.isMinor = parsed.isMinor;
         g_wb.cofCenter = parsed.root;
+        // 同步编辑页选中项，双击和弦轨块后切到「编辑」标签即可直接微调根音/品质/低音
+        g_wb.editRoot = spec.root;
+        g_wb.editBass = spec.bass;
+        const auto& quals = theory::AllChordQualities();
+        for (size_t i = 0; i < quals.size(); ++i) {
+            if (quals[i].id == spec.quality) {
+                g_wb.editQualIdx = static_cast<int>(i);
+                break;
+            }
+        }
         MarkAllTabsDirtyLocked();
         newRoot = parsed.root;
         newMinor = parsed.isMinor;
@@ -335,7 +363,69 @@ void SelectReferenceChord(const std::string& symbol, bool updatePrev) {
     }
 }
 
-bool InsertChordSymbolAtCursor(const std::string& symbol, bool advanceCursor = true) {
+void NavigateChordTrackSlot(int dir) {
+    MediaTrack* tr = FindChordTrack();
+    if (!tr || !CountTrackMediaItems || !GetTrackMediaItem || !GetMediaItemInfo_Value ||
+        !GetCursorPositionEx || !SetEditCurPos2) {
+        return;
+    }
+    struct SlotInfo {
+        double pos = 0.0;
+        double len = 0.0;
+        MediaItem* item = nullptr;
+    };
+    std::vector<SlotInfo> slots;
+    const int count = CountTrackMediaItems(tr);
+    slots.reserve(static_cast<size_t>((std::max)(0, count)));
+    for (int i = 0; i < count; ++i) {
+        MediaItem* it = GetTrackMediaItem(tr, i);
+        if (!it) continue;
+        slots.push_back(SlotInfo{
+            GetMediaItemInfo_Value(it, "D_POSITION"),
+            GetMediaItemInfo_Value(it, "D_LENGTH"),
+            it,
+        });
+    }
+    if (slots.empty()) return;
+    std::sort(slots.begin(), slots.end(), [](const SlotInfo& a, const SlotInfo& b) { return a.pos < b.pos; });
+
+    const double cur = GetCursorPositionEx(nullptr);
+    const SlotInfo* target = nullptr;
+    if (dir < 0) {
+        for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
+            if (it->pos < cur - 0.02) {
+                target = &(*it);
+                break;
+            }
+        }
+        if (!target) target = &slots.front();
+    } else {
+        for (const auto& s : slots) {
+            if (s.pos > cur + 0.02) {
+                target = &s;
+                break;
+            }
+        }
+        if (!target) {
+            // 已在最后一个和弦之后：跳到最后一个和弦末尾，方便直接续写新和弦
+            const double endPos = slots.back().pos + slots.back().len;
+            SetEditCurPos2(nullptr, endPos, true, false);
+            g_lastPolledPos = -9999.0;
+            return;
+        }
+    }
+
+    if (target && target->item) {
+        SetEditCurPos2(nullptr, target->pos, true, false);
+        theory::ChordSpec spec;
+        if (ReadChordFromItem(target->item, spec)) {
+            SelectReferenceChord(spec.FormatLabel(false), false);
+        }
+        g_lastPolledPos = -9999.0;
+    }
+}
+
+bool InsertChordSymbolAtCursor(const std::string& symbol, bool respectAutoAdvance = true) {
     theory::ChordSpec spec = theory::ChordSpecFromSymbol(symbol);
     MediaTrack* tr = EnsureChordTrack(nullptr);
     if (!tr || !AddMediaItemToTrack || !SetMediaItemInfo_Value || !GetSetMediaItemInfo_String ||
@@ -346,55 +436,75 @@ bool InsertChordSymbolAtCursor(const std::string& symbol, bool advanceCursor = t
     double durationBars = 1.0;
     int keyRoot = 0;
     bool isMinor = false;
+    bool autoAdvance = true;
     {
         std::lock_guard<std::mutex> lock(g_ctMutex);
         durationBars = DurationBarsFromIndex(g_wb.durIndex);
         keyRoot = g_wb.keyRoot;
         isMinor = g_wb.isMinor;
+        autoAdvance = g_wb.autoAdvanceCursor;
     }
 
     const double startSec = GetCursorPositionEx(nullptr);
-    int measures = 0;
-    int cml = 4;
-    double fullBeats = 0.0;
-    int cdenom = 4;
-    TimeMap2_timeToBeats(nullptr, startSec, &measures, &cml, &fullBeats, &cdenom);
-    const double beatsLen = static_cast<double>(cml > 0 ? cml : 4) * durationBars;
-    const double endSec = TimeMap2_beatsToTime(nullptr, fullBeats + beatsLen, nullptr);
-    const double lenSec = (std::max)(0.05, endSec - startSec);
+    const auto col = theory::AnalyzeChordColor(spec.FormatLabel(false), keyRoot, isMinor);
+    std::string label = spec.FormatLabel(false);
+    std::string serialized = spec.Serialize();
 
-    ScopedUndoBlock undo("RMF：写入和弦到和弦轨");
-
-    if (CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value && DeleteTrackMediaItem) {
+    // 检查播放线是否正落在某个已有和弦块内：若是则原地替换（不破坏前后时值，中间修改极其顺手！）
+    MediaItem* containingItem = nullptr;
+    double containingEnd = startSec;
+    double nextStartSec = 1e18;
+    if (CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value) {
         const int count = CountTrackMediaItems(tr);
-        for (int i = count - 1; i >= 0; --i) {
+        for (int i = 0; i < count; ++i) {
             MediaItem* existing = GetTrackMediaItem(tr, i);
             if (!existing) continue;
             const double pos = GetMediaItemInfo_Value(existing, "D_POSITION");
-            if (std::fabs(pos - startSec) < 0.02) {
-                DeleteTrackMediaItem(tr, existing);
+            const double len = GetMediaItemInfo_Value(existing, "D_LENGTH");
+            if (pos <= startSec + 0.02 && pos + len > startSec + 0.02) {
+                containingItem = existing;
+                containingEnd = pos + len;
+                break;
+            }
+            if (pos > startSec + 0.02 && pos < nextStartSec) {
+                nextStartSec = pos;
             }
         }
     }
 
-    MediaItem* item = AddMediaItemToTrack(tr);
-    if (!item) return false;
+    ScopedUndoBlock undo(containingItem ? "RMF：原地修改和弦轨和弦" : "RMF：写入和弦到和弦轨");
 
-    SetMediaItemInfo_Value(item, "D_POSITION", startSec);
-    SetMediaItemInfo_Value(item, "D_LENGTH", lenSec);
+    MediaItem* targetItem = containingItem;
+    double advanceToSec = containingEnd;
+    if (!targetItem) {
+        int measures = 0;
+        int cml = 4;
+        double fullBeats = 0.0;
+        int cdenom = 4;
+        TimeMap2_timeToBeats(nullptr, startSec, &measures, &cml, &fullBeats, &cdenom);
+        const double beatsLen = static_cast<double>(cml > 0 ? cml : 4) * durationBars;
+        double endSec = TimeMap2_beatsToTime(nullptr, fullBeats + beatsLen, nullptr);
+        // 若后方紧邻已有和弦，自动裁剪到该和弦起点，避免重叠覆盖
+        if (nextStartSec < endSec && nextStartSec > startSec + 0.05) {
+            endSec = nextStartSec;
+        }
+        const double lenSec = (std::max)(0.05, endSec - startSec);
 
-    const auto col = theory::AnalyzeChordColor(spec.FormatLabel(false), keyRoot, isMinor);
-    SetMediaItemInfo_Value(item, "I_CUSTOMCOLOR", static_cast<double>(MakeReaperColor(theory::TierBadgeRgb(col.colorTier))));
+        targetItem = AddMediaItemToTrack(tr);
+        if (!targetItem) return false;
+        SetMediaItemInfo_Value(targetItem, "D_POSITION", startSec);
+        SetMediaItemInfo_Value(targetItem, "D_LENGTH", lenSec);
+        advanceToSec = startSec + lenSec;
+    }
 
-    std::string label = spec.FormatLabel(false);
-    std::string serialized = spec.Serialize();
-    GetSetMediaItemInfo_String(item, "P_NOTES", label.data(), true);
-    GetSetMediaItemInfo_String(item, kChordItemDataKey, serialized.data(), true);
+    SetMediaItemInfo_Value(targetItem, "I_CUSTOMCOLOR", static_cast<double>(MakeReaperColor(theory::TierBadgeRgb(col.colorTier))));
+    GetSetMediaItemInfo_String(targetItem, "P_NOTES", label.data(), true);
+    GetSetMediaItemInfo_String(targetItem, kChordItemDataKey, serialized.data(), true);
 
-    if (UpdateItemInProject) UpdateItemInProject(item);
+    if (UpdateItemInProject) UpdateItemInProject(targetItem);
     if (UpdateArrange) UpdateArrange();
-    if (advanceCursor && SetEditCurPos2) {
-        SetEditCurPos2(nullptr, endSec, true, false);
+    if (respectAutoAdvance && autoAdvance && SetEditCurPos2) {
+        SetEditCurPos2(nullptr, advanceToSec, true, false);
     }
 
     SelectReferenceChord(label, true);
@@ -684,7 +794,7 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
     g.ScaleTransform(scaleX, scaleY);
 
-    Gdiplus::SolidBrush bgBr(Gdiplus::Color(255, 25, 28, 34));
+    Gdiplus::SolidBrush bgBr(Gdiplus::Color(255, 42, 42, 42));
     g.FillRectangle(&bgBr, 0.0f, 0.0f, kBaseW, kBaseH);
 
     Gdiplus::StringFormat sfCenter;
@@ -699,23 +809,24 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
     sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
     sfRight.SetLineAlignment(Gdiplus::StringAlignmentCenter);
 
+    // REAPER Native 扁平炭灰按钮样式（低圆角 + 1px 清晰边框 + 克制 Reapertips 青灰强调）
     auto drawPill = [&](HitKind kind, int param, const std::string& payload,
                         float x, float y, float bw, float bh,
                         const std::wstring& label, bool active,
-                        uint32_t accentRgb = 0x4494F0) {
+                        uint32_t accentRgb = 0x4A90B8) {
         const int idx = pushZone(kind, param, payload, x, y, bw, bh);
         const bool hovered = (idx == hoverIdx);
         Gdiplus::RectF rf(x, y, bw, bh);
         Gdiplus::GraphicsPath p;
-        AddRoundedRect(p, rf, 4.5f);
+        AddRoundedRect(p, rf, 2.5f);
 
         Gdiplus::Color fill = active
-                                  ? RgbToGdip(accentRgb, 235)
-                                  : (hovered ? Gdiplus::Color(255, 52, 59, 72) : Gdiplus::Color(255, 36, 41, 50));
+                                  ? RgbToGdip(accentRgb, 228)
+                                  : (hovered ? Gdiplus::Color(255, 68, 68, 68) : Gdiplus::Color(255, 52, 52, 52));
         Gdiplus::Color border = active
                                     ? RgbToGdip(accentRgb, 255)
-                                    : (hovered ? Gdiplus::Color(255, 92, 148, 224) : Gdiplus::Color(255, 54, 61, 74));
-        Gdiplus::Color txt = active ? Gdiplus::Color(255, 250, 252, 255) : Gdiplus::Color(255, 216, 224, 234);
+                                    : (hovered ? Gdiplus::Color(255, 112, 112, 112) : Gdiplus::Color(255, 72, 72, 72));
+        Gdiplus::Color txt = active ? Gdiplus::Color(255, 248, 250, 252) : Gdiplus::Color(255, 214, 214, 214);
 
         Gdiplus::SolidBrush fb(fill);
         Gdiplus::Pen bp(border, 1.0f);
@@ -725,32 +836,66 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
         g.DrawString(label.c_str(), -1, active ? g_canvas.fontMdB.get() : g_canvas.fontMd.get(), rf, &sfCenter, &tb);
     };
 
-    // --- 顶部导航栏 ---
-    Gdiplus::SolidBrush topBarBr(Gdiplus::Color(255, 20, 23, 28));
+    // REAPER 原生标签页样式（底边指示条，与 REAPER 停靠标签栏无缝融合）
+    auto drawTab = [&](int tabIdx, float x, float bw, const wchar_t* label, bool active) {
+        const int idx = pushZone(HitKind::Tab, tabIdx, "", x, 6.0f, bw, 32.0f);
+        const bool hovered = (idx == hoverIdx);
+        Gdiplus::RectF rf(x, 6.0f, bw, 32.0f);
+        Gdiplus::GraphicsPath p;
+        AddRoundedRect(p, rf, 2.0f);
+
+        Gdiplus::Color fill = active
+                                  ? Gdiplus::Color(255, 54, 54, 54)
+                                  : (hovered ? Gdiplus::Color(255, 46, 46, 46) : Gdiplus::Color(255, 35, 35, 35));
+        Gdiplus::Color border = active
+                                    ? Gdiplus::Color(255, 78, 78, 78)
+                                    : (hovered ? Gdiplus::Color(255, 66, 66, 66) : Gdiplus::Color(255, 48, 48, 48));
+        Gdiplus::Color txt = active ? Gdiplus::Color(255, 240, 240, 240) : Gdiplus::Color(255, 178, 178, 178);
+
+        Gdiplus::SolidBrush fb(fill);
+        Gdiplus::Pen bp(border, 1.0f);
+        Gdiplus::SolidBrush tb(txt);
+        g.FillPath(&fb, &p);
+        g.DrawPath(&bp, &p);
+        if (active) {
+            Gdiplus::SolidBrush ind(Gdiplus::Color(255, 74, 158, 204));
+            g.FillRectangle(&ind, x + 2.0f, 35.5f, bw - 4.0f, 2.5f);
+        }
+        g.DrawString(label, -1, active ? g_canvas.fontMdB.get() : g_canvas.fontMd.get(), rf, &sfCenter, &tb);
+    };
+
+    // --- 顶部导航栏（Reapertips 中性炭黑工具条） ---
+    Gdiplus::SolidBrush topBarBr(Gdiplus::Color(255, 34, 34, 34));
     g.FillRectangle(&topBarBr, 0.0f, 0.0f, kBaseW, 44.0f);
-    Gdiplus::Pen divPen(Gdiplus::Color(255, 46, 52, 64), 1.0f);
+    Gdiplus::Pen divPen(Gdiplus::Color(255, 66, 66, 66), 1.0f);
     g.DrawLine(&divPen, 0.0f, 44.0f, kBaseW, 44.0f);
 
     static constexpr const wchar_t* kTabNames[5] = {L"编辑", L"列表 (24)", L"邻近雷达", L"五度圈", L"色彩和声"};
-    float tx = 14.0f;
+    float tx = 12.0f;
     for (int t = 0; t < 5; ++t) {
-        const float tw = (t == 1 || t == 2 || t == 4) ? 80.0f : 64.0f;
-        drawPill(HitKind::Tab, t, "", tx, 9.0f, tw, 26.0f, kTabNames[t], st.activeTab == t);
-        tx += tw + 6.0f;
+        const float tw = (t == 1 || t == 2 || t == 4) ? 72.0f : 56.0f;
+        drawTab(t, tx, tw, kTabNames[t], st.activeTab == t);
+        tx += tw + 4.0f;
     }
 
-    static constexpr const wchar_t* kDurLabels[4] = {L"1/2小节", L"1小节", L"2小节", L"4小节"};
-    drawPill(HitKind::DurCycle, 0, "", 448.0f, 9.0f, 68.0f, 26.0f, kDurLabels[std::clamp(st.durIndex, 0, 3)], false);
-    drawPill(HitKind::BtnCreateTrack, 0, "", 522.0f, 9.0f, 72.0f, 26.0f, L"+和弦轨", false);
-    drawPill(HitKind::BtnDetectMidi, 0, "", 600.0f, 9.0f, 72.0f, 26.0f, L"识MIDI", false);
-    drawPill(HitKind::BtnGenMidi, 0, "", 678.0f, 9.0f, 68.0f, 26.0f, L"生MIDI", false);
+    // 仿 Cubase 和弦编辑器顶栏：← / → 步进上下一个和弦块 + 自动后移/原地改切换 + 时值与快捷动作
+    drawPill(HitKind::PrevChordSlot, 0, "", 370.0f, 9.0f, 26.0f, 26.0f, L"←", false);
+    drawPill(HitKind::NextChordSlot, 0, "", 400.0f, 9.0f, 26.0f, 26.0f, L"→", false);
+    drawPill(HitKind::ToggleAutoAdvance, 0, "", 431.0f, 9.0f, 66.0f, 26.0f,
+             st.autoAdvanceCursor ? L"自动后移" : L"原地修改", st.autoAdvanceCursor, 0x458A63);
 
-    // --- 上下文信息卡 ---
+    static constexpr const wchar_t* kDurLabels[4] = {L"1/2小节", L"1小节", L"2小节", L"4小节"};
+    drawPill(HitKind::DurCycle, 0, "", 502.0f, 9.0f, 56.0f, 26.0f, kDurLabels[std::clamp(st.durIndex, 0, 3)], false);
+    drawPill(HitKind::BtnCreateTrack, 0, "", 563.0f, 9.0f, 60.0f, 26.0f, L"+和弦轨", false);
+    drawPill(HitKind::BtnDetectMidi, 0, "", 628.0f, 9.0f, 58.0f, 26.0f, L"识MIDI", false);
+    drawPill(HitKind::BtnGenMidi, 0, "", 691.0f, 9.0f, 57.0f, 26.0f, L"生MIDI", false);
+
+    // --- 上下文信息卡（REAPER 面板炭灰底色） ---
     {
         Gdiplus::RectF card(14.0f, 52.0f, kBaseW - 28.0f, 52.0f);
         Gdiplus::GraphicsPath cp;
-        AddRoundedRect(cp, card, 6.0f);
-        Gdiplus::SolidBrush cardBr(Gdiplus::Color(255, 32, 36, 44));
+        AddRoundedRect(cp, card, 3.0f);
+        Gdiplus::SolidBrush cardBr(Gdiplus::Color(255, 50, 50, 50));
         g.FillPath(&cardBr, &cp);
         g.DrawPath(&divPen, &cp);
 
@@ -758,8 +903,8 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
         g.FillRectangle(&tierBr, 16.0f, 58.0f, 4.0f, 40.0f);
 
         std::wstring chordW = ReaperBridge::Utf8ToWide(st.currentChord.clean);
-        Gdiplus::SolidBrush whiteBr(Gdiplus::Color(255, 242, 246, 252));
-        Gdiplus::SolidBrush subBr(Gdiplus::Color(255, 162, 174, 192));
+        Gdiplus::SolidBrush whiteBr(Gdiplus::Color(255, 238, 238, 238));
+        Gdiplus::SolidBrush subBr(Gdiplus::Color(255, 168, 168, 168));
         g.DrawString(chordW.c_str(), -1, g_canvas.fontXlB.get(), Gdiplus::RectF(28.0f, 54.0f, 130.0f, 28.0f), &sfLeft, &whiteBr);
 
         std::string notesLine = theory::MaskToNoteList(st.currentChord.mask, theory::PreferFlatsForKey(st.keyRoot, st.isMinor));
@@ -837,13 +982,11 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
 
             Gdiplus::RectF rrf(rx, ry, rw, rh);
             Gdiplus::GraphicsPath rp;
-            AddRoundedRect(rp, rrf, 4.0f);
-            Gdiplus::SolidBrush rbg(hov ? Gdiplus::Color(255, 48, 55, 68) : Gdiplus::Color(255, 31, 35, 43));
+            AddRoundedRect(rp, rrf, 2.5f);
+            Gdiplus::SolidBrush rbg(hov ? Gdiplus::Color(255, 64, 64, 64) : Gdiplus::Color(255, 49, 49, 49));
             g.FillPath(&rbg, &rp);
-            if (hov) {
-                Gdiplus::Pen hp(Gdiplus::Color(255, 86, 152, 236), 1.0f);
-                g.DrawPath(&hp, &rp);
-            }
+            Gdiplus::Pen hp(hov ? Gdiplus::Color(255, 108, 152, 184) : Gdiplus::Color(255, 60, 60, 60), 1.0f);
+            g.DrawPath(&hp, &rp);
 
             Gdiplus::RectF badgeRc(rx + 4.0f, ry + 3.0f, 68.0f, 19.0f);
             Gdiplus::GraphicsPath bp;
@@ -874,7 +1017,7 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
         constexpr float radii[4] = {94.0f, 160.0f, 226.0f, 294.0f};
         constexpr int ringCounts[4] = {5, 6, 7, 8};
 
-        Gdiplus::Pen arcPen(Gdiplus::Color(255, 52, 60, 74), 1.2f);
+        Gdiplus::Pen arcPen(Gdiplus::Color(255, 72, 72, 72), 1.2f);
         for (int r = 0; r < 4; ++r) {
             const float rad = radii[r];
             g.DrawArc(&arcPen, cx - rad, cy - rad, rad * 2.0f, rad * 2.0f, 192.0f, 156.0f);
@@ -883,8 +1026,8 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
         {
             Gdiplus::RectF hubRc(cx - 50.0f, cy - 30.0f, 100.0f, 34.0f);
             Gdiplus::GraphicsPath hp;
-            AddRoundedRect(hp, hubRc, 16.0f);
-            Gdiplus::SolidBrush hbg(Gdiplus::Color(255, 44, 108, 196));
+            AddRoundedRect(hp, hubRc, 4.0f);
+            Gdiplus::SolidBrush hbg(Gdiplus::Color(255, 68, 134, 174));
             Gdiplus::SolidBrush hw(Gdiplus::Color(255, 255, 255, 255));
             g.FillPath(&hbg, &hp);
             std::wstring cw = ReaperBridge::Utf8ToWide(st.currentChord.clean);
@@ -912,9 +1055,9 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
 
                 Gdiplus::RectF cr(nx, ny, nw, 21.0f);
                 Gdiplus::GraphicsPath cp;
-                AddRoundedRect(cp, cr, 4.0f);
-                Gdiplus::SolidBrush cbg(hov ? Gdiplus::Color(255, 58, 68, 84) : Gdiplus::Color(255, 36, 41, 50));
-                Gdiplus::Pen cpen(hov ? Gdiplus::Color(255, 88, 160, 248) : Gdiplus::Color(255, 62, 70, 84), 1.0f);
+                AddRoundedRect(cp, cr, 2.5f);
+                Gdiplus::SolidBrush cbg(hov ? Gdiplus::Color(255, 70, 70, 70) : Gdiplus::Color(255, 52, 52, 52));
+                Gdiplus::Pen cpen(hov ? Gdiplus::Color(255, 108, 162, 198) : Gdiplus::Color(255, 76, 76, 76), 1.0f);
                 g.FillPath(&cbg, &cp);
                 g.DrawPath(&cpen, &cp);
 
@@ -940,7 +1083,7 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
         drawPill(HitKind::CofRotate, 1, "", 370.0f, 114.0f, 62.0f, 24.0f, L"↻ 右旋", false);
         drawPill(HitKind::MinorToggle, 0, "", 654.0f, 114.0f, 92.0f, 24.0f, st.isMinor ? L"关系小调" : L"关系大调", st.isMinor);
 
-        Gdiplus::Pen wheelDiv(Gdiplus::Color(255, 25, 28, 34), 2.0f);
+        Gdiplus::Pen wheelDiv(Gdiplus::Color(255, 42, 42, 42), 2.0f);
         for (int i = 0; i < 12; ++i) {
             const float startAng = -105.0f + i * 30.0f;
             const bool isTopKey = (i == 0);
@@ -953,8 +1096,8 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
                 wp.CloseFigure();
 
                 Gdiplus::Color col = isTopKey && !st.isMinor
-                                         ? Gdiplus::Color(255, 62, 134, 224)
-                                         : (isNeighbor ? Gdiplus::Color(255, 48, 66, 86) : Gdiplus::Color(255, 38, 43, 52));
+                                         ? Gdiplus::Color(255, 68, 134, 174)
+                                         : (isNeighbor ? Gdiplus::Color(255, 62, 74, 82) : Gdiplus::Color(255, 54, 54, 54));
                 Gdiplus::SolidBrush wb(col);
                 g.FillPath(&wb, &wp);
                 g.DrawPath(&wheelDiv, &wp);
@@ -963,7 +1106,7 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
                 const float lx = kCofCx + (kCofOuterR + kCofMidR) * 0.5f * static_cast<float>(std::cos(midRad));
                 const float ly = kCofCy + (kCofOuterR + kCofMidR) * 0.5f * static_cast<float>(std::sin(midRad));
                 std::wstring txt = ReaperBridge::Utf8ToWide(st.cofData.majChords[static_cast<size_t>(i)]);
-                Gdiplus::SolidBrush tb(Gdiplus::Color(255, 240, 245, 252));
+                Gdiplus::SolidBrush tb(Gdiplus::Color(255, 236, 236, 236));
                 g.DrawString(txt.c_str(), -1, isTopKey ? g_canvas.fontMdB.get() : g_canvas.fontMd.get(),
                              Gdiplus::RectF(lx - 26.0f, ly - 10.0f, 52.0f, 20.0f), &sfCenter, &tb);
             }
@@ -975,8 +1118,8 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
                 ip.CloseFigure();
 
                 Gdiplus::Color col = isTopKey && st.isMinor
-                                         ? Gdiplus::Color(255, 62, 134, 224)
-                                         : (isNeighbor ? Gdiplus::Color(255, 42, 54, 70) : Gdiplus::Color(255, 31, 35, 44));
+                                         ? Gdiplus::Color(255, 68, 134, 174)
+                                         : (isNeighbor ? Gdiplus::Color(255, 54, 64, 72) : Gdiplus::Color(255, 46, 46, 46));
                 Gdiplus::SolidBrush ib(col);
                 g.FillPath(&ib, &ip);
                 g.DrawPath(&wheelDiv, &ip);
@@ -985,21 +1128,21 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
                 const float lx = kCofCx + (kCofMidR + kCofInnerR) * 0.5f * static_cast<float>(std::cos(midRad));
                 const float ly = kCofCy + (kCofMidR + kCofInnerR) * 0.5f * static_cast<float>(std::sin(midRad));
                 std::wstring txt = ReaperBridge::Utf8ToWide(st.cofData.minChords[static_cast<size_t>(i)]);
-                Gdiplus::SolidBrush tb(Gdiplus::Color(255, 206, 218, 234));
+                Gdiplus::SolidBrush tb(Gdiplus::Color(255, 204, 204, 204));
                 g.DrawString(txt.c_str(), -1, g_canvas.fontSm.get(),
                              Gdiplus::RectF(lx - 22.0f, ly - 9.0f, 44.0f, 18.0f), &sfCenter, &tb);
             }
         }
 
-        Gdiplus::SolidBrush hubBr(Gdiplus::Color(255, 22, 25, 31));
+        Gdiplus::SolidBrush hubBr(Gdiplus::Color(255, 34, 34, 34));
         g.FillEllipse(&hubBr, kCofCx - kCofInnerR + 2.0f, kCofCy - kCofInnerR + 2.0f,
                       (kCofInnerR - 2.0f) * 2.0f, (kCofInnerR - 2.0f) * 2.0f);
-        Gdiplus::SolidBrush hubTxt(Gdiplus::Color(255, 236, 204, 114));
+        Gdiplus::SolidBrush hubTxt(Gdiplus::Color(255, 224, 194, 110));
         std::wstring hubW = ReaperBridge::Utf8ToWide(st.cofData.hubText);
         g.DrawString(hubW.c_str(), -1, g_canvas.fontMdB.get(),
                      Gdiplus::RectF(kCofCx - 44.0f, kCofCy - 14.0f, 88.0f, 28.0f), &sfCenter, &hubTxt);
 
-        Gdiplus::SolidBrush titleBr(Gdiplus::Color(255, 230, 236, 245));
+        Gdiplus::SolidBrush titleBr(Gdiplus::Color(255, 226, 226, 226));
         std::wstring titleW = ReaperBridge::Utf8ToWide(st.cofData.title);
         g.DrawString(titleW.c_str(), -1, g_canvas.fontLgB.get(), Gdiplus::RectF(442.0f, 166.0f, 300.0f, 24.0f), &sfLeft, &titleBr);
 
@@ -1014,9 +1157,9 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
 
             Gdiplus::RectF dr(dx, dy, dw, dh);
             Gdiplus::GraphicsPath dp;
-            AddRoundedRect(dp, dr, 5.0f);
-            Gdiplus::SolidBrush dbg(hov ? Gdiplus::Color(255, 50, 58, 72) : Gdiplus::Color(255, 33, 38, 47));
-            Gdiplus::Pen dpen(hov ? Gdiplus::Color(255, 86, 152, 236) : Gdiplus::Color(255, 50, 58, 72), 1.0f);
+            AddRoundedRect(dp, dr, 2.5f);
+            Gdiplus::SolidBrush dbg(hov ? Gdiplus::Color(255, 64, 64, 64) : Gdiplus::Color(255, 50, 50, 50));
+            Gdiplus::Pen dpen(hov ? Gdiplus::Color(255, 108, 162, 198) : Gdiplus::Color(255, 68, 68, 68), 1.0f);
             g.FillPath(&dbg, &dp);
             g.DrawPath(&dpen, &dp);
 
@@ -1101,9 +1244,9 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
 
             Gdiplus::RectF cr(cx, cy, cw, ch);
             Gdiplus::GraphicsPath cp;
-            AddRoundedRect(cp, cr, 6.0f);
-            Gdiplus::SolidBrush cbg(hov ? Gdiplus::Color(255, 48, 56, 70) : Gdiplus::Color(255, 33, 38, 47));
-            Gdiplus::Pen cpen(hov ? Gdiplus::Color(255, 86, 156, 244) : Gdiplus::Color(255, 52, 60, 74), 1.0f);
+            AddRoundedRect(cp, cr, 3.0f);
+            Gdiplus::SolidBrush cbg(hov ? Gdiplus::Color(255, 64, 64, 64) : Gdiplus::Color(255, 50, 50, 50));
+            Gdiplus::Pen cpen(hov ? Gdiplus::Color(255, 108, 162, 198) : Gdiplus::Color(255, 68, 68, 68), 1.0f);
             g.FillPath(&cbg, &cp);
             g.DrawPath(&cpen, &cp);
 
@@ -1129,7 +1272,10 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
     // --- 底部提示栏 ---
     g.DrawLine(&divPen, 14.0f, 504.0f, kBaseW - 14.0f, 504.0f);
     Gdiplus::SolidBrush footBr(Gdiplus::Color(255, 140, 152, 172));
-    g.DrawString(L"左键点击和弦 → 写入 RMF Chord Track 并推进光标（单步 Undo）   |   右键点击 → 仅设为参考中心   |   支持拖拽边缘缩放与最大化",
+    const wchar_t* footHint = st.autoAdvanceCursor
+        ? L"左键写入和弦（已有和弦处原地替换，空白处新增）并自动后移播放线  |  点 ←/→ 或双击和弦轨块切换槽位  |  右键仅设参考"
+        : L"原地修改模式：左键直接替换当前槽位和弦且不移动播放线（适合试听比较）  |  点 ←/→ 步进  |  右键仅设参考";
+    g.DrawString(footHint,
                  -1, g_canvas.fontSm.get(), Gdiplus::RectF(14.0f, 509.0f, kBaseW - 28.0f, 22.0f), &sfLeft, &footBr);
 
     {
@@ -1206,6 +1352,22 @@ void HandleWorkbenchClick(HWND hwnd, POINT pt, bool rightClick) {
     case HitKind::Tab: {
         std::lock_guard<std::mutex> lock(g_ctMutex);
         g_wb.activeTab = hit.param;
+        break;
+    }
+    case HitKind::PrevChordSlot:
+        NavigateChordTrackSlot(-1);
+        break;
+    case HitKind::NextChordSlot:
+        NavigateChordTrackSlot(1);
+        break;
+    case HitKind::ToggleAutoAdvance: {
+        bool nextVal = true;
+        {
+            std::lock_guard<std::mutex> lock(g_ctMutex);
+            g_wb.autoAdvanceCursor = !g_wb.autoAdvanceCursor;
+            nextVal = g_wb.autoAdvanceCursor;
+        }
+        StateStore::SetBool("ct_auto_advance", nextVal, true);
         break;
     }
     case HitKind::DurCycle: {
@@ -1383,7 +1545,8 @@ LRESULT CALLBACK ChordWorkbenchProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     }
     case WM_CLOSE:
-        DestroyWindow(hwnd);
+        // 隐藏而非销毁，再次打开工作台 <1ms 零卡顿（进程/Mod 卸载时再销毁）
+        ShowWindow(hwnd, SW_HIDE);
         return 0;
     case WM_DESTROY:
         g_canvas.ReleaseSurface();
@@ -1395,19 +1558,50 @@ LRESULT CALLBACK ChordWorkbenchProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+HICON ResolveReaperAppIcon(bool smallIcon) noexcept {
+    HWND mainHwnd = ReaperBridge::MainHwnd();
+    if (mainHwnd && IsWindow(mainHwnd)) {
+        if (auto ic = reinterpret_cast<HICON>(SendMessageW(mainHwnd, WM_GETICON, smallIcon ? ICON_SMALL : ICON_BIG, 0))) {
+            return ic;
+        }
+        if (auto ic = reinterpret_cast<HICON>(GetClassLongPtrW(mainHwnd, smallIcon ? GCLP_HICONSM : GCLP_HICON))) {
+            return ic;
+        }
+    }
+    if (HMODULE exeMod = GetModuleHandleW(nullptr)) {
+        const int cx = GetSystemMetrics(smallIcon ? SM_CXSMICON : SM_CXICON);
+        const int cy = GetSystemMetrics(smallIcon ? SM_CYSMICON : SM_CYICON);
+        for (WORD id : {static_cast<WORD>(101), static_cast<WORD>(100), static_cast<WORD>(1)}) {
+            if (auto ic = static_cast<HICON>(LoadImageW(exeMod, MAKEINTRESOURCEW(id), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR))) {
+                return ic;
+            }
+        }
+    }
+    return LoadIconW(nullptr, IDI_APPLICATION);
+}
+
 void ShowChordWorkbench() {
     if (g_wbHwnd && IsWindow(g_wbHwnd)) {
-        ShowWindow(g_wbHwnd, SW_SHOW);
+        if (IsIconic(g_wbHwnd)) {
+            ShowWindow(g_wbHwnd, SW_RESTORE);
+        } else {
+            ShowWindow(g_wbHwnd, SW_SHOW);
+        }
         SetForegroundWindow(g_wbHwnd);
         InvalidateRect(g_wbHwnd, nullptr, FALSE);
         return;
     }
+
+    HICON iconBig = ResolveReaperAppIcon(false);
+    HICON iconSmall = ResolveReaperAppIcon(true);
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = ChordWorkbenchProc;
     wc.hInstance = ReaperBridge::SelfInstance();
     wc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+    wc.hIcon = iconBig;
+    wc.hIconSm = iconSmall;
     wc.lpszClassName = kChordWndClass;
     RegisterClassExW(&wc);
 
@@ -1428,11 +1622,12 @@ void ShowChordWorkbench() {
     const int x = mi.rcWork.left + (workW - winW) / 2;
     const int y = mi.rcWork.top + (workH - winH) / 2;
 
+    // 先以不可见状态创建窗口，完成深色标题栏与图标配置后再显示，杜绝亮蓝标题栏闪烁！
     g_wbHwnd = CreateWindowExW(
         0,
         kChordWndClass,
         L"RMF 和弦助手 · 华萃康《色彩和声》工作台",
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        WS_OVERLAPPEDWINDOW,
         x, y, winW, winH,
         parent,
         nullptr,
@@ -1440,11 +1635,295 @@ void ShowChordWorkbench() {
         nullptr);
 
     if (g_wbHwnd) {
+        if (iconBig) SendMessageW(g_wbHwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(iconBig));
+        if (iconSmall) SendMessageW(g_wbHwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(iconSmall));
         BOOL dark = TRUE;
         DwmSetWindowAttribute(g_wbHwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+        COLORREF captionCol = RGB(34, 34, 34);
+        COLORREF textCol = RGB(224, 224, 224);
+        COLORREF borderCol = RGB(68, 68, 68);
+        DwmSetWindowAttribute(g_wbHwnd, 35 /*DWMWA_CAPTION_COLOR*/, &captionCol, sizeof(captionCol));
+        DwmSetWindowAttribute(g_wbHwnd, 36 /*DWMWA_TEXT_COLOR*/, &textCol, sizeof(textCol));
+        DwmSetWindowAttribute(g_wbHwnd, 34 /*DWMWA_BORDER_COLOR*/, &borderCol, sizeof(borderCol));
         ShowWindow(g_wbHwnd, SW_SHOW);
         UpdateWindow(g_wbHwnd);
     }
+}
+
+// ============================================================================
+// 主编排视图 (trackview, ID=1000) 子类化：
+// 1. 零闪烁拦截双击和弦块（在 REAPER 弹出「备注：空对象」前直接吞掉 WM_LBUTTONDBLCLK）
+// 2. 加粗主视图播放线 (3px) 与编辑光标 (2px) 并按 9px 局部条带刷新（零拖影）
+// ============================================================================
+int ArrangeTimeToX(HWND trackView, double sec) noexcept {
+    if (!trackView || !GetSet_ArrangeView2) return -10000;
+    RECT rc = {};
+    if (!GetClientRect(trackView, &rc) || rc.right <= 4) return -10000;
+    double startT = 0.0, endT = 0.0;
+    GetSet_ArrangeView2(nullptr, false, 0, 0, &startT, &endT);
+    const double span = endT - startT;
+    if (span <= 1e-6) return -10000;
+    return static_cast<int>(std::round((sec - startT) / span * static_cast<double>(rc.right)));
+}
+
+void DrawBoldArrangeCursors(HWND trackView) noexcept {
+    if (!trackView || !GetSet_ArrangeView2) return;
+    RECT rc = {};
+    if (!GetClientRect(trackView, &rc) || rc.right <= 4 || rc.bottom <= 4) return;
+
+    const int editX = GetCursorPositionEx ? ArrangeTimeToX(trackView, GetCursorPositionEx(nullptr)) : -10000;
+    const bool playing = GetPlayStateEx && ((GetPlayStateEx(nullptr) & 1) != 0);
+    const int playX = (playing && GetPlayPositionEx) ? ArrangeTimeToX(trackView, GetPlayPositionEx(nullptr)) : -10000;
+    g_arrangeLastEditX = editX;
+    g_arrangeLastPlayX = playX;
+
+    HDC hdc = GetDC(trackView);
+    if (!hdc) return;
+
+    // 1. 清晰 2px 编辑光标（柔和亮蓝）
+    const int clientW = static_cast<int>(rc.right);
+    if (editX >= 0 && editX < clientW) {
+        HBRUSH editBr = CreateSolidBrush(RGB(66, 168, 255));
+        RECT er{editX, 0, (std::min)(clientW, editX + 2), rc.bottom};
+        FillRect(hdc, &er, editBr);
+        DeleteObject(editBr);
+    }
+
+    // 2. 醒目 3px 播放线（亮琥珀金芯 + 暖橙外缘）
+    if (playing && playX >= 0 && playX < clientW) {
+        HBRUSH edgeBr = CreateSolidBrush(RGB(210, 108, 0));
+        HBRUSH coreBr = CreateSolidBrush(RGB(255, 178, 36));
+        RECT outer{(std::max)(0, playX - 1), 0, (std::min)(clientW, playX + 2), rc.bottom};
+        FillRect(hdc, &outer, edgeBr);
+        RECT inner{playX, 0, (std::min)(clientW, playX + 1), rc.bottom};
+        FillRect(hdc, &inner, coreBr);
+        DeleteObject(coreBr);
+        DeleteObject(edgeBr);
+    }
+
+    ReleaseDC(trackView, hdc);
+}
+
+void RefreshArrangeBoldCursors() noexcept {
+    if (!g_arrangeSubclassed || !g_arrangeViewHwnd || !IsWindow(g_arrangeViewHwnd) || !IsWindowVisible(g_arrangeViewHwnd)) {
+        return;
+    }
+    RECT rc = {};
+    if (!GetClientRect(g_arrangeViewHwnd, &rc) || rc.right <= 4) return;
+
+    const bool playing = GetPlayStateEx && ((GetPlayStateEx(nullptr) & 1) != 0);
+    const int newPlayX = (playing && GetPlayPositionEx) ? ArrangeTimeToX(g_arrangeViewHwnd, GetPlayPositionEx(nullptr)) : -10000;
+    const int newEditX = GetCursorPositionEx ? ArrangeTimeToX(g_arrangeViewHwnd, GetCursorPositionEx(nullptr)) : -10000;
+
+    auto invalidateStrip = [&](int cx) {
+        if (cx >= -6 && cx <= rc.right + 6) {
+            RECT sr{(std::max)(0L, static_cast<LONG>(cx - 4)), 0,
+                    (std::min)(rc.right, static_cast<LONG>(cx + 5)), rc.bottom};
+            InvalidateRect(g_arrangeViewHwnd, &sr, FALSE);
+        }
+    };
+
+    if (newPlayX != g_arrangeLastPlayX) {
+        invalidateStrip(g_arrangeLastPlayX);
+        invalidateStrip(newPlayX);
+        g_arrangeLastPlayX = newPlayX;
+    }
+    if (newEditX != g_arrangeLastEditX) {
+        invalidateStrip(g_arrangeLastEditX);
+        invalidateStrip(newEditX);
+        g_arrangeLastEditX = newEditX;
+    }
+}
+
+LRESULT CALLBACK ArrangeViewChordSubclassProc(
+    HWND hwnd,
+    UINT msg,
+    WPARAM wParam,
+    LPARAM lParam,
+    UINT_PTR /*uIdSubclass*/,
+    DWORD_PTR /*dwRefData*/) {
+    if (msg == WM_NCDESTROY) {
+        g_arrangeSubclassed = false;
+        g_arrangeViewHwnd = nullptr;
+        RemoveWindowSubclass(hwnd, ArrangeViewChordSubclassProc, kArrangeViewSubclassId);
+        return DefSubclassProc(hwnd, msg, wParam, lParam);
+    }
+
+    if (msg == WM_PAINT) {
+        LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+        if (g_ctEnabled.load(std::memory_order_acquire)) {
+            DrawBoldArrangeCursors(hwnd);
+        }
+        return res;
+    }
+
+    if (msg == WM_LBUTTONDBLCLK && g_ctEnabled.load(std::memory_order_acquire) &&
+        GetItemFromPoint && GetMediaItem_Track && GetMediaItemInfo_Value) {
+        MediaTrack* chordTr = FindChordTrack();
+        if (chordTr) {
+            POINT sp{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+            ClientToScreen(hwnd, &sp);
+            MediaItem* hitItem = GetItemFromPoint(sp.x, sp.y, true, nullptr);
+            if (hitItem && GetMediaItem_Track(hitItem) == chordTr) {
+                // 零闪烁直接拦截双击事件，REAPER「备注：空对象」模态框根本不会创建！
+                const double pos = GetMediaItemInfo_Value(hitItem, "D_POSITION");
+                if (SetEditCurPos2) {
+                    SetEditCurPos2(nullptr, pos, true, false);
+                }
+                theory::ChordSpec spec;
+                if (ReadChordFromItem(hitItem, spec)) {
+                    SelectReferenceChord(spec.FormatLabel(false), false);
+                }
+                g_lastPolledPos = -9999.0;
+                ShowChordWorkbench();
+                return 0;
+            }
+        }
+    }
+
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void EnsureArrangeViewSubclassed() noexcept {
+    if (g_arrangeSubclassed && g_arrangeViewHwnd && IsWindow(g_arrangeViewHwnd)) return;
+    HWND mainHwnd = ReaperBridge::MainHwnd();
+    if (!mainHwnd || !IsWindow(mainHwnd)) return;
+    HWND tv = GetDlgItem(mainHwnd, 1000);
+    if (!tv || !IsWindow(tv)) return;
+    if (SetWindowSubclass(tv, ArrangeViewChordSubclassProc, kArrangeViewSubclassId, 0)) {
+        g_arrangeViewHwnd = tv;
+        g_arrangeSubclassed = true;
+    }
+}
+
+// ============================================================================
+// 原生 TCP 右键菜单注入（绝不覆写 REAPER 自带右键菜单，仅无缝追加和弦轨入口）
+// ============================================================================
+BOOL WINAPI Hook_ChordTrackTcpMenu(
+    HMENU hMenu, UINT uFlags, int x, int y, int nReserved, HWND hWnd, const RECT* prcRect) {
+    ScopedHookCall guard(g_tcpMenuHook);
+    auto orig = g_tcpMenuHook.Next<TrackPopupMenuFn>();
+    if (!orig) return FALSE;
+
+    if (!guard.ShouldRun() || !g_ctEnabled.load(std::memory_order_acquire) || !hMenu || !hWnd) {
+        return orig(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
+    }
+
+    HWND mainHwnd = ReaperBridge::MainHwnd();
+    if (!mainHwnd || (hWnd != mainHwnd && GetAncestor(hWnd, GA_ROOT) != mainHwnd)) {
+        return orig(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
+    }
+
+    // 仅识别 TCP 轨道控制区右键菜单（40001=插入新轨道, 40005=移除轨道, 40062=复制轨道）
+    const bool hasInsertTrack = (GetMenuState(hMenu, 40001, MF_BYCOMMAND) != static_cast<UINT>(-1));
+    const bool hasTrackOps = (GetMenuState(hMenu, 40005, MF_BYCOMMAND) != static_cast<UINT>(-1)) ||
+                             (GetMenuState(hMenu, 40062, MF_BYCOMMAND) != static_cast<UINT>(-1));
+    if (!hasInsertTrack && !hasTrackOps) {
+        return orig(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
+    }
+
+    // 防止重复注入
+    const bool alreadyInjected =
+        (g_cmdOpenWorkbench > 0 && GetMenuState(hMenu, static_cast<UINT>(g_cmdOpenWorkbench), MF_BYCOMMAND) != static_cast<UINT>(-1));
+    if (!alreadyInjected && (g_cmdCreateAndOpen > 0 || g_cmdOpenWorkbench > 0)) {
+        // 尽量插在“插入新轨道 (40001)”紧下方，手感与 Cubase 右键新建和弦轨完全一致
+        UINT insertPos = 0;
+        bool found40001 = false;
+        const int itemCnt = GetMenuItemCount(hMenu);
+        for (int i = 0; i < itemCnt; ++i) {
+            if (GetMenuItemID(hMenu, i) == 40001) {
+                insertPos = static_cast<UINT>(i + 1);
+                found40001 = true;
+                break;
+            }
+        }
+
+        const bool hasChordTr = (FindChordTrack() != nullptr);
+        if (g_cmdCreateAndOpen > 0) {
+            const wchar_t* label = hasChordTr
+                ? L"♪  定位和弦轨道并打开工作台 (RMF Chord Track)"
+                : L"♪  新建和弦轨道 (RMF Chord Track)";
+            InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_STRING, static_cast<UINT_PTR>(g_cmdCreateAndOpen), label);
+        }
+        if (g_cmdOpenWorkbench > 0) {
+            InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_STRING, static_cast<UINT_PTR>(g_cmdOpenWorkbench), L"♫  打开和弦轨道工作台...");
+        }
+        if (!found40001) {
+            InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+        }
+    }
+
+    const BOOL ret = orig(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
+    if ((uFlags & TPM_RETURNCMD) != 0) {
+        const int cmd = static_cast<int>(ret);
+        if (cmd != 0 && cmd == g_cmdCreateAndOpen) {
+            ReaperBridge::PostUiTask([]() {
+                EnsureChordTrack(nullptr);
+                ShowChordWorkbench();
+            });
+            return 0;
+        }
+        if (cmd != 0 && cmd == g_cmdOpenWorkbench) {
+            ReaperBridge::PostUiTask([]() { ShowChordWorkbench(); });
+            return 0;
+        }
+    }
+    return ret;
+}
+
+// ============================================================================
+// 真正的和弦轨体验：拦截双击和弦块弹出的 REAPER「备注：空对象」弹窗，直接打开和弦工作台
+// ============================================================================
+void OnObservedWindowEvent(const WindowEvent& ev) {
+    if ((ev.kind != WindowEventKind::Shown && ev.kind != WindowEventKind::Activated) ||
+        !ev.isDialog || !ev.hwnd || !g_ctEnabled.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    static HWND s_lastDismissedNotesHwnd = nullptr;
+    if (ev.hwnd == s_lastDismissedNotesHwnd) return;
+
+    wchar_t title[256] = {};
+    GetWindowTextW(ev.hwnd, title, 256);
+    if (title[0] == L'\0') return;
+    if (wcsstr(title, L"备注") == nullptr && wcsstr(title, L"Notes") == nullptr && wcsstr(title, L"notes") == nullptr) {
+        return;
+    }
+
+    MediaTrack* chordTr = FindChordTrack();
+    if (!chordTr || !CountTrackMediaItems || !GetTrackMediaItem || !GetMediaItemInfo_Value) return;
+
+    MediaItem* selectedChordItem = nullptr;
+    const int count = CountTrackMediaItems(chordTr);
+    for (int i = 0; i < count; ++i) {
+        MediaItem* it = GetTrackMediaItem(chordTr, i);
+        if (it && GetMediaItemInfo_Value(it, "B_UISEL") > 0.5) {
+            selectedChordItem = it;
+            break;
+        }
+    }
+    if (!selectedChordItem) return;
+
+    // 立刻隐藏并取消 REAPER 文本备注对话框（在 Activated/Shown 首帧拦截，杜绝弹窗闪烁）
+    s_lastDismissedNotesHwnd = ev.hwnd;
+    ShowWindow(ev.hwnd, SW_HIDE);
+    PostMessageW(ev.hwnd, WM_COMMAND, IDCANCEL, 0);
+
+    const double pos = GetMediaItemInfo_Value(selectedChordItem, "D_POSITION");
+    theory::ChordSpec spec;
+    const bool hasSpec = ReadChordFromItem(selectedChordItem, spec);
+    const std::string sym = hasSpec ? spec.FormatLabel(false) : std::string();
+
+    ReaperBridge::PostUiTask([pos, sym]() {
+        if (SetEditCurPos2) {
+            SetEditCurPos2(nullptr, pos, true, false);
+        }
+        if (!sym.empty()) {
+            SelectReferenceChord(sym, false);
+        }
+        g_lastPolledPos = -9999.0;
+        ShowChordWorkbench();
+    });
 }
 
 class ChordTrackMod final : public IMod {
@@ -1459,15 +1938,16 @@ public:
 
         {
             std::lock_guard<std::mutex> lock(g_ctMutex);
+            g_wb.autoAdvanceCursor = StateStore::GetBool("ct_auto_advance", true);
             theory::ParseChordSymbol("Cmaj7", g_wb.currentChord);
             MarkAllTabsDirtyLocked(); // 启动零计算，打开工作台时按需懒计算
         }
 
         auto regMain = [&](const std::string& id, const std::string& desc,
-                           std::function<void()> cb, const std::string& menu) {
-            if (ReaperBridge::RegisterAction(id, desc, std::move(cb), menu, "和弦轨与色彩和声", 0) > 0) {
-                ++actions;
-            }
+                           std::function<void()> cb, const std::string& menu) -> int {
+            const int cmdId = ReaperBridge::RegisterAction(id, desc, std::move(cb), menu, "和弦轨与色彩和声", 0);
+            if (cmdId > 0) ++actions;
+            return cmdId;
         };
 
         auto regBoth = [&](const std::string& idMain, const std::string& idMidi,
@@ -1480,34 +1960,40 @@ public:
             }
         };
 
-        regMain("RMF_CT_OPEN_WORKBENCH", "RMF：打开 5 标签和弦助手与色彩和声工作台",
-                []() { ShowChordWorkbench(); }, "打开 5 标签和弦助手工作台...");
+        g_cmdOpenWorkbench = regMain("RMF_CT_OPEN_WORKBENCH", "RMF：打开 5 标签和弦助手与色彩和声工作台",
+                []() { ShowChordWorkbench(); }, "♫  打开 5 标签和弦助手工作台...");
+
+        g_cmdCreateAndOpen = regMain("RMF_CT_CREATE_AND_OPEN", "RMF：新建 / 定位和弦轨并打开和弦工作台",
+                []() {
+                    EnsureChordTrack(nullptr);
+                    ShowChordWorkbench();
+                }, "♪  新建和弦轨并打开工作台");
 
         regMain("RMF_CT_CREATE_TRACK", "RMF：创建 / 定位受管和弦轨 (RMF Chord Track)",
-                []() { EnsureChordTrack(nullptr); }, "创建 / 定位和弦轨");
+                []() { EnsureChordTrack(nullptr); }, "◎  创建 / 定位和弦轨");
 
         regBoth("RMF_CT_DETECT_MIDI", "RMF_CT_MIDI_DETECT",
                 "RMF：识别选中 MIDI 音符并写入和弦轨",
-                []() { DetectSelectedMidiToChordTrack(); }, "识别选中 MIDI 音符 → 写入和弦轨");
+                []() { DetectSelectedMidiToChordTrack(); }, "⟿  识别选中 MIDI 音符 → 写入和弦轨");
 
         regMain("RMF_CT_GEN_MIDI", "RMF：从和弦轨生成和弦 MIDI 到选中轨",
-                []() { GenerateMidiFromChordTrackToSelectedTrack(); }, "从和弦轨生成和弦 MIDI 到选中轨");
+                []() { GenerateMidiFromChordTrackToSelectedTrack(); }, "♬  从和弦轨生成和弦 MIDI 到选中轨");
 
         regBoth("RMF_CT_INVERT_UP", "RMF_CT_MIDI_INVERT_UP",
                 "RMF：和声 - 选中和弦上转位",
-                []() { ApplyMidiVoicingOp(VoicingOp::InvertUp); }, "和声：选中和弦上转位");
+                []() { ApplyMidiVoicingOp(VoicingOp::InvertUp); }, "↑  和声：选中和弦上转位");
 
         regBoth("RMF_CT_INVERT_DOWN", "RMF_CT_MIDI_INVERT_DOWN",
                 "RMF：和声 - 选中和弦下转位",
-                []() { ApplyMidiVoicingOp(VoicingOp::InvertDown); }, "和声：选中和弦下转位");
+                []() { ApplyMidiVoicingOp(VoicingOp::InvertDown); }, "↓  和声：选中和弦下转位");
 
         regBoth("RMF_CT_DROP2", "RMF_CT_MIDI_DROP2",
                 "RMF：和声 - Drop-2 声部排列",
-                []() { ApplyMidiVoicingOp(VoicingOp::Drop2); }, "和声：Drop-2 声部排列");
+                []() { ApplyMidiVoicingOp(VoicingOp::Drop2); }, "⊞  和声：Drop-2 声部排列");
 
         regBoth("RMF_CT_BASS_OCT", "RMF_CT_MIDI_BASS_OCT",
                 "RMF：和声 - 低音八度加倍",
-                []() { ApplyMidiVoicingOp(VoicingOp::AddBassOctave); }, "和声：低音八度加倍");
+                []() { ApplyMidiVoicingOp(VoicingOp::AddBassOctave); }, "⇟  和声：低音八度加倍");
 
         scaleSyncToken_ = EventBus::Subscribe("scale_assistant.scale_changed", [](const EventPayload& ev) {
             {
@@ -1526,22 +2012,39 @@ public:
             ReaperBridge::PostUiTask([]() { ShowChordWorkbench(); });
         });
 
+        dialogToken_ = Win32DialogObserver::Subscribe([](const WindowEvent& ev) {
+            OnObservedWindowEvent(ev);
+        });
+
+        int hooks = 0;
+        if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+            if (void* tpmAddr = reinterpret_cast<void*>(GetProcAddress(user32, "TrackPopupMenu"))) {
+                if (HookRegistry::RegisterHook(
+                        Id(), "TrackPopupMenu_TCP", tpmAddr,
+                        reinterpret_cast<void*>(&Hook_ChordTrackTcpMenu), g_tcpMenuHook, HookPolicy::Chainable, true)) {
+                    hooks = 1;
+                }
+            }
+        }
+
         timerToken_ = ReaperBridge::AddTimerCallback([]() {
+            EnsureArrangeViewSubclassed();
+            RefreshArrangeBoldCursors();
             PollActiveChordAndBroadcast();
         });
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
             "原生和弦轨与 5 标签色彩和声助手",
-            "按需懒计算秒开 + 自由缩放最大化；含编辑 / 24行色块列表 / 4层同心弧雷达 / 360°双环五度圈 / 华萃康《色彩和声》工作台。",
+            "TCP 右键新建和弦轨 + 双击和弦块直达工作台 + 支持自动后移/原地修改；含编辑 / 24行色块列表 / 4层同心弧雷达 / 360°双环五度圈 / 华萃康《色彩和声》。",
             []() { ShowChordWorkbench(); },
             "打开 5 标签和弦助手",
         });
 
         res.status = ModHealthStatus::Active;
-        res.installedHooks = 0;
+        res.installedHooks = hooks;
         res.registeredActions = actions;
-        res.detail = "Lazy-eval resizable 5-Tab GDI+ Chord Assistant active";
+        res.detail = "True Chord Track (TCP Menu + DblClick Intercept + Lazy 5-Tab Workbench)";
         return res;
     }
 
@@ -1549,10 +2052,14 @@ public:
         g_ctEnabled.store(IsEnabledInState(state), std::memory_order_release);
     }
 
-    void Shutdown(bool /*isProcessTerminating*/) override {
+    void Shutdown(bool isProcessTerminating) override {
         if (timerToken_) {
             ReaperBridge::RemoveTimerCallback(timerToken_);
             timerToken_ = 0;
+        }
+        if (dialogToken_) {
+            Win32DialogObserver::Unsubscribe(dialogToken_);
+            dialogToken_ = 0;
         }
         if (scaleSyncToken_) {
             EventBus::Unsubscribe(scaleSyncToken_);
@@ -1562,6 +2069,12 @@ public:
             EventBus::Unsubscribe(openWbToken_);
             openWbToken_ = 0;
         }
+        if (g_arrangeSubclassed && g_arrangeViewHwnd && IsWindow(g_arrangeViewHwnd)) {
+            RemoveWindowSubclass(g_arrangeViewHwnd, ArrangeViewChordSubclassProc, kArrangeViewSubclassId);
+        }
+        g_arrangeSubclassed = false;
+        g_arrangeViewHwnd = nullptr;
+        HookRegistry::DisableModHooks(Id(), !isProcessTerminating, 300);
         if (g_wbHwnd && IsWindow(g_wbHwnd)) {
             DestroyWindow(g_wbHwnd);
             g_wbHwnd = nullptr;
@@ -1572,6 +2085,7 @@ public:
 
 private:
     uint64_t timerToken_ = 0;
+    Win32DialogObserver::Token dialogToken_ = 0;
     EventBus::Token scaleSyncToken_ = 0;
     EventBus::Token openWbToken_ = 0;
 };

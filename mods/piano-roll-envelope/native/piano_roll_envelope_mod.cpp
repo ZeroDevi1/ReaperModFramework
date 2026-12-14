@@ -181,10 +181,14 @@ struct EditorRecord {
     HWND midiViewHwnd = nullptr;
     HWND pianoViewHwnd = nullptr;
     bool subclassed = false;
+    int lastPlayX = -10000;
+    int lastEditX = -10000;
 };
 
 struct DragState {
     bool active = false;
+    bool rightButtonDrag = false;
+    bool movedPastThreshold = false;
     void* editor = nullptr;
     HWND midiViewHwnd = nullptr;
     HWND pianoViewHwnd = nullptr;
@@ -195,11 +199,17 @@ struct DragState {
     TrackEnvelope* env = nullptr;
     EnvelopeDomain domain;
 
-    EnvTool tool = EnvTool::Parabola;
+    EnvTool tool = EnvTool::Select;
     int hitPointIdx = -1;
     int hitSegIdx = -1;
+    bool segBendMode = false;
     double segOrigTension = 0.0;
+    double segOrigNorm0 = 0.5;
+    double segOrigNorm1 = 0.5;
+    double dragMinDt = -1e9;
+    double dragMaxDt = 1e9;
     bool marqueeSelecting = false;
+    bool additiveMarquee = false;
     POINT startPt = {};
     POINT curPt = {};
     double startTime = 0.0;
@@ -209,19 +219,6 @@ struct DragState {
 
     std::vector<std::pair<double, double>> pencilStroke;
     std::vector<EnvPointData> dragOrigPoints;
-};
-
-struct VelocityBrushState {
-    bool active = false;
-    void* editor = nullptr;
-    HWND midiViewHwnd = nullptr;
-    MediaItem_Take* take = nullptr;
-    int laneIdx = -1;
-    RECT laneInnerRc = {};
-    POINT prevPt = {};
-    POINT curPt = {};
-    bool dirty = false;
-    bool hasSelectionFilter = false;
 };
 
 struct NativeMenuInjectionCtx {
@@ -275,7 +272,7 @@ std::atomic<bool> g_hooksUnavailable{false};
 bool g_modEnabled = true;
 bool g_autoMapCcToEnvelope = true; // 默认开启：点 + 选 CC 通道即以稀疏轨道包络显示编辑
 
-EnvTool g_activeTool = EnvTool::Pencil;
+EnvTool g_activeTool = EnvTool::Select;
 double g_snapQN = 0.25;          // 0=自由, 0.25=1/16, 0.5=1/8, 1.0=1/4, 2.0=1/2, 4.0=1小节
 double g_parabolaTension = 0.55; // [-0.95, +0.95]
 double g_wavePeriodQN = 1.0;     // [0.25, 8.0]
@@ -288,10 +285,10 @@ std::array<EditorRecord, kEditorRingSize> g_editors = {};
 size_t g_editorNext = 0;
 
 DragState g_drag;
-VelocityBrushState g_velBrush;
 void* g_hoverEditor = nullptr;
 int g_hoverLaneIdx = -1;
 int g_hoverPointIdx = -1;
+int g_hoverSegIdx = -1;
 std::string g_toastText;
 ULONGLONG g_toastExpireMs = 0;
 
@@ -1073,17 +1070,30 @@ std::vector<GeneratedNode> BuildToolNodes(
     std::vector<GeneratedNode> nodes;
     if (tool == EnvTool::Pencil) {
         if (pencilStroke.empty()) return nodes;
-        auto sorted = pencilStroke;
-        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        std::vector<std::pair<double, double>> dedup;
-        for (const auto& p : sorted) {
-            if (!dedup.empty() && std::abs(p.first - dedup.back().first) < 0.004) {
-                dedup.back().second = p.second;
-            } else {
-                dedup.push_back(p);
-            }
+        if (pencilStroke.size() == 1) {
+            nodes.push_back(GeneratedNode{pencilStroke[0].first, pencilStroke[0].second, 0, 0.0});
+            return nodes;
         }
-        auto simp = SimplifyCurveRdp(dedup, 0.028);
+        // 原生 REAPER 单调手绘擦除：手势回撤时覆写已划过区间，杜绝锯齿往返折线
+        std::vector<std::pair<double, double>> clean;
+        clean.reserve(pencilStroke.size());
+        const bool drawRight = (pencilStroke.back().first >= pencilStroke.front().first);
+        for (const auto& p : pencilStroke) {
+            if (drawRight) {
+                while (!clean.empty() && clean.back().first >= p.first - 0.003) {
+                    clean.pop_back();
+                }
+            } else {
+                while (!clean.empty() && clean.back().first <= p.first + 0.003) {
+                    clean.pop_back();
+                }
+            }
+            clean.push_back(p);
+        }
+        if (!drawRight) {
+            std::reverse(clean.begin(), clean.end());
+        }
+        auto simp = SimplifyCurveRdp(clean, 0.016);
         for (const auto& p : simp) {
             nodes.push_back(GeneratedNode{p.first, p.second, 0, 0.0});
         }
@@ -1419,6 +1429,39 @@ void RenderNativeEnvelopeLane(
             prevY = py;
         }
 
+        // 悬停线段高亮（原生 REAPER 反馈：提示可直接上下拖拽线段或 Alt+拖弯曲）
+        if (g_hoverEditor == editor && g_hoverLaneIdx == laneIdx && g_hoverSegIdx >= 0 &&
+            CountEnvelopePoints && GetEnvelopePoint) {
+            const int ptCount = CountEnvelopePoints(laneEnv.env);
+            if (g_hoverSegIdx + 1 < ptCount) {
+                double tA = 0, vA = 0, tnA = 0, tB = 0, vB = 0, tnB = 0;
+                int shA = 0, shB = 0;
+                bool sA = false, sB = false;
+                if (GetEnvelopePoint(laneEnv.env, g_hoverSegIdx, &tA, &vA, &shA, &tnA, &sA) &&
+                    GetEnvelopePoint(laneEnv.env, g_hoverSegIdx + 1, &tB, &vB, &shB, &tnB, &sB)) {
+                    const int xA = static_cast<int>(std::round(EditorProjTimeToX(editor, tA)));
+                    const int xB = static_cast<int>(std::round(EditorProjTimeToX(editor, tB)));
+                    const int segs = std::clamp(std::abs(xB - xA) / 4, 2, 48);
+                    const double nA = RawToNorm(dom, vA);
+                    const double nB = RawToNorm(dom, vB);
+                    int pX = xA;
+                    int pY = std::clamp(static_cast<int>(std::round(NormToLaneY(nA, rc))), y0 + 2, y1 - 2);
+                    const uint32_t colSegHi = LiceRgb(16, 178, 108);
+                    for (int s = 1; s <= segs; ++s) {
+                        const double u = static_cast<double>(s) / static_cast<double>(segs);
+                        const double t = tA + (tB - tA) * u;
+                        const double nv = EvalPreviewSegment(u, nA, nB, shA, tnA);
+                        const int cX = static_cast<int>(std::round(EditorProjTimeToX(editor, t)));
+                        const int cY = std::clamp(static_cast<int>(std::round(NormToLaneY(nv, rc))), y0 + 2, y1 - 2);
+                        g_lice.lineInt(liceBmp, pX, pY, cX, cY, colSegHi, 1.0f, 0, true);
+                        g_lice.lineInt(liceBmp, pX, pY - 1, cX, cY - 1, colSegHi, 0.70f, 0, true);
+                        pX = cX;
+                        pY = cY;
+                    }
+                }
+            }
+        }
+
         if (CountEnvelopePoints && GetEnvelopePoint) {
             const int ptCount = CountEnvelopePoints(laneEnv.env);
             for (int i = 0; i < ptCount; ++i) {
@@ -1430,11 +1473,19 @@ void RenderNativeEnvelopeLane(
                 if (px < -6 || px > viewW + 6) continue;
                 const int py = std::clamp(static_cast<int>(std::round(NormToLaneY(RawToNorm(dom, rawVal), rc))), y0 + 3, y1 - 3);
                 const bool hovered = (g_hoverEditor == editor && g_hoverLaneIdx == laneIdx && g_hoverPointIdx == i);
-                const int r = (hovered || selected) ? 3 : 2;
-                const uint32_t fillCol = selected ? LiceRgb(245, 158, 11) : (hovered ? LiceRgb(251, 191, 36) : LiceRgb(255, 255, 255));
-                const uint32_t edgeCol = (selected || hovered) ? LiceRgb(180, 83, 9) : LiceRgb(21, 115, 71);
-                g_lice.fillRect(liceBmp, px - r, py - r, r * 2 + 1, r * 2 + 1, fillCol, 1.0f, 0);
-                DrawLiceRectOutline(liceBmp, px - r, py - r, r * 2 + 1, r * 2 + 1, edgeCol, 1.0f);
+                // 原生 REAPER 圆润节点风格（未选中实心绿点，选中/悬停白心亮环）
+                const uint32_t edgeCol = (selected || hovered) ? LiceRgb(16, 128, 78) : LiceRgb(20, 112, 68);
+                const uint32_t fillCol = selected ? LiceRgb(255, 255, 255) : (hovered ? LiceRgb(236, 253, 245) : LiceRgb(32, 160, 96));
+                if (selected || hovered) {
+                    g_lice.fillRect(liceBmp, px - 3, py - 2, 7, 5, edgeCol, 1.0f, 0);
+                    g_lice.fillRect(liceBmp, px - 2, py - 3, 5, 7, edgeCol, 1.0f, 0);
+                    g_lice.fillRect(liceBmp, px - 2, py - 1, 5, 3, fillCol, 1.0f, 0);
+                    g_lice.fillRect(liceBmp, px - 1, py - 2, 3, 5, fillCol, 1.0f, 0);
+                } else {
+                    g_lice.fillRect(liceBmp, px - 2, py - 1, 5, 3, edgeCol, 1.0f, 0);
+                    g_lice.fillRect(liceBmp, px - 1, py - 2, 3, 5, edgeCol, 1.0f, 0);
+                    g_lice.fillRect(liceBmp, px - 1, py - 1, 3, 3, fillCol, 1.0f, 0);
+                }
             }
         }
     } else {
@@ -1443,15 +1494,17 @@ void RenderNativeEnvelopeLane(
         g_lice.lineInt(liceBmp, 0, baseY, viewW - 1, baseY, LiceRgb(34, 166, 98), 0.45f, 0, false);
     }
 
-    // 5. 若当前通道正在拖拽 Cubase 曲线工具或框选，绘制简洁实时预览
+    // 5. 若当前通道正在拖拽框选或曲线工具，绘制原生 REAPER 风格实时预览
     if (g_drag.active && g_drag.editor == editor && g_drag.laneIdx == laneIdx) {
         if (g_drag.marqueeSelecting) {
-            const int rx0 = static_cast<int>((std::min)(g_drag.startPt.x, g_drag.curPt.x));
-            const int ry0 = std::clamp(static_cast<int>((std::min)(g_drag.startPt.y, g_drag.curPt.y)), y0, y1 - 1);
-            const int rx1 = static_cast<int>((std::max)(g_drag.startPt.x, g_drag.curPt.x));
-            const int ry1 = std::clamp(static_cast<int>((std::max)(g_drag.startPt.y, g_drag.curPt.y)), y0, y1 - 1);
-            g_lice.fillRect(liceBmp, rx0, ry0, rx1 - rx0, ry1 - ry0, LiceRgb(25, 135, 84), 0.16f, 0);
-            DrawLiceRectOutline(liceBmp, rx0, ry0, rx1 - rx0, ry1 - ry0, LiceRgb(25, 135, 84), 0.85f);
+            if (!g_drag.rightButtonDrag || g_drag.movedPastThreshold) {
+                const int rx0 = static_cast<int>((std::min)(g_drag.startPt.x, g_drag.curPt.x));
+                const int ry0 = std::clamp(static_cast<int>((std::min)(g_drag.startPt.y, g_drag.curPt.y)), y0, y1 - 1);
+                const int rx1 = static_cast<int>((std::max)(g_drag.startPt.x, g_drag.curPt.x));
+                const int ry1 = std::clamp(static_cast<int>((std::max)(g_drag.startPt.y, g_drag.curPt.y)), y0, y1 - 1);
+                g_lice.fillRect(liceBmp, rx0, ry0, rx1 - rx0, ry1 - ry0, LiceRgb(36, 44, 56), 0.14f, 0);
+                DrawLiceRectOutline(liceBmp, rx0, ry0, rx1 - rx0, ry1 - ry0, LiceRgb(68, 80, 98), 0.90f);
+            }
         } else if (g_drag.tool == EnvTool::Erase) {
             const int rx0 = std::clamp(static_cast<int>((std::min)(g_drag.startPt.x, g_drag.curPt.x)), 0, viewW - 1);
             const int rx1 = std::clamp(static_cast<int>((std::max)(g_drag.startPt.x, g_drag.curPt.x)), 0, viewW - 1);
@@ -1461,7 +1514,8 @@ void RenderNativeEnvelopeLane(
             const auto preview = BuildToolNodes(
                 g_drag.tool, g_drag.startTime, g_drag.startNorm,
                 g_drag.curTime, g_drag.curNorm, g_drag.pencilStroke);
-            const uint32_t colPrev = LiceRgb(217, 119, 6);
+            // 与原生包络同色系青绿实时预览（松手即 1:1 落盘，消除突兀橙线割裂感）
+            const uint32_t colPrev = LiceRgb(16, 148, 92);
             if (preview.size() >= 2) {
                 for (size_t i = 0; i + 1 < preview.size(); ++i) {
                     const auto& a = preview[i];
@@ -1487,8 +1541,33 @@ void RenderNativeEnvelopeLane(
             for (const auto& n : preview) {
                 const int nx = static_cast<int>(std::round(EditorProjTimeToX(editor, n.time)));
                 const int ny = std::clamp(static_cast<int>(std::round(NormToLaneY(n.norm, rc))), y0 + 3, y1 - 3);
-                g_lice.fillRect(liceBmp, nx - 2, ny - 2, 5, 5, LiceRgb(255, 251, 235), 1.0f, 0);
+                g_lice.fillRect(liceBmp, nx - 2, ny - 2, 5, 5, LiceRgb(240, 253, 244), 1.0f, 0);
                 DrawLiceRectOutline(liceBmp, nx - 2, ny - 2, 5, 5, colPrev, 1.0f);
+            }
+        }
+
+        // 拖拽节点/线段/绘制时，在光标旁显示紧凑原生数值读数
+        if (!g_drag.marqueeSelecting && innerH >= 24 && g_lice.TextReady()) {
+            const int fontPx = std::clamp(11 * GetEditorDpiScale256(editor) / 256, 11, 13);
+            if (void* font = EnsureBadgeFont(fontPx)) {
+                char valBuf[64] = {};
+                if (g_drag.hitSegIdx >= 0 && g_drag.segBendMode) {
+                    const double dy = static_cast<double>(g_drag.startPt.y - g_drag.curPt.y);
+                    const double tn = std::clamp(g_drag.segOrigTension + dy / 90.0, -0.95, 0.95);
+                    sprintf_s(valBuf, sizeof(valBuf), "曲率 %+.2f", tn);
+                } else if (laneEnv.ccNum >= 0 && laneEnv.ccNum <= 127) {
+                    const int ccVal = std::clamp(static_cast<int>(std::round(g_drag.curNorm * 127.0)), 0, 127);
+                    sprintf_s(valBuf, sizeof(valBuf), "CC%d: %d", laneEnv.ccNum, ccVal);
+                } else {
+                    const int pct = std::clamp(static_cast<int>(std::round(g_drag.curNorm * 100.0)), 0, 100);
+                    sprintf_s(valBuf, sizeof(valBuf), "%d%%", pct);
+                }
+                const int tx = std::clamp(static_cast<int>(g_drag.curPt.x) + 10, 6, (std::max)(6, viewW - 76));
+                const int ty = std::clamp(static_cast<int>(g_drag.curPt.y) - fontPx - 6, y0 + 2, (std::max)(y0 + 2, y1 - fontPx - 4));
+                g_lice.fillRect(liceBmp, tx - 3, ty - 1, 68, fontPx + 4, LiceRgb(38, 42, 48), 0.86f, 0);
+                RECT tr{tx, ty, tx + 64, ty + fontPx + 3};
+                g_lice.setTextColor(font, LiceRgb(235, 240, 245));
+                g_lice.drawText(font, liceBmp, valBuf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
         }
     }
@@ -1543,7 +1622,7 @@ HMENU BuildEnvelopeBindingSubmenu(MediaTrack* track, int laneType, const Resolve
                     act.fxIdx = fxNum;
                     act.paramIdx = pNum;
                     const UINT id = RegisterMenuAction(nextId, std::move(act));
-                    AppendMenuTextW(sub, MF_STRING, id, std::string("最近触碰: ") + fxName + " · " + pName);
+                    AppendMenuTextW(sub, MF_STRING, id, std::string("⚡  最近触碰: ") + fxName + " · " + pName);
                     AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
                 }
             }
@@ -1595,7 +1674,7 @@ HMENU BuildEnvelopeBindingSubmenu(MediaTrack* track, int laneType, const Resolve
             sprintf_s(title, sizeof(title), "CC %02d - %02d", ccStart, ccEnd);
             AppendMenuTextW(ccRoot, MF_POPUP, reinterpret_cast<UINT_PTR>(grpSub), title);
         }
-        AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(ccRoot), "MIDI CC 稀疏包络（全部 CC 0-127）");
+        AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(ccRoot), "∿  MIDI CC 稀疏包络（全部 CC 0-127）");
     }
 
     // 3. 当前轨所有 VST 音源 / FX 插件完整参数列表（无 48 个截断限制，超出 36 个自动分组分页）
@@ -1649,7 +1728,7 @@ HMENU BuildEnvelopeBindingSubmenu(MediaTrack* track, int laneType, const Resolve
             ++shownFx;
         }
         if (shownFx > 0) {
-            AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(fxRoot), "VST 音源 / FX 插件参数");
+            AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(fxRoot), "⚙  VST 音源 / FX 插件参数");
         } else {
             DestroyMenu(fxRoot);
         }
@@ -1663,20 +1742,20 @@ HMENU BuildEnvelopeBindingSubmenu(MediaTrack* track, int laneType, const Resolve
         act.kind = MenuEntryAction::Kind::ToggleAutoCcEnv;
         const UINT id = RegisterMenuAction(nextId, std::move(act));
         AppendMenuTextW(sub, MF_STRING | (g_autoMapCcToEnvelope ? MF_CHECKED : 0), id,
-                        "CC 通道默认以稀疏包络显示");
+                        "◎  CC 通道默认以稀疏包络显示");
     }
     if (cur.isEnvelopeLane) {
         MenuEntryAction act;
         act.kind = MenuEntryAction::Kind::UnbindToRawCc;
         const UINT id = RegisterMenuAction(nextId, std::move(act));
-        AppendMenuTextW(sub, MF_STRING, id, "本通道恢复为普通 MIDI CC / 力度");
+        AppendMenuTextW(sub, MF_STRING, id, "↩  本通道恢复为普通 MIDI CC / 力度");
     }
     if (laneType >= 0 && laneType <= 127) {
         MenuEntryAction act;
         act.kind = MenuEntryAction::Kind::ConvertTakeCc;
         act.intVal = laneType;
         const UINT id = RegisterMenuAction(nextId, std::move(act));
-        AppendMenuTextW(sub, MF_STRING, id, "转换片段 " + FormatCcShortName(laneType) + " 为稀疏包络并清空原 CC");
+        AppendMenuTextW(sub, MF_STRING, id, "⇄  转换片段 " + FormatCcShortName(laneType) + " 为稀疏包络并清空原 CC");
     }
     return sub;
 }
@@ -1686,14 +1765,14 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
     if (!sub) return nullptr;
     struct ToolItem { EnvTool tool; const char* text; };
     constexpr ToolItem kItems[] = {
-        {EnvTool::Select, "对象选择 / 拖点 / 拖线段弯曲\t1"},
-        {EnvTool::Pencil, "画笔（松手自动 RDP 抽稀）\t2"},
-        {EnvTool::Line, "线（2 点直线）\t3"},
-        {EnvTool::Parabola, "抛物线（2 点原生 Bezier）\t4"},
-        {EnvTool::Sine, "正弦波（Slow Start/End）\t5"},
-        {EnvTool::Triangle, "三角波\t6"},
-        {EnvTool::Square, "方波（Square 阶梯）\t7"},
-        {EnvTool::Erase, "擦除工具\t8"},
+        {EnvTool::Select, "↖  对象选择 / 框选 / 拖点 / 拖线段\t1"},
+        {EnvTool::Pencil, "✎  画笔（单调手绘 + 自动抽稀）\t2"},
+        {EnvTool::Line, "╱  线（2 点直线）\t3"},
+        {EnvTool::Parabola, "⌒  抛物线（2 点原生 Bezier）\t4"},
+        {EnvTool::Sine, "∿  正弦波（Slow Start/End）\t5"},
+        {EnvTool::Triangle, "∧  三角波\t6"},
+        {EnvTool::Square, "⊓  方波（Square 阶梯）\t7"},
+        {EnvTool::Erase, "⌫  擦除工具\t8"},
     };
     for (const auto& it : kItems) {
         MenuEntryAction act;
@@ -1725,7 +1804,7 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
         const bool chk = std::abs(g_snapQN - s.qn) < 0.01;
         AppendMenuTextW(snapSub, MF_STRING | (chk ? MF_CHECKED : 0), id, s.text);
     }
-    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(snapSub), "网格吸附精度");
+    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(snapSub), "⊞  网格吸附精度");
 
     // 抛物线弯曲度预设
     HMENU tensSub = CreatePopupMenu();
@@ -1745,7 +1824,7 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
         const bool chk = std::abs(g_parabolaTension - t.v) < 0.05;
         AppendMenuTextW(tensSub, MF_STRING | (chk ? MF_CHECKED : 0), id, t.text);
     }
-    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(tensSub), "抛物线弯曲度（或 Alt+滚轮）");
+    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(tensSub), "⌒  抛物线弯曲度（或 Alt+滚轮）");
 
     // 波形周期预设
     HMENU perSub = CreatePopupMenu();
@@ -1765,7 +1844,7 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
         const bool chk = std::abs(g_wavePeriodQN - p.qn) < 0.05;
         AppendMenuTextW(perSub, MF_STRING | (chk ? MF_CHECKED : 0), id, p.text);
     }
-    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(perSub), "正弦/三角/方波周期（或 Alt+滚轮）");
+    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(perSub), "∿  正弦/三角/方波周期（或 Alt+滚轮）");
 
     return sub;
 }
@@ -1900,12 +1979,12 @@ void ShowEnvelopeLaneContextMenu(void* editor, HWND midiViewHwnd, int laneType, 
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    // 顶层直接给出 Cubase 同款“工具”子菜单（和图 2 一致）+ 快捷工具区
+    // 顶层直接给出包络工具与参数绑定（统一单色 Unicode 图标左对齐）
     if (HMENU toolsSub = BuildCubaseToolsSubmenu(nextId)) {
-        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(toolsSub), "工具（Cubase 包络工具）");
+        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(toolsSub), "✎  工具（包络绘制工具）");
     }
     if (HMENU envSub = BuildEnvelopeBindingSubmenu(track, laneType, laneEnv, nextId)) {
-        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(envSub), "切换本通道包络 / FX 参数");
+        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(envSub), "∿  切换本通道包络 / FX 参数");
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1914,17 +1993,17 @@ void ShowEnvelopeLaneContextMenu(void* editor, HWND midiViewHwnd, int laneType, 
         {
             MenuEntryAction act;
             act.kind = MenuEntryAction::Kind::SimplifyEnv;
-            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "抽稀瘦身当前包络（合并冗余点）");
+            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "◈  抽稀瘦身当前包络（合并冗余点）");
         }
         {
             MenuEntryAction act;
             act.kind = MenuEntryAction::Kind::DeleteSelectedPts;
-            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "删除选中包络点\tDel");
+            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "✕  删除选中包络点\tDel");
         }
         {
             MenuEntryAction act;
             act.kind = MenuEntryAction::Kind::ClearVisiblePts;
-            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "清空当前视图范围内包络点");
+            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "⌫  清空当前视图范围内包络点");
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
@@ -1934,12 +2013,12 @@ void ShowEnvelopeLaneContextMenu(void* editor, HWND midiViewHwnd, int laneType, 
         act.kind = MenuEntryAction::Kind::ConvertTakeCc;
         act.intVal = laneType;
         AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)),
-                        "一键将片段 " + FormatCcShortName(laneType) + " 转为稀疏包络并清空原 CC");
+                        "⇄  一键将片段 " + FormatCcShortName(laneType) + " 转为稀疏包络并清空原 CC");
     }
     {
         MenuEntryAction act;
         act.kind = MenuEntryAction::Kind::UnbindToRawCc;
-        AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "本通道恢复为普通 MIDI CC 显示");
+        AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "↩  本通道恢复为普通 MIDI CC 显示");
     }
 
     const UINT cmd = static_cast<UINT>(TrackPopupMenu(
@@ -2026,121 +2105,6 @@ bool HitTestEnvelopeLaneAtPoint(
     outLaneType = laneType;
     outInnerRc = RECT{0, laneTopY + divH, mvRc.right, laneTopY + laneH};
     return true;
-}
-
-bool HitTestVelocityLaneAtPoint(
-    void* editor,
-    HWND midiViewHwnd,
-    POINT pt,
-    int& outLaneIdx,
-    RECT& outInnerRc,
-    MediaItem_Take*& outTake) {
-    outLaneIdx = -1;
-    outTake = nullptr;
-    if (!g_modEnabled || !editor || !g_abi.valid || !g_abi.hitTestVelLane) return false;
-    int laneTopY = 0, laneH = 0;
-    const int laneIdx = g_abi.hitTestVelLane(editor, pt.y, &laneTopY, &laneH, 0);
-    if (laneIdx < 0) return false;
-    const int divH = GetLaneDividerHeight(editor);
-    if (pt.y < laneTopY + divH) return false;
-    if (GetCCLaneType(editor, laneIdx) != -1) return false; // 仅原生力度栏 (-1)
-
-    MediaItem* item = nullptr;
-    MediaTrack* track = nullptr;
-    if (!GetEditorContext(editor, outTake, item, track) || !outTake) return false;
-
-    // 若用户显式将 -1 绑定成了某条轨道包络，则走包络模式而非力度刷绘
-    const ResolvedLaneEnv res = ResolveLaneEnvelope(track, -1);
-    if (res.isEnvelopeLane) return false;
-
-    RECT mvRc = {};
-    GetClientRect(midiViewHwnd, &mvRc);
-    outLaneIdx = laneIdx;
-    outInnerRc = RECT{0, laneTopY + divH, mvRc.right, laneTopY + laneH};
-    return true;
-}
-
-bool ApplyVelocityBrushSegment(
-    void* editor,
-    MediaItem_Take* take,
-    const RECT& innerRc,
-    POINT p0,
-    POINT p1,
-    bool filterSelectedOnly) {
-    if (!take || !MIDI_CountEvts || !MIDI_GetNote || !MIDI_SetNote || !MIDI_GetProjTimeFromPPQPos) return false;
-    int noteCnt = 0, ccCnt = 0, txtCnt = 0;
-    MIDI_CountEvts(take, &noteCnt, &ccCnt, &txtCnt);
-    if (noteCnt <= 0) return false;
-
-    const double xMin = static_cast<double>((std::min)(p0.x, p1.x)) - 10.0;
-    const double xMax = static_cast<double>((std::max)(p0.x, p1.x)) + 10.0;
-    const bool isSingleClick = (std::abs(p1.x - p0.x) <= 2 && std::abs(p1.y - p0.y) <= 2);
-
-    bool changed = false;
-    bool noSort = true;
-    int closestIdx = -1;
-    double closestDist = 18.0; // 单击时自动吸附最近 18px 内的音符，无需精准瞄准 2px 细竖线
-
-    for (int i = 0; i < noteCnt; ++i) {
-        bool sel = false, muted = false;
-        double startPpq = 0.0, endPpq = 0.0;
-        int ch = 0, pitch = 0, vel = 0;
-        if (!MIDI_GetNote(take, i, &sel, &muted, &startPpq, &endPpq, &ch, &pitch, &vel)) continue;
-        if (filterSelectedOnly && !sel) continue;
-
-        const double noteSec = MIDI_GetProjTimeFromPPQPos(take, startPpq);
-        const double nx = EditorProjTimeToX(editor, noteSec);
-        if (nx < xMin || nx > xMax) continue;
-
-        if (isSingleClick) {
-            const double d = std::abs(nx - static_cast<double>(p1.x));
-            if (d < closestDist) {
-                closestDist = d;
-                closestIdx = i;
-            }
-            continue;
-        }
-
-        const double spanX = static_cast<double>(p1.x - p0.x);
-        const double u = (std::abs(spanX) > 1.0)
-                             ? std::clamp((nx - static_cast<double>(p0.x)) / spanX, 0.0, 1.0)
-                             : 1.0;
-        const double interpY = static_cast<double>(p0.y) + (static_cast<double>(p1.y) - static_cast<double>(p0.y)) * u;
-        const double norm = LaneYToNorm(interpY, innerRc);
-        int newVel = std::clamp(static_cast<int>(std::round(norm * 126.0)) + 1, 1, 127);
-        if (newVel != vel) {
-            MIDI_SetNote(take, i, &sel, &muted, &startPpq, &endPpq, &ch, &pitch, &newVel, &noSort);
-            changed = true;
-        }
-    }
-
-    if (isSingleClick && closestIdx >= 0) {
-        bool sel = false, muted = false;
-        double startPpq = 0.0, endPpq = 0.0;
-        int ch = 0, pitch = 0, vel = 0;
-        if (MIDI_GetNote(take, closestIdx, &sel, &muted, &startPpq, &endPpq, &ch, &pitch, &vel)) {
-            const double norm = LaneYToNorm(static_cast<double>(p1.y), innerRc);
-            int newVel = std::clamp(static_cast<int>(std::round(norm * 126.0)) + 1, 1, 127);
-            if (newVel != vel) {
-                MIDI_SetNote(take, closestIdx, &sel, &muted, &startPpq, &endPpq, &ch, &pitch, &newVel, &noSort);
-                changed = true;
-            }
-        }
-    }
-    return changed;
-}
-
-bool TakeHasSelectedNotes(MediaItem_Take* take) {
-    if (!take || !MIDI_CountEvts || !MIDI_GetNote) return false;
-    int noteCnt = 0, ccCnt = 0, txtCnt = 0;
-    MIDI_CountEvts(take, &noteCnt, &ccCnt, &txtCnt);
-    for (int i = 0; i < noteCnt; ++i) {
-        bool sel = false, muted = false;
-        double s = 0, e = 0;
-        int c = 0, p = 0, v = 0;
-        if (MIDI_GetNote(take, i, &sel, &muted, &s, &e, &c, &p, &v) && sel) return true;
-    }
-    return false;
 }
 
 void RenderGlobalChordAndMarkerStrip(void* editor, void* liceBmp, int viewW) {
@@ -2258,6 +2222,237 @@ TrackEnvelope* EnsureLaneEnvelopeForWrite(MediaTrack* track, int laneType, const
     return nullptr;
 }
 
+void CommitAndFinishDrag(HWND hwnd, void* editor, bool allowRightClickMenu) {
+    if (!g_drag.active || g_drag.midiViewHwnd != hwnd) return;
+
+    // 关键：先整体移出并清空 g_drag，再调用 ReleaseCapture()！
+    // Windows 的 ReleaseCapture() 会同步触发 WM_CAPTURECHANGED，若先释放捕获会导致 g_drag 被提前清空而无法落盘。
+    DragState drag = std::move(g_drag);
+    g_drag = {};
+
+    if (GetCapture() == hwnd) {
+        ReleaseCapture();
+    }
+
+    if (drag.rightButtonDrag) {
+        if (!drag.movedPastThreshold) {
+            if (allowRightClickMenu) {
+                MediaItem_Take* take = nullptr;
+                MediaItem* item = nullptr;
+                MediaTrack* tr = nullptr;
+                if (GetEditorContext(editor, take, item, tr) && tr) {
+                    const ResolvedLaneEnv res = ResolveLaneEnvelope(tr, drag.laneType);
+                    if (res.isEnvelopeLane) {
+                        POINT sp = drag.curPt;
+                        ClientToScreen(hwnd, &sp);
+                        ShowEnvelopeLaneContextMenu(editor, hwnd, drag.laneType, res, sp);
+                    }
+                }
+            }
+            InvalidateEditorLanes(editor);
+            return;
+        }
+        // 右键框选（100% 对齐 REAPER 主窗口包络右键框选逻辑）
+        if (drag.env && SetEnvelopePoint) {
+            const int rx0 = (std::min)(drag.startPt.x, drag.curPt.x);
+            const int rx1 = (std::max)(drag.startPt.x, drag.curPt.x);
+            const int ry0 = (std::min)(drag.startPt.y, drag.curPt.y);
+            const int ry1 = (std::max)(drag.startPt.y, drag.curPt.y);
+            const auto pts = ReadEnvelopePoints(drag.env, drag.domain);
+            bool noSort = true;
+            for (const auto& p : pts) {
+                const int px = static_cast<int>(std::round(EditorProjTimeToX(editor, p.time)));
+                const int py = static_cast<int>(std::round(NormToLaneY(p.norm, drag.laneInnerRc)));
+                const bool inside = (px >= rx0 && px <= rx1 && py >= ry0 && py <= ry1);
+                bool sel = drag.additiveMarquee ? (p.selected || inside) : inside;
+                SetEnvelopePoint(drag.env, p.index, nullptr, nullptr, nullptr, nullptr, &sel, &noSort);
+            }
+            if (UpdateArrange) UpdateArrange();
+        }
+        InvalidateEditorLanes(editor);
+        return;
+    }
+
+    if (drag.env) {
+        if (drag.tool == EnvTool::Select) {
+            if (drag.marqueeSelecting && SetEnvelopePoint) {
+                const auto pts = ReadEnvelopePoints(drag.env, drag.domain);
+                bool noSort = true;
+                if (!drag.movedPastThreshold) {
+                    // 单击空白处：清除所有选中点（若未按 Shift）
+                    if (!drag.additiveMarquee) {
+                        for (const auto& p : pts) {
+                            if (p.selected) {
+                                bool sel = false;
+                                SetEnvelopePoint(drag.env, p.index, nullptr, nullptr, nullptr, nullptr, &sel, &noSort);
+                            }
+                        }
+                    }
+                } else {
+                    const int rx0 = (std::min)(drag.startPt.x, drag.curPt.x);
+                    const int rx1 = (std::max)(drag.startPt.x, drag.curPt.x);
+                    const int ry0 = (std::min)(drag.startPt.y, drag.curPt.y);
+                    const int ry1 = (std::max)(drag.startPt.y, drag.curPt.y);
+                    for (const auto& p : pts) {
+                        const int px = static_cast<int>(std::round(EditorProjTimeToX(editor, p.time)));
+                        const int py = static_cast<int>(std::round(NormToLaneY(p.norm, drag.laneInnerRc)));
+                        const bool inside = (px >= rx0 && px <= rx1 && py >= ry0 && py <= ry1);
+                        bool sel = drag.additiveMarquee ? (p.selected || inside) : inside;
+                        SetEnvelopePoint(drag.env, p.index, nullptr, nullptr, nullptr, nullptr, &sel, &noSort);
+                    }
+                }
+                if (UpdateArrange) UpdateArrange();
+            } else if (drag.hitPointIdx >= 0 || drag.hitSegIdx >= 0) {
+                ScopedUndoBlock undo("RMF：编辑包络点/线段");
+                if (Envelope_SortPoints) Envelope_SortPoints(drag.env);
+                if (UpdateArrange) UpdateArrange();
+            }
+        } else if (drag.tool == EnvTool::Erase) {
+            if (DeleteEnvelopePointRange && Envelope_SortPoints) {
+                const double t0 = (std::min)(drag.startTime, drag.curTime);
+                const double t1 = (std::max)(drag.startTime, drag.curTime);
+                ScopedUndoBlock undo("RMF：擦除区间包络点");
+                DeleteEnvelopePointRange(drag.env, t0 - 0.01, t1 + 0.01);
+                Envelope_SortPoints(drag.env);
+                if (UpdateArrange) UpdateArrange();
+            }
+        } else {
+            const auto nodes = BuildToolNodes(
+                drag.tool, drag.startTime, drag.startNorm,
+                drag.curTime, drag.curNorm, drag.pencilStroke);
+            if (!nodes.empty()) {
+                std::string undoDesc = std::string("RMF：") + ToolDisplayName(drag.tool) + " 绘制稀疏包络";
+                CommitGeneratedNodes(drag.env, drag.domain, nodes, undoDesc.c_str());
+                char msgBuf[128] = {};
+                sprintf_s(msgBuf, sizeof(msgBuf), "已写入 %zu 个矢量点（%s）", nodes.size(), ToolDisplayName(drag.tool));
+                SetToast(msgBuf, editor);
+            }
+        }
+    }
+
+    InvalidateEditorLanes(editor);
+}
+
+void ComputeDragTimeBounds(const std::vector<EnvPointData>& pts, int hitIdx, double& outMinDt, double& outMaxDt) noexcept {
+    // 计算选中点组可安全移动的时间偏移范围 [outMinDt, outMaxDt]，杜绝拖拽越界导致 REAPER 内部点索引错乱跳动
+    outMinDt = -1e9;
+    outMaxDt = 1e9;
+    const size_t n = pts.size();
+    for (size_t i = 0; i < n; ++i) {
+        const bool isMoving = (pts[i].selected || pts[i].index == hitIdx);
+        if (!isMoving) continue;
+        outMinDt = (std::max)(outMinDt, -pts[i].time);
+        // 向左查找最近的未选中点
+        for (size_t l = i; l > 0; --l) {
+            if (!pts[l - 1].selected && pts[l - 1].index != hitIdx) {
+                outMinDt = (std::max)(outMinDt, (pts[l - 1].time + 0.002) - pts[i].time);
+                break;
+            }
+        }
+        // 向右查找最近的未选中点
+        for (size_t r = i + 1; r < n; ++r) {
+            if (!pts[r].selected && pts[r].index != hitIdx) {
+                outMaxDt = (std::min)(outMaxDt, (pts[r].time - 0.002) - pts[i].time);
+                break;
+            }
+        }
+    }
+    if (outMinDt > outMaxDt) {
+        outMinDt = 0.0;
+        outMaxDt = 0.0;
+    }
+}
+
+void DrawBoldPianoRollCursors(HWND hwnd, void* editor) noexcept {
+    if (!hwnd || !editor || !g_abi.valid) return;
+    RECT rc = {};
+    if (!GetClientRect(hwnd, &rc) || rc.right <= 4 || rc.bottom <= 4) return;
+    const int rulerH = (GetEditorDpiScale256(editor) << 6) / 256;
+    const int topY = (std::min)(rulerH, static_cast<int>(rc.bottom));
+
+    int editX = -10000;
+    if (GetCursorPositionEx) {
+        editX = static_cast<int>(std::round(EditorProjTimeToX(editor, GetCursorPositionEx(nullptr))));
+    }
+    int playX = -10000;
+    const bool playing = GetPlayStateEx && ((GetPlayStateEx(nullptr) & 1) != 0);
+    if (playing && GetPlayPositionEx) {
+        playX = static_cast<int>(std::round(EditorProjTimeToX(editor, GetPlayPositionEx(nullptr))));
+    }
+
+    for (auto& rec : g_editors) {
+        if (rec.midiViewHwnd == hwnd) {
+            rec.lastEditX = editX;
+            rec.lastPlayX = playX;
+            break;
+        }
+    }
+
+    HDC hdc = GetDC(hwnd);
+    if (!hdc) return;
+
+    // 1. 清晰 2px 编辑光标（深炭黑，浅色纸面钢琴卷帘上清晰醒目）
+    const int clientW = static_cast<int>(rc.right);
+    if (editX >= 0 && editX < clientW) {
+        HBRUSH editBr = CreateSolidBrush(RGB(22, 28, 38));
+        RECT er{editX, topY, (std::min)(clientW, editX + 2), rc.bottom};
+        FillRect(hdc, &er, editBr);
+        DeleteObject(editBr);
+    }
+
+    // 2. 醒目 3px 播放线（亮琥珀橙芯 + 清晰边界，一眼锁定播放进度）
+    if (playing && playX >= 0 && playX < clientW) {
+        HBRUSH edgeBr = CreateSolidBrush(RGB(205, 98, 0));
+        HBRUSH coreBr = CreateSolidBrush(RGB(255, 152, 16));
+        RECT outer{(std::max)(0, playX - 1), topY, (std::min)(clientW, playX + 2), rc.bottom};
+        FillRect(hdc, &outer, edgeBr);
+        RECT inner{playX, topY, (std::min)(clientW, playX + 1), rc.bottom};
+        FillRect(hdc, &inner, coreBr);
+        DeleteObject(coreBr);
+        DeleteObject(edgeBr);
+    }
+
+    ReleaseDC(hwnd, hdc);
+}
+
+void RefreshPlayingMidiViewCursors() noexcept {
+    if (!g_abi.valid || !GetPlayStateEx || !GetPlayPositionEx) return;
+    const bool playing = ((GetPlayStateEx(nullptr) & 1) != 0);
+    const double playSec = playing ? GetPlayPositionEx(nullptr) : -1.0;
+    const double editSec = GetCursorPositionEx ? GetCursorPositionEx(nullptr) : -1.0;
+
+    for (auto& rec : g_editors) {
+        if (!rec.subclassed || !rec.editor || !rec.midiViewHwnd || !IsWindow(rec.midiViewHwnd) || !IsWindowVisible(rec.midiViewHwnd)) {
+            continue;
+        }
+        RECT rc = {};
+        if (!GetClientRect(rec.midiViewHwnd, &rc) || rc.right <= 4) continue;
+        const int rulerH = (GetEditorDpiScale256(rec.editor) << 6) / 256;
+
+        const int newPlayX = playing ? static_cast<int>(std::round(EditorProjTimeToX(rec.editor, playSec))) : -10000;
+        const int newEditX = (editSec >= 0.0) ? static_cast<int>(std::round(EditorProjTimeToX(rec.editor, editSec))) : -10000;
+
+        auto invalidateStrip = [&](int cx) {
+            if (cx >= -6 && cx <= rc.right + 6) {
+                RECT sr{(std::max)(0L, static_cast<LONG>(cx - 4)), static_cast<LONG>(rulerH),
+                        (std::min)(rc.right, static_cast<LONG>(cx + 5)), rc.bottom};
+                InvalidateRect(rec.midiViewHwnd, &sr, FALSE);
+            }
+        };
+
+        if (newPlayX != rec.lastPlayX) {
+            invalidateStrip(rec.lastPlayX);
+            invalidateStrip(newPlayX);
+            rec.lastPlayX = newPlayX;
+        }
+        if (newEditX != rec.lastEditX) {
+            invalidateStrip(rec.lastEditX);
+            invalidateStrip(newEditX);
+            rec.lastEditX = newEditX;
+        }
+    }
+}
+
 LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
     HWND hwnd,
     UINT msg,
@@ -2269,7 +2464,6 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
 
     if (msg == WM_NCDESTROY) {
         if (g_drag.active && g_drag.midiViewHwnd == hwnd) g_drag = {};
-        if (g_velBrush.active && g_velBrush.midiViewHwnd == hwnd) g_velBrush = {};
         for (auto& rec : g_editors) {
             if (rec.midiViewHwnd == hwnd) {
                 rec.subclassed = false;
@@ -2280,13 +2474,17 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
         return DefSubclassProc(hwnd, msg, wParam, lParam);
     }
 
+    if (msg == WM_PAINT) {
+        LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+        if (g_modEnabled && g_abi.valid) {
+            DrawBoldPianoRollCursors(hwnd, editor);
+        }
+        return res;
+    }
+
     if (msg == WM_CAPTURECHANGED) {
         if (g_drag.active && g_drag.midiViewHwnd == hwnd) {
             g_drag = {};
-            InvalidateEditorLanes(editor);
-        }
-        if (g_velBrush.active && g_velBrush.midiViewHwnd == hwnd) {
-            g_velBrush = {};
             InvalidateEditorLanes(editor);
         }
         return DefSubclassProc(hwnd, msg, wParam, lParam);
@@ -2308,10 +2506,14 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                 ResolvedLaneEnv res;
                 if (HitTestEnvelopeLaneAtPoint(editor, hwnd, sp, laneIdx, laneType, innerRc, tr, res)) {
                     LPCWSTR cur = IDC_ARROW;
-                    if (g_activeTool == EnvTool::Pencil || g_activeTool == EnvTool::Line ||
-                        g_activeTool == EnvTool::Parabola || g_activeTool == EnvTool::Sine ||
-                        g_activeTool == EnvTool::Triangle || g_activeTool == EnvTool::Square) {
+                    if (g_activeTool != EnvTool::Select && g_activeTool != EnvTool::Erase) {
                         cur = IDC_CROSS;
+                    } else if (g_hoverEditor == editor && g_hoverLaneIdx == laneIdx) {
+                        if (g_hoverPointIdx >= 0) {
+                            cur = IDC_SIZEALL;
+                        } else if (g_hoverSegIdx >= 0) {
+                            cur = ((GetKeyState(VK_MENU) & 0x8000) != 0) ? IDC_HAND : IDC_SIZENS;
+                        }
                     }
                     SetCursor(LoadCursorW(nullptr, cur));
                     return TRUE;
@@ -2350,7 +2552,21 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
         }
 
         case WM_KEYDOWN: {
-            if (wParam == VK_DELETE && g_hoverEditor == editor && g_hoverLaneIdx >= 0) {
+            if (wParam == VK_ESCAPE) {
+                if (g_drag.active && g_drag.midiViewHwnd == hwnd) {
+                    g_drag = {};
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    InvalidateEditorLanes(editor);
+                    return 0;
+                }
+                if (g_activeTool != EnvTool::Select && g_hoverEditor == editor && g_hoverLaneIdx >= 0) {
+                    g_activeTool = EnvTool::Select;
+                    SaveProjectBindings();
+                    SetToast("包络工具：对象选择", editor);
+                    return 0;
+                }
+            }
+            if ((wParam == VK_DELETE || wParam == VK_BACK) && g_hoverEditor == editor && g_hoverLaneIdx >= 0) {
                 const int laneType = GetCCLaneType(editor, g_hoverLaneIdx);
                 MediaItem_Take* take = nullptr;
                 MediaItem* item = nullptr;
@@ -2389,13 +2605,38 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
             MediaTrack* tr = nullptr;
             ResolvedLaneEnv res;
             if (HitTestEnvelopeLaneAtPoint(editor, hwnd, pt, laneIdx, laneType, innerRc, tr, res)) {
-                // 拦截按下阶段，防止 REAPER 启动 MIDI 框选，松开时弹出原生右键菜单
+                // 原生 REAPER 逻辑：右键拖动 = 框选包络点，右键单击(<5px) = 弹出原生右键菜单！
+                SetFocus(hwnd);
+                g_drag = {};
+                g_drag.active = true;
+                g_drag.rightButtonDrag = true;
+                g_drag.movedPastThreshold = false;
+                g_drag.marqueeSelecting = true;
+                g_drag.additiveMarquee = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                g_drag.editor = editor;
+                g_drag.midiViewHwnd = hwnd;
+                if (HWND edHwnd = GetEditorHwnd(editor)) g_drag.pianoViewHwnd = GetDlgItem(edHwnd, 1003);
+                g_drag.track = tr;
+                g_drag.laneIdx = laneIdx;
+                g_drag.laneType = laneType;
+                g_drag.laneInnerRc = innerRc;
+                g_drag.env = res.env;
+                if (res.env) g_drag.domain = GetEnvelopeDomainCached(res.env, false);
+                g_drag.tool = EnvTool::Select;
+                g_drag.startPt = pt;
+                g_drag.curPt = pt;
+                SetCapture(hwnd);
                 return 0;
             }
             return DefSubclassProc(hwnd, msg, wParam, lParam);
         }
 
         case WM_RBUTTONUP: {
+            if (g_drag.active && g_drag.rightButtonDrag && g_drag.midiViewHwnd == hwnd) {
+                g_drag.curPt = POINT{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+                CommitAndFinishDrag(hwnd, editor, true);
+                return 0;
+            }
             POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
             int laneIdx = -1, laneType = -999;
             RECT innerRc = {};
@@ -2449,28 +2690,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
             MediaTrack* tr = nullptr;
             ResolvedLaneEnv res;
             if (!HitTestEnvelopeLaneAtPoint(editor, hwnd, pt, laneIdx, laneType, innerRc, tr, res)) {
-                // 原生力度栏（-1）：Cubase 风格直接点击/横扫刷绘力度，无需死盯 2px 细竖线！
-                MediaItem_Take* velTake = nullptr;
-                if ((GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
-                    HitTestVelocityLaneAtPoint(editor, hwnd, pt, laneIdx, innerRc, velTake)) {
-                    SetFocus(hwnd);
-                    g_velBrush = {};
-                    g_velBrush.active = true;
-                    g_velBrush.editor = editor;
-                    g_velBrush.midiViewHwnd = hwnd;
-                    g_velBrush.take = velTake;
-                    g_velBrush.laneIdx = laneIdx;
-                    g_velBrush.laneInnerRc = innerRc;
-                    g_velBrush.prevPt = pt;
-                    g_velBrush.curPt = pt;
-                    g_velBrush.hasSelectionFilter = TakeHasSelectedNotes(velTake);
-                    if (ApplyVelocityBrushSegment(editor, velTake, innerRc, pt, pt, g_velBrush.hasSelectionFilter)) {
-                        g_velBrush.dirty = true;
-                    }
-                    SetCapture(hwnd);
-                    InvalidateEditorLanes(editor);
-                    return 0;
-                }
+                // 非包络通道（含原生力度栏 Velocity(-1) / 音符区 / 分隔条）100% 透传给原生 REAPER！
                 return DefSubclassProc(hwnd, msg, wParam, lParam);
             }
 
@@ -2480,12 +2700,37 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
 
             const EnvelopeDomain dom = GetEnvelopeDomainCached(env, true);
             const auto pts = ReadEnvelopePoints(env, dom);
-            const bool bypassSnap = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-            const double t = SnapTimeIfEnabled(EditorXToProjTime(editor, static_cast<double>(pt.x)), bypassSnap);
+            const bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const bool altHeld = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            const double t = SnapTimeIfEnabled(EditorXToProjTime(editor, static_cast<double>(pt.x)), shiftHeld);
             const double nv = LaneYToNorm(static_cast<double>(pt.y), innerRc);
+
+            // 原生 REAPER 修饰键快捷操作（在默认选择模式下无缝生效）：
+            // - Alt + 左键单击节点 = 立即删除节点
+            // - Shift + 左键单击空白 = 立即插入节点并进入拖动
+            // - Ctrl + 左键拖动空白 = 直接稀疏手绘（Pencil）
+            // - Ctrl + Alt + 左键拖动 = 直接两点抛物线/直线
+            EnvTool effTool = g_activeTool;
+            if (g_activeTool == EnvTool::Select) {
+                const int hitPt = HitTestEnvelopePointPx(editor, pts, innerRc, pt);
+                if (altHeld && !ctrlHeld && hitPt >= 0 && DeleteEnvelopePointEx && Envelope_SortPoints) {
+                    ScopedUndoBlock undo("RMF：Alt+单击删除包络点");
+                    DeleteEnvelopePointEx(env, -1, hitPt);
+                    Envelope_SortPoints(env);
+                    if (UpdateArrange) UpdateArrange();
+                    InvalidateEditorLanes(editor);
+                    return 0;
+                }
+                if (ctrlHeld && hitPt < 0) {
+                    effTool = altHeld ? EnvTool::Parabola : EnvTool::Pencil;
+                }
+            }
 
             g_drag = {};
             g_drag.active = true;
+            g_drag.rightButtonDrag = false;
+            g_drag.movedPastThreshold = false;
             g_drag.editor = editor;
             g_drag.midiViewHwnd = hwnd;
             if (HWND edHwnd = GetEditorHwnd(editor)) g_drag.pianoViewHwnd = GetDlgItem(edHwnd, 1003);
@@ -2495,7 +2740,8 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
             g_drag.laneInnerRc = innerRc;
             g_drag.env = env;
             g_drag.domain = dom;
-            g_drag.tool = g_activeTool;
+            g_drag.tool = effTool;
+            g_drag.additiveMarquee = shiftHeld;
             g_drag.startPt = pt;
             g_drag.curPt = pt;
             g_drag.startTime = t;
@@ -2503,32 +2749,63 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
             g_drag.curTime = t;
             g_drag.curNorm = nv;
 
-            if (g_activeTool == EnvTool::Select) {
+            if (effTool == EnvTool::Select) {
                 const int hitPt = HitTestEnvelopePointPx(editor, pts, innerRc, pt);
                 if (hitPt >= 0) {
                     g_drag.hitPointIdx = hitPt;
                     g_drag.dragOrigPoints = pts;
-                    if (SetEnvelopePoint && (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
-                        const bool alreadySel = (hitPt < static_cast<int>(pts.size()) && pts[hitPt].selected);
-                        if (!alreadySel) {
+                    if (SetEnvelopePoint) {
+                        if (ctrlHeld) {
+                            bool sel = !(hitPt < static_cast<int>(pts.size()) && pts[hitPt].selected);
                             bool noSort = true;
-                            for (const auto& p : pts) {
-                                bool sel = (p.index == hitPt);
-                                SetEnvelopePoint(env, p.index, nullptr, nullptr, nullptr, nullptr, &sel, &noSort);
-                            }
+                            SetEnvelopePoint(env, hitPt, nullptr, nullptr, nullptr, nullptr, &sel, &noSort);
                             g_drag.dragOrigPoints = ReadEnvelopePoints(env, dom);
+                        } else {
+                            const bool alreadySel = (hitPt < static_cast<int>(pts.size()) && pts[hitPt].selected);
+                            if (!alreadySel) {
+                                bool noSort = true;
+                                for (const auto& p : pts) {
+                                    bool sel = (p.index == hitPt);
+                                    SetEnvelopePoint(env, p.index, nullptr, nullptr, nullptr, nullptr, &sel, &noSort);
+                                }
+                                g_drag.dragOrigPoints = ReadEnvelopePoints(env, dom);
+                            }
                         }
                     }
+                    ComputeDragTimeBounds(g_drag.dragOrigPoints, hitPt, g_drag.dragMinDt, g_drag.dragMaxDt);
                 } else {
                     const int hitSeg = HitTestEnvelopeSegmentPx(editor, pts, innerRc, pt);
-                    if (hitSeg >= 0 && hitSeg < static_cast<int>(pts.size())) {
+                    if (shiftHeld && !altHeld && InsertEnvelopePoint && Envelope_SortPoints) {
+                        // Shift+左键单击空白或线段：插入新点并直接拖动（原生 REAPER 习惯）
+                        if (SetEnvelopePoint) {
+                            bool noSort = true;
+                            for (const auto& p : pts) {
+                                if (p.selected) {
+                                    bool sel = false;
+                                    SetEnvelopePoint(env, p.index, nullptr, nullptr, nullptr, nullptr, &sel, &noSort);
+                                }
+                            }
+                        }
+                        bool noSort = false;
+                        InsertEnvelopePoint(env, t, NormToRaw(dom, nv), 0, 0.0, true, &noSort);
+                        const auto afterPts = ReadEnvelopePoints(env, dom);
+                        int newIdx = HitTestEnvelopePointPx(editor, afterPts, innerRc, pt);
+                        g_drag.hitPointIdx = newIdx;
+                        g_drag.dragOrigPoints = afterPts;
+                        ComputeDragTimeBounds(g_drag.dragOrigPoints, newIdx, g_drag.dragMinDt, g_drag.dragMaxDt);
+                        if (UpdateArrange) UpdateArrange();
+                    } else if (hitSeg >= 0 && hitSeg + 1 < static_cast<int>(pts.size())) {
+                        // 原生 REAPER 线段编辑：直接拖动 = 整体上下移动线段，Alt+拖动 = 弯曲 Bezier 曲率
                         g_drag.hitSegIdx = hitSeg;
+                        g_drag.segBendMode = altHeld;
                         g_drag.segOrigTension = pts[hitSeg].tension;
+                        g_drag.segOrigNorm0 = pts[hitSeg].norm;
+                        g_drag.segOrigNorm1 = pts[hitSeg + 1].norm;
                     } else {
                         g_drag.marqueeSelecting = true;
                     }
                 }
-            } else if (g_activeTool == EnvTool::Pencil) {
+            } else if (effTool == EnvTool::Pencil) {
                 g_drag.pencilStroke.emplace_back(EditorXToProjTime(editor, static_cast<double>(pt.x)), nv);
             }
 
@@ -2539,57 +2816,73 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
 
         case WM_MOUSEMOVE: {
             POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
-            if (g_velBrush.active && g_velBrush.midiViewHwnd == hwnd) {
-                g_velBrush.curPt = pt;
-                if (ApplyVelocityBrushSegment(editor, g_velBrush.take, g_velBrush.laneInnerRc,
-                                              g_velBrush.prevPt, pt, g_velBrush.hasSelectionFilter)) {
-                    g_velBrush.dirty = true;
-                }
-                g_velBrush.prevPt = pt;
-                InvalidateEditorLanes(editor);
-                return 0;
-            }
             if (g_drag.active && g_drag.midiViewHwnd == hwnd) {
+                // 防呆保护：若外部窗口抢占导致松开消息丢失，检测到按键已松开即自动提交，永不卡死预览线！
+                const bool btnStillDown = g_drag.rightButtonDrag ? ((wParam & MK_RBUTTON) != 0) : ((wParam & MK_LBUTTON) != 0);
+                if (!btnStillDown) {
+                    g_drag.curPt = pt;
+                    CommitAndFinishDrag(hwnd, editor, false);
+                    return 0;
+                }
+
                 const bool bypassSnap = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                 g_drag.curPt = pt;
+                if (!g_drag.movedPastThreshold) {
+                    const int dx = std::abs(pt.x - g_drag.startPt.x);
+                    const int dy = std::abs(pt.y - g_drag.startPt.y);
+                    if (dx >= 4 || dy >= 4) g_drag.movedPastThreshold = true;
+                }
                 g_drag.curTime = SnapTimeIfEnabled(EditorXToProjTime(editor, static_cast<double>(pt.x)), bypassSnap);
                 g_drag.curNorm = LaneYToNorm(static_cast<double>(pt.y), g_drag.laneInnerRc);
 
-                if (g_drag.tool == EnvTool::Select && g_drag.env) {
-                    if (g_drag.hitPointIdx >= 0 && SetEnvelopePoint && Envelope_SortPoints) {
-                        const double dt = g_drag.curTime - g_drag.startTime;
-                        const double dn = g_drag.curNorm - g_drag.startNorm;
-                        bool noSort = true;
-                        for (const auto& op : g_drag.dragOrigPoints) {
-                            if (!op.selected && op.index != g_drag.hitPointIdx) continue;
-                            double nt = (std::max)(0.0, op.time + dt);
-                            double nv = NormToRaw(g_drag.domain, std::clamp(op.norm + dn, 0.0, 1.0));
-                            SetEnvelopePoint(g_drag.env, op.index, &nt, &nv, nullptr, nullptr, nullptr, &noSort);
+                if (!g_drag.rightButtonDrag) {
+                    if (g_drag.tool == EnvTool::Select && g_drag.env) {
+                        if (g_drag.hitPointIdx >= 0 && SetEnvelopePoint) {
+                            // 钳制 dt 在相邻未选中点安全区间内，保证索引零错乱、拖动丝滑跟手
+                            const double dt = std::clamp(g_drag.curTime - g_drag.startTime, g_drag.dragMinDt, g_drag.dragMaxDt);
+                            const double dn = g_drag.curNorm - g_drag.startNorm;
+                            bool noSort = true;
+                            for (const auto& op : g_drag.dragOrigPoints) {
+                                if (!op.selected && op.index != g_drag.hitPointIdx) continue;
+                                double nt = (std::max)(0.0, op.time + dt);
+                                double nv = NormToRaw(g_drag.domain, std::clamp(op.norm + dn, 0.0, 1.0));
+                                SetEnvelopePoint(g_drag.env, op.index, &nt, &nv, nullptr, nullptr, nullptr, &noSort);
+                            }
+                            if (UpdateArrange) UpdateArrange();
+                        } else if (g_drag.hitSegIdx >= 0 && SetEnvelopePoint) {
+                            if (g_drag.segBendMode) {
+                                const double dy = static_cast<double>(g_drag.startPt.y - pt.y);
+                                double newTension = std::clamp(g_drag.segOrigTension + dy / 90.0, -0.95, 0.95);
+                                int bezShape = 5;
+                                bool noSort = true;
+                                SetEnvelopePoint(g_drag.env, g_drag.hitSegIdx, nullptr, nullptr, &bezShape, &newTension, nullptr, &noSort);
+                            } else {
+                                // 原生 REAPER 线段整体上下拖拽
+                                const double dn = g_drag.curNorm - g_drag.startNorm;
+                                double nv0 = NormToRaw(g_drag.domain, std::clamp(g_drag.segOrigNorm0 + dn, 0.0, 1.0));
+                                double nv1 = NormToRaw(g_drag.domain, std::clamp(g_drag.segOrigNorm1 + dn, 0.0, 1.0));
+                                bool noSort = true;
+                                SetEnvelopePoint(g_drag.env, g_drag.hitSegIdx, nullptr, &nv0, nullptr, nullptr, nullptr, &noSort);
+                                SetEnvelopePoint(g_drag.env, g_drag.hitSegIdx + 1, nullptr, &nv1, nullptr, nullptr, nullptr, &noSort);
+                            }
+                            if (UpdateArrange) UpdateArrange();
                         }
-                        Envelope_SortPoints(g_drag.env);
-                        if (UpdateArrange) UpdateArrange();
-                    } else if (g_drag.hitSegIdx >= 0 && SetEnvelopePoint) {
-                        const double dy = static_cast<double>(g_drag.startPt.y - pt.y);
-                        double newTension = std::clamp(g_drag.segOrigTension + dy / 90.0, -0.95, 0.95);
-                        int bezShape = 5;
-                        bool noSort = true;
-                        SetEnvelopePoint(g_drag.env, g_drag.hitSegIdx, nullptr, nullptr, &bezShape, &newTension, nullptr, &noSort);
-                        if (UpdateArrange) UpdateArrange();
+                    } else if (g_drag.tool == EnvTool::Pencil) {
+                        g_drag.pencilStroke.emplace_back(EditorXToProjTime(editor, static_cast<double>(pt.x)), g_drag.curNorm);
                     }
-                } else if (g_drag.tool == EnvTool::Pencil) {
-                    g_drag.pencilStroke.emplace_back(EditorXToProjTime(editor, static_cast<double>(pt.x)), g_drag.curNorm);
                 }
 
                 InvalidateEditorLanes(editor);
                 return 0;
             }
 
-            // 非拖拽悬停：仅更新高亮节点，且仅在命中状态改变时重绘（杜绝鼠标移动触发无意义重绘！）
+            // 非拖拽悬停：仅更新高亮节点/线段，且仅在命中状态改变时重绘（杜绝鼠标移动触发无意义重绘！）
             int laneIdx = -1, laneType = -999;
             RECT innerRc = {};
             MediaTrack* tr = nullptr;
             ResolvedLaneEnv res;
             int newHoverPt = -1;
+            int newHoverSeg = -1;
             int newHoverLane = -1;
             if (HitTestEnvelopeLaneAtPoint(editor, hwnd, pt, laneIdx, laneType, innerRc, tr, res)) {
                 newHoverLane = laneIdx;
@@ -2597,77 +2890,32 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                     const EnvelopeDomain dom = GetEnvelopeDomainCached(res.env, false);
                     const auto pts = ReadEnvelopePoints(res.env, dom);
                     newHoverPt = HitTestEnvelopePointPx(editor, pts, innerRc, pt);
+                    if (newHoverPt < 0) {
+                        newHoverSeg = HitTestEnvelopeSegmentPx(editor, pts, innerRc, pt);
+                    }
                 }
             }
-            if (g_hoverEditor != editor || g_hoverLaneIdx != newHoverLane || g_hoverPointIdx != newHoverPt) {
-                const bool needRepaint = (g_hoverPointIdx != newHoverPt);
+            if (g_hoverEditor != editor || g_hoverLaneIdx != newHoverLane ||
+                g_hoverPointIdx != newHoverPt || g_hoverSegIdx != newHoverSeg) {
+                const bool needRepaint = (g_hoverPointIdx != newHoverPt) || (g_hoverSegIdx != newHoverSeg);
                 g_hoverEditor = (newHoverLane >= 0) ? editor : nullptr;
                 g_hoverLaneIdx = newHoverLane;
                 g_hoverPointIdx = newHoverPt;
+                g_hoverSegIdx = newHoverSeg;
                 if (needRepaint) InvalidateEditorLanes(editor);
             }
             return DefSubclassProc(hwnd, msg, wParam, lParam);
         }
 
         case WM_LBUTTONUP: {
-            if (g_velBrush.active && g_velBrush.midiViewHwnd == hwnd) {
-                ReleaseCapture();
-                if (g_velBrush.dirty && g_velBrush.take) {
-                    ScopedUndoBlock undo("RMF：Cubase 风格刷绘音符力度");
-                    if (MIDI_Sort) MIDI_Sort(g_velBrush.take);
-                    if (UpdateArrange) UpdateArrange();
-                }
-                g_velBrush = {};
-                InvalidateEditorLanes(editor);
-                return 0;
-            }
-            if (!g_drag.active || g_drag.midiViewHwnd != hwnd) {
+            if (!g_drag.active || g_drag.rightButtonDrag || g_drag.midiViewHwnd != hwnd) {
                 return DefSubclassProc(hwnd, msg, wParam, lParam);
             }
-            ReleaseCapture();
-
-            if (g_drag.env) {
-                if (g_drag.tool == EnvTool::Select) {
-                    if (g_drag.marqueeSelecting && SetEnvelopePoint) {
-                        const int rx0 = (std::min)(g_drag.startPt.x, g_drag.curPt.x);
-                        const int rx1 = (std::max)(g_drag.startPt.x, g_drag.curPt.x);
-                        const int ry0 = (std::min)(g_drag.startPt.y, g_drag.curPt.y);
-                        const int ry1 = (std::max)(g_drag.startPt.y, g_drag.curPt.y);
-                        const auto pts = ReadEnvelopePoints(g_drag.env, g_drag.domain);
-                        bool noSort = true;
-                        for (const auto& p : pts) {
-                            const int px = static_cast<int>(std::round(EditorProjTimeToX(editor, p.time)));
-                            const int py = static_cast<int>(std::round(NormToLaneY(p.norm, g_drag.laneInnerRc)));
-                            bool sel = (px >= rx0 && px <= rx1 && py >= ry0 && py <= ry1);
-                            SetEnvelopePoint(g_drag.env, p.index, nullptr, nullptr, nullptr, nullptr, &sel, &noSort);
-                        }
-                    } else if (g_drag.hitPointIdx >= 0 || g_drag.hitSegIdx >= 0) {
-                        ScopedUndoBlock undo("RMF：编辑包络点/曲率");
-                        if (UpdateArrange) UpdateArrange();
-                    }
-                } else if (g_drag.tool == EnvTool::Erase) {
-                    if (DeleteEnvelopePointRange && Envelope_SortPoints) {
-                        const double t0 = (std::min)(g_drag.startTime, g_drag.curTime);
-                        const double t1 = (std::max)(g_drag.startTime, g_drag.curTime);
-                        ScopedUndoBlock undo("RMF：擦除区间包络点");
-                        DeleteEnvelopePointRange(g_drag.env, t0 - 0.01, t1 + 0.01);
-                        Envelope_SortPoints(g_drag.env);
-                        if (UpdateArrange) UpdateArrange();
-                    }
-                } else {
-                    const auto nodes = BuildToolNodes(
-                        g_drag.tool, g_drag.startTime, g_drag.startNorm,
-                        g_drag.curTime, g_drag.curNorm, g_drag.pencilStroke);
-                    std::string undoDesc = std::string("RMF：") + ToolDisplayName(g_drag.tool) + " 绘制稀疏包络";
-                    CommitGeneratedNodes(g_drag.env, g_drag.domain, nodes, undoDesc.c_str());
-                    char msgBuf[128] = {};
-                    sprintf_s(msgBuf, sizeof(msgBuf), "已写入 %zu 个稀疏矢量点（%s）", nodes.size(), ToolDisplayName(g_drag.tool));
-                    SetToast(msgBuf, editor);
-                }
-            }
-
-            g_drag = {};
-            InvalidateEditorLanes(editor);
+            g_drag.curPt = POINT{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+            const bool bypassSnap = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            g_drag.curTime = SnapTimeIfEnabled(EditorXToProjTime(editor, static_cast<double>(g_drag.curPt.x)), bypassSnap);
+            g_drag.curNorm = LaneYToNorm(static_cast<double>(g_drag.curPt.y), g_drag.laneInnerRc);
+            CommitAndFinishDrag(hwnd, editor, false);
             return 0;
         }
     }
@@ -2751,14 +2999,6 @@ void* __fastcall Hook_DrawAllEvents(
         RenderNativeEnvelopeLane(editor, liceBmp, w, i, laneTopY, laneH, item, laneEnv);
     }
 
-    // 力度刷绘进行中时，绘制一条轻巧指示准星线
-    if (g_velBrush.active && g_velBrush.editor == editor && g_lice.Ready()) {
-        const int py = std::clamp(static_cast<int>(g_velBrush.curPt.y),
-                                  static_cast<int>(g_velBrush.laneInnerRc.top + 2),
-                                  static_cast<int>(g_velBrush.laneInnerRc.bottom - 2));
-        g_lice.lineInt(liceBmp, 0, py, w - 1, py, LiceRgb(230, 126, 34), 0.55f, 0, false);
-    }
-
     // 钢琴卷帘顶部标尺空余区原生绘制全局和弦轨 + 工程标记/区域
     RenderGlobalChordAndMarkerStrip(editor, liceBmp, w);
     return ret;
@@ -2814,14 +3054,14 @@ BOOL WINAPI Hook_TrackPopupMenu(
     HMENU envSub = BuildEnvelopeBindingSubmenu(track, ctx->origLaneType, cur, nextId);
     HMENU toolSub = BuildCubaseToolsSubmenu(nextId);
 
-    // 插入到 REAPER 原生菜单最上方（位置 0, 1, 2），与原版菜单完全一致的 Win32 原生样式
+    // 插入到 REAPER 原生菜单最上方（位置 0, 1, 2），统一单色 Unicode 图标与左对齐视觉
     UINT pos = 0;
     if (envSub) {
-        const std::wstring w = Utf8ToWide("轨道/FX 原生包络（稀疏零膨胀）");
+        const std::wstring w = Utf8ToWide("∿  轨道/FX 原生包络（稀疏零膨胀）");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(envSub), w.c_str());
     }
     if (toolSub) {
-        const std::wstring w = Utf8ToWide("包络绘制工具（Cubase 风格）");
+        const std::wstring w = Utf8ToWide("✎  包络绘制工具（Cubase 风格）");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(toolSub), w.c_str());
     }
     if (pos > 0) {
@@ -3088,8 +3328,11 @@ void SelectToolAndNotify(EnvTool tool) {
 }
 
 void OnLightweightTimerTick() {
+    // 播放中按帧刷新钢琴卷帘加粗播放线的 9px 局部脏条带（零拖影、零整屏重绘开销）
+    RefreshPlayingMidiViewCursors();
+
     const ULONGLONG now = GetTickCount64();
-    if (now - g_lastTickMs < 250) return;
+    if (g_lastTickMs != 0 && now - g_lastTickMs < 250) return;
     g_lastTickMs = now;
 
     if (!g_hooksInstalled.load(std::memory_order_acquire) &&
@@ -3121,10 +3364,9 @@ public:
         int actions = 0;
 
         g_lastProject = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
-        EnsureSparseCcJsfxInstalled();
         LoadProjectBindings();
-
-        const bool hookedNow = TryInstallNativeHooks();
+        // 延迟 AOB 扫描与 JSFX 磁盘写入到首帧空闲定时器 / 首次写入，彻底消除 REAPER 启动卡顿！
+        const bool hookedNow = false;
 
         if (ReaperBridge::RegisterAction(
                 "RMF_PRE_TOGGLE_AUTO_CC_ENV",
@@ -3134,7 +3376,7 @@ public:
                     SaveProjectBindings();
                     SetToast(g_autoMapCcToEnvelope ? "已开启：CC 通道默认显示为稀疏包络" : "已关闭：CC 通道默认显示普通 MIDI CC");
                 },
-                "CC 通道默认显示为稀疏包络",
+                "◎  CC 通道默认显示为稀疏包络",
                 "钢琴卷帘原生包络通道",
                 0,
                 []() -> int { return g_autoMapCcToEnvelope ? 1 : 0; }) > 0) {
@@ -3149,7 +3391,7 @@ public:
                     StateStore::SetBool("mod_piano_roll_envelope_enabled", next, true);
                     StateStore::NotifyListeners();
                 },
-                "启用原生包络通道",
+                "∿  启用原生包络通道",
                 "钢琴卷帘原生包络通道",
                 0,
                 []() -> int { return g_modEnabled ? 1 : 0; }) > 0) {
@@ -3175,15 +3417,17 @@ public:
                     }
                     SetToast("请先将鼠标悬停或右键点击目标包络通道执行抽稀");
                 },
-                "抽稀当前包络冗余点",
+                "◈  抽稀当前包络冗余点",
                 "钢琴卷帘原生包络通道",
                 0) > 0) {
             ++actions;
         }
 
-        // MIDI 编辑器快捷键（section 32060）：支持用户直接绑定 1..8 切换 Cubase 包络工具
+        // MIDI 编辑器快捷键与顶栏工具按钮（section 32060）：支持 1..8 切换并在工具栏自动高亮激活状态
         auto regMidiTool = [&](const char* id, const char* desc, EnvTool tool) {
-            if (ReaperBridge::RegisterAction(id, desc, [tool]() { SelectToolAndNotify(tool); }, "", "", 32060) > 0) {
+            if (ReaperBridge::RegisterAction(
+                    id, desc, [tool]() { SelectToolAndNotify(tool); }, "", "", 32060,
+                    [tool]() -> int { return g_activeTool == tool ? 1 : 0; }) > 0) {
                 ++actions;
             }
         };
