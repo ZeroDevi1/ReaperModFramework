@@ -15,6 +15,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -24,7 +25,9 @@ namespace rmf::mods {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr UINT_PTR kMidiViewSubclassId = 0x524D4645u; // 'RMFE'
+constexpr UINT_PTR kMidiViewSubclassId = 0x524D4645u;    // 'RMFE'
+constexpr UINT_PTR kEditorFrameSubclassId = 0x524D4646u; // 'RMFF' (MIDI 编辑器顶栏居中与背景补齐)
+constexpr UINT_PTR kToolbarSubclassId = 0x524D4647u;     // 'RMFG' (停靠顶部工具栏水平居中)
 constexpr size_t kEditorRingSize = 12;
 
 // REAPER Windows x64 LICE_pixel 内存布局为 0xAARRGGBB
@@ -180,7 +183,10 @@ struct EditorRecord {
     HWND editorHwnd = nullptr;
     HWND midiViewHwnd = nullptr;
     HWND pianoViewHwnd = nullptr;
+    HWND topToolbarHwnd = nullptr;
     bool subclassed = false;
+    bool frameSubclassed = false;
+    bool toolbarSubclassed = false;
     int lastPlayX = -10000;
     int lastEditX = -10000;
 };
@@ -210,6 +216,9 @@ struct DragState {
     double dragMaxDt = 1e9;
     bool marqueeSelecting = false;
     bool additiveMarquee = false;
+    bool blockMoving = false;
+    bool blockMoveVerticalOnly = false;
+    bool copyDragging = false;
     POINT startPt = {};
     POINT curPt = {};
     double startTime = 0.0;
@@ -219,6 +228,16 @@ struct DragState {
 
     std::vector<std::pair<double, double>> pencilStroke;
     std::vector<EnvPointData> dragOrigPoints;
+    std::vector<EnvPointData> copyOrigPoints;
+};
+
+struct SelectedSpan {
+    int count = 0;
+    int minX = 0;
+    int maxX = 0;
+    double minT = 0.0;
+    double maxT = 0.0;
+    std::vector<EnvPointData> points;
 };
 
 struct NativeMenuInjectionCtx {
@@ -269,6 +288,11 @@ HookHandle g_trackPopupMenuHook;
 
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_hooksUnavailable{false};
+std::atomic<bool> g_probeStarted{false};
+std::atomic<bool> g_probeDone{false};
+std::atomic<bool> g_probeSucceeded{false};
+MidiLaneAbi g_probedAbi;
+std::thread g_probeThread;
 bool g_modEnabled = true;
 bool g_autoMapCcToEnvelope = true; // 默认开启：点 + 选 CC 通道即以稀疏轨道包络显示编辑
 
@@ -289,6 +313,7 @@ void* g_hoverEditor = nullptr;
 int g_hoverLaneIdx = -1;
 int g_hoverPointIdx = -1;
 int g_hoverSegIdx = -1;
+int g_hoverSelZone = 0; // 0=无, 1=选中带内部(整体移动/Alt复制), 2=顶部居中手柄(纯垂直整体移动)
 std::string g_toastText;
 ULONGLONG g_toastExpireMs = 0;
 
@@ -619,34 +644,23 @@ TrackEnvelope* FindEnvelopeByNameOnTrack(MediaTrack* track, const std::string& t
 }
 
 // ============================================================================
-// 全量 128 CC 稀疏包络桥接（自部署轻量 JSFX：RMF/RMF_SparseCC.jsfx，支持 CC0..CC127）
-// 若不可用则回落到内置 ReaControlMIDI
+// 全量 128 CC 稀疏包络桥接（双 64 滑块 JSFX：Lo=CC0..63 / Hi=CC64..127）
+// 严格遵守 JSFX 经典 64 滑块上限，确保 CC64 延音等高位 CC 100% 稳定创建包络
 // ============================================================================
-bool EnsureSparseCcJsfxInstalled() {
-    static bool s_checked = false;
-    static bool s_ok = false;
-    if (s_checked && s_ok) return true;
-    s_checked = true;
-
-    if (!GetResourcePath) return false;
-    const char* resPath = GetResourcePath();
-    if (!resPath || !*resPath) return false;
-
+bool WriteSingle64CcJsfx(const std::filesystem::path& jsfxPath, int ccBase) {
     std::error_code ec;
-    const std::filesystem::path dir = std::filesystem::path(Utf8ToWide(resPath)) / L"Effects" / L"RMF";
-    std::filesystem::create_directories(dir, ec);
-    const std::filesystem::path jsfxPath = dir / L"RMF_SparseCC.jsfx";
-    if (std::filesystem::exists(jsfxPath, ec) && std::filesystem::file_size(jsfxPath, ec) > 1000) {
-        s_ok = true;
+    if (std::filesystem::exists(jsfxPath, ec) && std::filesystem::file_size(jsfxPath, ec) > 800) {
         return true;
     }
 
     std::ofstream ofs(jsfxPath, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return false;
 
-    ofs << "desc:RMF Sparse CC Envelope Bridge (CC0-CC127)\n";
+    const char* bankTag = (ccBase == 0) ? "Lo (CC0-CC63)" : "Hi (CC64-CC127)";
+    ofs << "desc:RMF Sparse CC Bridge " << bankTag << "\n";
     ofs << "options:no_meter\n";
-    for (int cc = 0; cc < 128; ++cc) {
+    for (int k = 0; k < 64; ++k) {
+        const int cc = ccBase + k;
         const char* suffix = "";
         switch (cc) {
             case 0: suffix = " Bank Select MSB"; break;
@@ -670,45 +684,71 @@ bool EnsureSparseCcJsfxInstalled() {
             case 93: suffix = " Chorus"; break;
             default: break;
         }
-        ofs << "slider" << (cc + 1) << ":0<0,127,1>CC" << cc << suffix << "\n";
+        ofs << "slider" << (k + 1) << ":0<0,127,1>CC" << cc << suffix << "\n";
     }
-    ofs << "slider129:1<1,16,1>MIDI Channel\n\n";
-    ofs << "@init\n";
+    ofs << "\n@init\n";
     ofs << "i = 0;\n";
-    ofs << "loop(128,\n";
+    ofs << "loop(64,\n";
     ofs << "  prev[i] = -1;\n";
     ofs << "  i += 1;\n";
     ofs << ");\n\n";
     ofs << "@block\n";
-    ofs << "ch = max(0, min(15, floor(slider129 + 0.5) - 1));\n";
     ofs << "while (midirecv(offset, msg1, msg2, msg3)) (\n";
     ofs << "  midisend(offset, msg1, msg2, msg3);\n";
     ofs << ");\n";
     ofs << "i = 0;\n";
-    ofs << "loop(128,\n";
+    ofs << "loop(64,\n";
     ofs << "  v = floor(slider(i + 1) + 0.5);\n";
     ofs << "  v = max(0, min(127, v));\n";
     ofs << "  prev[i] < 0 ? (\n";
     ofs << "    prev[i] = v;\n";
     ofs << "  ) : (v != prev[i]) ? (\n";
-    ofs << "    midisend(0, $xB0 | ch, i, v);\n";
+    ofs << "    midisend(0, $xB0, " << ccBase << " + i, v);\n";
     ofs << "    prev[i] = v;\n";
     ofs << "  );\n";
     ofs << "  i += 1;\n";
     ofs << ");\n";
     ofs.flush();
-    s_ok = ofs.good();
+    return ofs.good();
+}
+
+bool EnsureSparseCcJsfxInstalled() {
+    static bool s_checked = false;
+    static bool s_ok = false;
+    if (s_checked && s_ok) return true;
+    s_checked = true;
+
+    if (!GetResourcePath) return false;
+    const char* resPath = GetResourcePath();
+    if (!resPath || !*resPath) return false;
+
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::path(Utf8ToWide(resPath)) / L"Effects" / L"RMF";
+    std::filesystem::create_directories(dir, ec);
+    const bool okLo = WriteSingle64CcJsfx(dir / L"RMF_SparseCC_Lo.jsfx", 0);
+    const bool okHi = WriteSingle64CcJsfx(dir / L"RMF_SparseCC_Hi.jsfx", 64);
+    s_ok = okLo && okHi;
     return s_ok;
 }
 
-int FindSparseCcBridgeFx(MediaTrack* track) {
+int FindSparseCcBridgeFx(MediaTrack* track, bool hiBank) {
     if (!track || !TrackFX_GetCount || !TrackFX_GetFXName) return -1;
     const int fxCount = TrackFX_GetCount(track);
     for (int i = 0; i < fxCount; ++i) {
         char nm[256] = {};
         if (TrackFX_GetFXName(track, i, nm, static_cast<int>(sizeof(nm)))) {
-            if (std::strstr(nm, "RMF Sparse CC") != nullptr || std::strstr(nm, "RMF_SparseCC") != nullptr) {
-                return i;
+            if (hiBank) {
+                if (std::strstr(nm, "RMF Sparse CC Bridge Hi") != nullptr ||
+                    std::strstr(nm, "RMF_SparseCC_Hi") != nullptr) {
+                    return i;
+                }
+            } else {
+                if (std::strstr(nm, "RMF Sparse CC Bridge Lo") != nullptr ||
+                    std::strstr(nm, "RMF_SparseCC_Lo") != nullptr ||
+                    std::strstr(nm, "RMF Sparse CC Envelope Bridge") != nullptr ||
+                    std::strstr(nm, "RMF_SparseCC.jsfx") != nullptr) {
+                    return i;
+                }
             }
         }
     }
@@ -771,19 +811,23 @@ int FindReaControlMidiParamForCc(MediaTrack* track, int fxIdx, int ccNum, bool a
 
 TrackEnvelope* FindExistingCcEnvelopeOnTrack(MediaTrack* track, int ccNum) {
     if (!track || ccNum < 0 || ccNum > 127 || !GetFXEnvelope) return nullptr;
-    // 优先查全量 128 CC JSFX 桥接（paramIdx 精确等于 ccNum）
-    const int jsFx = FindSparseCcBridgeFx(track);
+    const bool hiBank = (ccNum >= 64);
+    const int paramIdx = hiBank ? (ccNum - 64) : ccNum;
+    const int jsFx = FindSparseCcBridgeFx(track, hiBank);
     if (jsFx >= 0) {
-        if (TrackEnvelope* e = GetFXEnvelope(track, jsFx, ccNum, false)) {
-            return e;
+        const int totalP = TrackFX_GetNumParams ? TrackFX_GetNumParams(track, jsFx) : 67;
+        if (paramIdx >= 0 && paramIdx < totalP - 3) {
+            if (TrackEnvelope* e = GetFXEnvelope(track, jsFx, paramIdx, false)) {
+                return e;
+            }
         }
     }
     // 兼容已手动挂载的 ReaControlMIDI
     const int rcmFx = FindReaControlMidiFx(track);
     if (rcmFx >= 0) {
-        const int paramIdx = FindReaControlMidiParamForCc(track, rcmFx, ccNum, false);
-        if (paramIdx >= 0) {
-            return GetFXEnvelope(track, rcmFx, paramIdx, false);
+        const int rcmParam = FindReaControlMidiParamForCc(track, rcmFx, ccNum, false);
+        if (rcmParam >= 0) {
+            return GetFXEnvelope(track, rcmFx, rcmParam, false);
         }
     }
     return nullptr;
@@ -806,22 +850,30 @@ void EnsureReaControlMidiCcEnabled(MediaTrack* track, int fxIdx) {
 TrackEnvelope* EnsureReaControlMidiEnvelopeForCc(MediaTrack* track, int ccNum) {
     if (!track || ccNum < 0 || ccNum > 127 || !GetFXEnvelope) return nullptr;
 
-    // 1. 优先使用自部署全量 128 CC JSFX（支持 CC0..CC127 任意同时自动化，零 5 滑块上限）
-    int jsFx = FindSparseCcBridgeFx(track);
+    // 1. 优先使用双 64 滑块 JSFX 桥接（Lo: CC0..63, Hi: CC64..127），100% 避开 JSFX 64 滑块上限
+    const bool hiBank = (ccNum >= 64);
+    const int jsParamIdx = hiBank ? (ccNum - 64) : ccNum;
+    const char* relName = hiBank ? "RMF/RMF_SparseCC_Hi.jsfx" : "RMF/RMF_SparseCC_Lo.jsfx";
+    const char* jsName = hiBank ? "JS:RMF/RMF_SparseCC_Hi.jsfx" : "JS:RMF/RMF_SparseCC_Lo.jsfx";
+
+    int jsFx = FindSparseCcBridgeFx(track, hiBank);
     if (jsFx < 0 && TrackFX_AddByName && EnsureSparseCcJsfxInstalled()) {
-        jsFx = TrackFX_AddByName(track, "RMF/RMF_SparseCC.jsfx", false, -1000);
+        jsFx = TrackFX_AddByName(track, relName, false, -1000);
         if (jsFx < 0) {
-            jsFx = TrackFX_AddByName(track, "JS:RMF/RMF_SparseCC.jsfx", false, -1000);
+            jsFx = TrackFX_AddByName(track, jsName, false, -1000);
         }
     }
     if (jsFx >= 0) {
-        TrackEnvelope* env = GetFXEnvelope(track, jsFx, ccNum, true);
-        if (env) {
-            EnvelopeDomain dom = GetEnvelopeDomainCached(env, true);
-            dom.minVal = 0.0;
-            dom.maxVal = 127.0;
-            g_domainCache[env] = dom;
-            return env;
+        const int totalP = TrackFX_GetNumParams ? TrackFX_GetNumParams(track, jsFx) : 67;
+        if (jsParamIdx >= 0 && jsParamIdx < totalP - 3) {
+            TrackEnvelope* env = GetFXEnvelope(track, jsFx, jsParamIdx, true);
+            if (env) {
+                EnvelopeDomain dom = GetEnvelopeDomainCached(env, true);
+                dom.minVal = 0.0;
+                dom.maxVal = 127.0;
+                g_domainCache[env] = dom;
+                return env;
+            }
         }
     }
 
@@ -1315,6 +1367,32 @@ void DrawLiceRectOutline(void* bmp, int x, int y, int w, int h, uint32_t color, 
     g_lice.lineInt(bmp, x, y + h - 1, x, y, color, alpha, 0, false);
 }
 
+SelectedSpan ComputeSelectedSpan(void* editor, const std::vector<EnvPointData>& pts) {
+    SelectedSpan span;
+    for (const auto& p : pts) {
+        if (!p.selected) continue;
+        if (span.count == 0) {
+            span.minT = p.time;
+            span.maxT = p.time;
+        } else {
+            span.minT = (std::min)(span.minT, p.time);
+            span.maxT = (std::max)(span.maxT, p.time);
+        }
+        span.points.push_back(p);
+        ++span.count;
+    }
+    if (span.count > 0) {
+        span.minX = static_cast<int>(std::round(EditorProjTimeToX(editor, span.minT)));
+        span.maxX = static_cast<int>(std::round(EditorProjTimeToX(editor, span.maxT)));
+        if (span.maxX - span.minX < 16) {
+            const int mid = (span.minX + span.maxX) / 2;
+            span.minX = mid - 8;
+            span.maxX = mid + 8;
+        }
+    }
+    return span;
+}
+
 // ============================================================================
 // 原生 LICE 离屏绘制：将包络曲线直接绘制进 REAPER 自己的原生 CC 通道内
 // ============================================================================
@@ -1398,9 +1476,33 @@ void RenderNativeEnvelopeLane(
         }
     }
 
-    // 4. 绘制原生 REAPER 风格包络曲线（主界面包络同系绿 + 轻薄半透明填充 + 干净控制点）
+    // 4. 绘制原生 REAPER 风格包络曲线（主界面包络同系绿 + Cubase 选中高亮带与顶部手柄 + 干净控制点）
     if (laneEnv.env && Envelope_Evaluate) {
         const EnvelopeDomain dom = GetEnvelopeDomainCached(laneEnv.env, false);
+
+        // 4a. Cubase 风格选中点高亮垂直带 + 顶部居中垂直移动手柄（选区清晰醒目，带内任意处可整体拖动或 Alt+拖复制）
+        if (CountEnvelopePoints && GetEnvelopePoint) {
+            const auto allPts = ReadEnvelopePoints(laneEnv.env, dom);
+            const SelectedSpan sel = ComputeSelectedSpan(editor, allPts);
+            if (sel.count >= 2) {
+                const int bx0 = std::clamp(sel.minX - 2, 0, viewW - 1);
+                const int bx1 = std::clamp(sel.maxX + 2, 0, viewW - 1);
+                if (bx1 > bx0 + 2) {
+                    g_lice.fillRect(liceBmp, bx0, y0, bx1 - bx0, innerH, LiceRgb(255, 255, 255), 0.42f, 0);
+                    g_lice.lineInt(liceBmp, bx0, y0, bx0, y1 - 1, LiceRgb(255, 255, 255), 0.90f, 0, false);
+                    g_lice.lineInt(liceBmp, bx1, y0, bx1, y1 - 1, LiceRgb(255, 255, 255), 0.90f, 0, false);
+                    // 顶部居中手柄（仿 Cubase `- - - -` 抓手：拖拽即可纯垂直整体抬升/压低选中区间）
+                    const int midX = (bx0 + bx1) / 2;
+                    const int hx0 = std::clamp(midX - 15, bx0 + 2, viewW - 2);
+                    const int hx1 = std::clamp(midX + 15, hx0 + 4, (std::min)(bx1 - 2, viewW - 1));
+                    g_lice.fillRect(liceBmp, hx0, y0 + 1, hx1 - hx0, 5, LiceRgb(58, 66, 78), 0.92f, 0);
+                    for (int gx = hx0 + 4; gx <= hx1 - 5; gx += 6) {
+                        g_lice.fillRect(liceBmp, gx, y0 + 3, 3, 2, LiceRgb(242, 246, 250), 0.95f, 0);
+                    }
+                }
+            }
+        }
+
         const uint32_t colFill = LiceRgb(34, 166, 98);   // 与 REAPER 主界面包络同系绿
         const uint32_t colCurve = LiceRgb(25, 135, 84);  // 清晰主曲线
         const int baseY = static_cast<int>(std::round(NormToLaneY(0.0, rc)));
@@ -1494,9 +1596,56 @@ void RenderNativeEnvelopeLane(
         g_lice.lineInt(liceBmp, 0, baseY, viewW - 1, baseY, LiceRgb(34, 166, 98), 0.45f, 0, false);
     }
 
-    // 5. 若当前通道正在拖拽框选或曲线工具，绘制原生 REAPER 风格实时预览
+    // 5. 若当前通道正在拖拽框选、Alt复制或曲线工具，绘制实时预览
     if (g_drag.active && g_drag.editor == editor && g_drag.laneIdx == laneIdx) {
-        if (g_drag.marqueeSelecting) {
+        if (g_drag.copyDragging && !g_drag.copyOrigPoints.empty() && g_drag.movedPastThreshold) {
+            const double dt = g_drag.curTime - g_drag.startTime;
+            const double dn = g_drag.curNorm - g_drag.startNorm;
+            const uint32_t colCopy = LiceRgb(14, 148, 126);
+            int cMinX = viewW, cMaxX = 0;
+            for (const auto& p : g_drag.copyOrigPoints) {
+                const int cx = static_cast<int>(std::round(EditorProjTimeToX(editor, (std::max)(0.0, p.time + dt))));
+                cMinX = (std::min)(cMinX, cx);
+                cMaxX = (std::max)(cMaxX, cx);
+            }
+            const int rx0 = std::clamp(cMinX - 2, 0, viewW - 1);
+            const int rx1 = std::clamp(cMaxX + 2, 0, viewW - 1);
+            if (rx1 > rx0 + 2) {
+                g_lice.fillRect(liceBmp, rx0, y0, rx1 - rx0, innerH, LiceRgb(20, 184, 166), 0.14f, 0);
+                g_lice.lineInt(liceBmp, rx0, y0, rx0, y1 - 1, colCopy, 0.80f, 0, false);
+                g_lice.lineInt(liceBmp, rx1, y0, rx1, y1 - 1, colCopy, 0.80f, 0, false);
+            }
+            for (size_t i = 0; i + 1 < g_drag.copyOrigPoints.size(); ++i) {
+                const auto& a = g_drag.copyOrigPoints[i];
+                const auto& b = g_drag.copyOrigPoints[i + 1];
+                const double tA = (std::max)(0.0, a.time + dt);
+                const double tB = (std::max)(0.0, b.time + dt);
+                const double nA = std::clamp(a.norm + dn, 0.0, 1.0);
+                const double nB = std::clamp(b.norm + dn, 0.0, 1.0);
+                const int xA = static_cast<int>(std::round(EditorProjTimeToX(editor, tA)));
+                const int xB = static_cast<int>(std::round(EditorProjTimeToX(editor, tB)));
+                const int segs = std::clamp(std::abs(xB - xA) / 3, 2, 48);
+                int pX = xA;
+                int pY = std::clamp(static_cast<int>(std::round(NormToLaneY(nA, rc))), y0 + 2, y1 - 2);
+                for (int s = 1; s <= segs; ++s) {
+                    const double u = static_cast<double>(s) / static_cast<double>(segs);
+                    const double t = tA + (tB - tA) * u;
+                    const double nv = EvalPreviewSegment(u, nA, nB, a.shape, a.tension);
+                    const int cX = static_cast<int>(std::round(EditorProjTimeToX(editor, t)));
+                    const int cY = std::clamp(static_cast<int>(std::round(NormToLaneY(nv, rc))), y0 + 2, y1 - 2);
+                    g_lice.lineInt(liceBmp, pX, pY, cX, cY, colCopy, 1.0f, 0, true);
+                    g_lice.lineInt(liceBmp, pX, pY + 1, cX, cY + 1, colCopy, 0.55f, 0, true);
+                    pX = cX;
+                    pY = cY;
+                }
+            }
+            for (const auto& p : g_drag.copyOrigPoints) {
+                const int nx = static_cast<int>(std::round(EditorProjTimeToX(editor, (std::max)(0.0, p.time + dt))));
+                const int ny = std::clamp(static_cast<int>(std::round(NormToLaneY(std::clamp(p.norm + dn, 0.0, 1.0), rc))), y0 + 3, y1 - 3);
+                g_lice.fillRect(liceBmp, nx - 2, ny - 2, 5, 5, LiceRgb(240, 253, 250), 1.0f, 0);
+                DrawLiceRectOutline(liceBmp, nx - 2, ny - 2, 5, 5, colCopy, 1.0f);
+            }
+        } else if (g_drag.marqueeSelecting) {
             if (!g_drag.rightButtonDrag || g_drag.movedPastThreshold) {
                 const int rx0 = static_cast<int>((std::min)(g_drag.startPt.x, g_drag.curPt.x));
                 const int ry0 = std::clamp(static_cast<int>((std::min)(g_drag.startPt.y, g_drag.curPt.y)), y0, y1 - 1);
@@ -1551,7 +1700,13 @@ void RenderNativeEnvelopeLane(
             const int fontPx = std::clamp(11 * GetEditorDpiScale256(editor) / 256, 11, 13);
             if (void* font = EnsureBadgeFont(fontPx)) {
                 char valBuf[64] = {};
-                if (g_drag.hitSegIdx >= 0 && g_drag.segBendMode) {
+                if (g_drag.copyDragging) {
+                    const int dPct = static_cast<int>(std::round((g_drag.curNorm - g_drag.startNorm) * 100.0));
+                    sprintf_s(valBuf, sizeof(valBuf), "复制 %zu 点 (%+d%%)", g_drag.copyOrigPoints.size(), dPct);
+                } else if (g_drag.blockMoving) {
+                    const int dPct = static_cast<int>(std::round((g_drag.curNorm - g_drag.startNorm) * 100.0));
+                    sprintf_s(valBuf, sizeof(valBuf), g_drag.blockMoveVerticalOnly ? "垂直 %+d%%" : "移动 %+d%%", dPct);
+                } else if (g_drag.hitSegIdx >= 0 && g_drag.segBendMode) {
                     const double dy = static_cast<double>(g_drag.startPt.y - g_drag.curPt.y);
                     const double tn = std::clamp(g_drag.segOrigTension + dy / 90.0, -0.95, 0.95);
                     sprintf_s(valBuf, sizeof(valBuf), "曲率 %+.2f", tn);
@@ -1674,7 +1829,7 @@ HMENU BuildEnvelopeBindingSubmenu(MediaTrack* track, int laneType, const Resolve
             sprintf_s(title, sizeof(title), "CC %02d - %02d", ccStart, ccEnd);
             AppendMenuTextW(ccRoot, MF_POPUP, reinterpret_cast<UINT_PTR>(grpSub), title);
         }
-        AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(ccRoot), "∿  MIDI CC 稀疏包络（全部 CC 0-127）");
+        AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(ccRoot), "🎚️  MIDI CC 稀疏包络（全部 CC 0-127）");
     }
 
     // 3. 当前轨所有 VST 音源 / FX 插件完整参数列表（无 48 个截断限制，超出 36 个自动分组分页）
@@ -1728,7 +1883,7 @@ HMENU BuildEnvelopeBindingSubmenu(MediaTrack* track, int laneType, const Resolve
             ++shownFx;
         }
         if (shownFx > 0) {
-            AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(fxRoot), "⚙  VST 音源 / FX 插件参数");
+            AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(fxRoot), "⚙️  VST 音源 / FX 插件参数");
         } else {
             DestroyMenu(fxRoot);
         }
@@ -1742,20 +1897,20 @@ HMENU BuildEnvelopeBindingSubmenu(MediaTrack* track, int laneType, const Resolve
         act.kind = MenuEntryAction::Kind::ToggleAutoCcEnv;
         const UINT id = RegisterMenuAction(nextId, std::move(act));
         AppendMenuTextW(sub, MF_STRING | (g_autoMapCcToEnvelope ? MF_CHECKED : 0), id,
-                        "◎  CC 通道默认以稀疏包络显示");
+                        "🎛️  CC 通道默认以稀疏包络显示");
     }
     if (cur.isEnvelopeLane) {
         MenuEntryAction act;
         act.kind = MenuEntryAction::Kind::UnbindToRawCc;
         const UINT id = RegisterMenuAction(nextId, std::move(act));
-        AppendMenuTextW(sub, MF_STRING, id, "↩  本通道恢复为普通 MIDI CC / 力度");
+        AppendMenuTextW(sub, MF_STRING, id, "↩️  本通道恢复为普通 MIDI CC / 力度");
     }
     if (laneType >= 0 && laneType <= 127) {
         MenuEntryAction act;
         act.kind = MenuEntryAction::Kind::ConvertTakeCc;
         act.intVal = laneType;
         const UINT id = RegisterMenuAction(nextId, std::move(act));
-        AppendMenuTextW(sub, MF_STRING, id, "⇄  转换片段 " + FormatCcShortName(laneType) + " 为稀疏包络并清空原 CC");
+        AppendMenuTextW(sub, MF_STRING, id, "🔄  转换片段 " + FormatCcShortName(laneType) + " 为稀疏包络并清空原 CC");
     }
     return sub;
 }
@@ -1765,14 +1920,14 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
     if (!sub) return nullptr;
     struct ToolItem { EnvTool tool; const char* text; };
     constexpr ToolItem kItems[] = {
-        {EnvTool::Select, "↖  对象选择 / 框选 / 拖点 / 拖线段\t1"},
-        {EnvTool::Pencil, "✎  画笔（单调手绘 + 自动抽稀）\t2"},
-        {EnvTool::Line, "╱  线（2 点直线）\t3"},
-        {EnvTool::Parabola, "⌒  抛物线（2 点原生 Bezier）\t4"},
-        {EnvTool::Sine, "∿  正弦波（Slow Start/End）\t5"},
-        {EnvTool::Triangle, "∧  三角波\t6"},
-        {EnvTool::Square, "⊓  方波（Square 阶梯）\t7"},
-        {EnvTool::Erase, "⌫  擦除工具\t8"},
+        {EnvTool::Select, "🖱️  对象选择 / 框选 / 拖点 / 拖线段\t1"},
+        {EnvTool::Pencil, "✏️  画笔（单调手绘 + 自动抽稀）\t2"},
+        {EnvTool::Line, "📏  线（2 点直线）\t3"},
+        {EnvTool::Parabola, "〰️  抛物线（2 点原生 Bezier）\t4"},
+        {EnvTool::Sine, "📈  正弦波（Slow Start/End）\t5"},
+        {EnvTool::Triangle, "📐  三角波\t6"},
+        {EnvTool::Square, "📶  方波（Square 阶梯）\t7"},
+        {EnvTool::Erase, "🧹  擦除工具\t8"},
     };
     for (const auto& it : kItems) {
         MenuEntryAction act;
@@ -1804,7 +1959,7 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
         const bool chk = std::abs(g_snapQN - s.qn) < 0.01;
         AppendMenuTextW(snapSub, MF_STRING | (chk ? MF_CHECKED : 0), id, s.text);
     }
-    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(snapSub), "⊞  网格吸附精度");
+    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(snapSub), "🧲  网格吸附精度");
 
     // 抛物线弯曲度预设
     HMENU tensSub = CreatePopupMenu();
@@ -1824,7 +1979,7 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
         const bool chk = std::abs(g_parabolaTension - t.v) < 0.05;
         AppendMenuTextW(tensSub, MF_STRING | (chk ? MF_CHECKED : 0), id, t.text);
     }
-    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(tensSub), "⌒  抛物线弯曲度（或 Alt+滚轮）");
+    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(tensSub), "〰️  抛物线弯曲度（或 Alt+滚轮）");
 
     // 波形周期预设
     HMENU perSub = CreatePopupMenu();
@@ -1844,7 +1999,7 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
         const bool chk = std::abs(g_wavePeriodQN - p.qn) < 0.05;
         AppendMenuTextW(perSub, MF_STRING | (chk ? MF_CHECKED : 0), id, p.text);
     }
-    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(perSub), "∿  正弦/三角/方波周期（或 Alt+滚轮）");
+    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(perSub), "📈  正弦/三角/方波周期（或 Alt+滚轮）");
 
     return sub;
 }
@@ -1979,12 +2134,12 @@ void ShowEnvelopeLaneContextMenu(void* editor, HWND midiViewHwnd, int laneType, 
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    // 顶层直接给出包络工具与参数绑定（统一单色 Unicode 图标左对齐）
+    // 顶层直接给出包络工具与参数绑定（与用户 Emoji Menu 语言包完全统一）
     if (HMENU toolsSub = BuildCubaseToolsSubmenu(nextId)) {
-        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(toolsSub), "✎  工具（包络绘制工具）");
+        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(toolsSub), "✏️  工具（包络绘制工具）");
     }
     if (HMENU envSub = BuildEnvelopeBindingSubmenu(track, laneType, laneEnv, nextId)) {
-        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(envSub), "∿  切换本通道包络 / FX 参数");
+        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(envSub), "🎛️  切换本通道包络 / FX 参数");
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -1993,17 +2148,17 @@ void ShowEnvelopeLaneContextMenu(void* editor, HWND midiViewHwnd, int laneType, 
         {
             MenuEntryAction act;
             act.kind = MenuEntryAction::Kind::SimplifyEnv;
-            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "◈  抽稀瘦身当前包络（合并冗余点）");
+            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "✨  抽稀瘦身当前包络（合并冗余点）");
         }
         {
             MenuEntryAction act;
             act.kind = MenuEntryAction::Kind::DeleteSelectedPts;
-            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "✕  删除选中包络点\tDel");
+            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "🗑️  删除选中包络点\tDel");
         }
         {
             MenuEntryAction act;
             act.kind = MenuEntryAction::Kind::ClearVisiblePts;
-            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "⌫  清空当前视图范围内包络点");
+            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "🧹  清空当前视图范围内包络点");
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
@@ -2013,12 +2168,12 @@ void ShowEnvelopeLaneContextMenu(void* editor, HWND midiViewHwnd, int laneType, 
         act.kind = MenuEntryAction::Kind::ConvertTakeCc;
         act.intVal = laneType;
         AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)),
-                        "⇄  一键将片段 " + FormatCcShortName(laneType) + " 转为稀疏包络并清空原 CC");
+                        "🔄  一键将片段 " + FormatCcShortName(laneType) + " 转为稀疏包络并清空原 CC");
     }
     {
         MenuEntryAction act;
         act.kind = MenuEntryAction::Kind::UnbindToRawCc;
-        AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "↩  本通道恢复为普通 MIDI CC 显示");
+        AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "↩️  本通道恢复为普通 MIDI CC 显示");
     }
 
     const UINT cmd = static_cast<UINT>(TrackPopupMenu(
@@ -2275,7 +2430,71 @@ void CommitAndFinishDrag(HWND hwnd, void* editor, bool allowRightClickMenu) {
 
     if (drag.env) {
         if (drag.tool == EnvTool::Select) {
-            if (drag.marqueeSelecting && SetEnvelopePoint) {
+            if (drag.copyDragging) {
+                if (!drag.movedPastThreshold) {
+                    // Alt + 单击选中节点（未拖动）：保持 REAPER 原生删除该节点习惯
+                    if (drag.hitPointIdx >= 0 && DeleteEnvelopePointEx && Envelope_SortPoints) {
+                        ScopedUndoBlock undo("RMF：Alt+单击删除包络点");
+                        DeleteEnvelopePointEx(drag.env, -1, drag.hitPointIdx);
+                        Envelope_SortPoints(drag.env);
+                        if (UpdateArrange) UpdateArrange();
+                    }
+                } else if (!drag.copyOrigPoints.empty() && InsertEnvelopePoint && DeleteEnvelopePointRange && Envelope_SortPoints) {
+                    // Cubase 风格 Alt + 拖动复制选中曲线：保留原曲线，在目标位置落盘并自动选中新副本
+                    const double dt = drag.curTime - drag.startTime;
+                    const double dn = drag.curNorm - drag.startNorm;
+                    double minT = 1e18, maxT = -1e18;
+                    std::vector<EnvPointData> pasted;
+                    pasted.reserve(drag.copyOrigPoints.size());
+                    for (const auto& op : drag.copyOrigPoints) {
+                        EnvPointData cp = op;
+                        cp.time = (std::max)(0.0, op.time + dt);
+                        cp.norm = std::clamp(op.norm + dn, 0.0, 1.0);
+                        minT = (std::min)(minT, cp.time);
+                        maxT = (std::max)(maxT, cp.time);
+                        pasted.push_back(cp);
+                    }
+
+                    ScopedUndoBlock undo("RMF：Alt+拖动复制包络曲线");
+                    if (SetEnvelopePoint && CountEnvelopePoints) {
+                        const int curN = CountEnvelopePoints(drag.env);
+                        bool noSort = true;
+                        for (int i = 0; i < curN; ++i) {
+                            bool selFalse = false;
+                            SetEnvelopePoint(drag.env, i, nullptr, nullptr, nullptr, nullptr, &selFalse, &noSort);
+                        }
+                    }
+                    if (maxT >= minT) {
+                        DeleteEnvelopePointRange(drag.env, minT - 0.0005, maxT + 0.0005);
+                    }
+                    bool noSort = true;
+                    for (const auto& cp : pasted) {
+                        InsertEnvelopePoint(drag.env, cp.time, NormToRaw(drag.domain, cp.norm), cp.shape, cp.tension, true, &noSort);
+                    }
+                    Envelope_SortPoints(drag.env);
+                    if (UpdateArrange) UpdateArrange();
+                    char msgBuf[96] = {};
+                    sprintf_s(msgBuf, sizeof(msgBuf), "已复制 %zu 个包络点", pasted.size());
+                    SetToast(msgBuf, editor);
+                }
+            } else if (drag.blockMoving) {
+                if (!drag.movedPastThreshold && !drag.blockMoveVerticalOnly && SetEnvelopePoint) {
+                    // 选中带空白处单击（未拖动）：清除选中
+                    const auto pts = ReadEnvelopePoints(drag.env, drag.domain);
+                    bool noSort = true;
+                    for (const auto& p : pts) {
+                        if (p.selected) {
+                            bool sel = false;
+                            SetEnvelopePoint(drag.env, p.index, nullptr, nullptr, nullptr, nullptr, &sel, &noSort);
+                        }
+                    }
+                    if (UpdateArrange) UpdateArrange();
+                } else if (drag.movedPastThreshold) {
+                    ScopedUndoBlock undo("RMF：整体移动选中包络区间");
+                    if (Envelope_SortPoints) Envelope_SortPoints(drag.env);
+                    if (UpdateArrange) UpdateArrange();
+                }
+            } else if (drag.marqueeSelecting && SetEnvelopePoint) {
                 const auto pts = ReadEnvelopePoints(drag.env, drag.domain);
                 bool noSort = true;
                 if (!drag.movedPastThreshold) {
@@ -2376,8 +2595,9 @@ void DrawBoldPianoRollCursors(HWND hwnd, void* editor) noexcept {
     }
     int playX = -10000;
     const bool playing = GetPlayStateEx && ((GetPlayStateEx(nullptr) & 1) != 0);
-    if (playing && GetPlayPositionEx) {
-        playX = static_cast<int>(std::round(EditorProjTimeToX(editor, GetPlayPositionEx(nullptr))));
+    if (playing && (GetPlayPosition2Ex || GetPlayPositionEx)) {
+        const double playSec = GetPlayPosition2Ex ? GetPlayPosition2Ex(nullptr) : GetPlayPositionEx(nullptr);
+        playX = static_cast<int>(std::round(EditorProjTimeToX(editor, playSec)));
     }
 
     for (auto& rec : g_editors) {
@@ -2416,9 +2636,9 @@ void DrawBoldPianoRollCursors(HWND hwnd, void* editor) noexcept {
 }
 
 void RefreshPlayingMidiViewCursors() noexcept {
-    if (!g_abi.valid || !GetPlayStateEx || !GetPlayPositionEx) return;
+    if (!g_abi.valid || !GetPlayStateEx || (!GetPlayPosition2Ex && !GetPlayPositionEx)) return;
     const bool playing = ((GetPlayStateEx(nullptr) & 1) != 0);
-    const double playSec = playing ? GetPlayPositionEx(nullptr) : -1.0;
+    const double playSec = playing ? (GetPlayPosition2Ex ? GetPlayPosition2Ex(nullptr) : GetPlayPositionEx(nullptr)) : -1.0;
     const double editSec = GetCursorPositionEx ? GetCursorPositionEx(nullptr) : -1.0;
 
     for (auto& rec : g_editors) {
@@ -2509,8 +2729,10 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                     if (g_activeTool != EnvTool::Select && g_activeTool != EnvTool::Erase) {
                         cur = IDC_CROSS;
                     } else if (g_hoverEditor == editor && g_hoverLaneIdx == laneIdx) {
-                        if (g_hoverPointIdx >= 0) {
+                        if (g_hoverPointIdx >= 0 || g_hoverSelZone == 1) {
                             cur = IDC_SIZEALL;
+                        } else if (g_hoverSelZone == 2) {
+                            cur = IDC_SIZENS;
                         } else if (g_hoverSegIdx >= 0) {
                             cur = ((GetKeyState(VK_MENU) & 0x8000) != 0) ? IDC_HAND : IDC_SIZENS;
                         }
@@ -2706,15 +2928,25 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
             const double t = SnapTimeIfEnabled(EditorXToProjTime(editor, static_cast<double>(pt.x)), shiftHeld);
             const double nv = LaneYToNorm(static_cast<double>(pt.y), innerRc);
 
-            // 原生 REAPER 修饰键快捷操作（在默认选择模式下无缝生效）：
-            // - Alt + 左键单击节点 = 立即删除节点
+            // Cubase + REAPER 融合修饰键快捷操作（在默认选择模式下无缝生效）：
+            // - Alt + 左键拖动选中点/选中高亮带 = 复制整段选中包络曲线（保留原曲线，自动选中新副本）
+            // - Alt + 左键单击未选中节点 = 立即删除节点
+            // - 选中高亮带顶部手柄左键拖动 = 纯垂直整体抬升/压低选中区间
+            // - 选中高亮带内部左键拖动 = 整体上下/左右移动选中区间
             // - Shift + 左键单击空白 = 立即插入节点并进入拖动
             // - Ctrl + 左键拖动空白 = 直接稀疏手绘（Pencil）
             // - Ctrl + Alt + 左键拖动 = 直接两点抛物线/直线
+            const SelectedSpan selSpan = ComputeSelectedSpan(editor, pts);
+            const bool inSelBand = (selSpan.count >= 2 && pt.x >= selSpan.minX - 6 && pt.x <= selSpan.maxX + 6);
+            const int selMidX = (selSpan.minX + selSpan.maxX) / 2;
+            const bool hitSelTopHandle = (selSpan.count >= 2 && pt.y <= innerRc.top + 12 &&
+                                          pt.x >= selMidX - 24 && pt.x <= selMidX + 24);
+
             EnvTool effTool = g_activeTool;
             if (g_activeTool == EnvTool::Select) {
                 const int hitPt = HitTestEnvelopePointPx(editor, pts, innerRc, pt);
-                if (altHeld && !ctrlHeld && hitPt >= 0 && DeleteEnvelopePointEx && Envelope_SortPoints) {
+                const bool hitSelectedPt = (hitPt >= 0 && hitPt < static_cast<int>(pts.size()) && pts[hitPt].selected);
+                if (altHeld && !ctrlHeld && hitPt >= 0 && !hitSelectedPt && DeleteEnvelopePointEx && Envelope_SortPoints) {
                     ScopedUndoBlock undo("RMF：Alt+单击删除包络点");
                     DeleteEnvelopePointEx(env, -1, hitPt);
                     Envelope_SortPoints(env);
@@ -2751,7 +2983,13 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
 
             if (effTool == EnvTool::Select) {
                 const int hitPt = HitTestEnvelopePointPx(editor, pts, innerRc, pt);
-                if (hitPt >= 0) {
+                const bool hitSelectedPt = (hitPt >= 0 && hitPt < static_cast<int>(pts.size()) && pts[hitPt].selected);
+                if (altHeld && !ctrlHeld && (hitSelectedPt || inSelBand) && selSpan.count >= 1) {
+                    // Cubase 风格 Alt + 拖动复制整个选中包络块
+                    g_drag.copyDragging = true;
+                    g_drag.hitPointIdx = hitPt;
+                    g_drag.copyOrigPoints = selSpan.points;
+                } else if (hitPt >= 0) {
                     g_drag.hitPointIdx = hitPt;
                     g_drag.dragOrigPoints = pts;
                     if (SetEnvelopePoint) {
@@ -2761,8 +2999,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                             SetEnvelopePoint(env, hitPt, nullptr, nullptr, nullptr, nullptr, &sel, &noSort);
                             g_drag.dragOrigPoints = ReadEnvelopePoints(env, dom);
                         } else {
-                            const bool alreadySel = (hitPt < static_cast<int>(pts.size()) && pts[hitPt].selected);
-                            if (!alreadySel) {
+                            if (!hitSelectedPt) {
                                 bool noSort = true;
                                 for (const auto& p : pts) {
                                     bool sel = (p.index == hitPt);
@@ -2773,6 +3010,12 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                         }
                     }
                     ComputeDragTimeBounds(g_drag.dragOrigPoints, hitPt, g_drag.dragMinDt, g_drag.dragMaxDt);
+                } else if (!shiftHeld && !altHeld && (hitSelTopHandle || inSelBand)) {
+                    // Cubase 风格：拖拽顶部手柄（纯垂直整体移动）或选中高亮带内部（整体上下/左右移动）
+                    g_drag.blockMoving = true;
+                    g_drag.blockMoveVerticalOnly = hitSelTopHandle;
+                    g_drag.dragOrigPoints = pts;
+                    ComputeDragTimeBounds(g_drag.dragOrigPoints, -1, g_drag.dragMinDt, g_drag.dragMaxDt);
                 } else {
                     const int hitSeg = HitTestEnvelopeSegmentPx(editor, pts, innerRc, pt);
                     if (shiftHeld && !altHeld && InsertEnvelopePoint && Envelope_SortPoints) {
@@ -2837,9 +3080,12 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
 
                 if (!g_drag.rightButtonDrag) {
                     if (g_drag.tool == EnvTool::Select && g_drag.env) {
-                        if (g_drag.hitPointIdx >= 0 && SetEnvelopePoint) {
+                        if (g_drag.copyDragging) {
+                            // Alt+拖动复制模式：原包络保持不变，仅实时重绘副本幽灵预览
+                        } else if ((g_drag.blockMoving || g_drag.hitPointIdx >= 0) && SetEnvelopePoint) {
                             // 钳制 dt 在相邻未选中点安全区间内，保证索引零错乱、拖动丝滑跟手
-                            const double dt = std::clamp(g_drag.curTime - g_drag.startTime, g_drag.dragMinDt, g_drag.dragMaxDt);
+                            const double rawDt = g_drag.blockMoveVerticalOnly ? 0.0 : (g_drag.curTime - g_drag.startTime);
+                            const double dt = std::clamp(rawDt, g_drag.dragMinDt, g_drag.dragMaxDt);
                             const double dn = g_drag.curNorm - g_drag.startNorm;
                             bool noSort = true;
                             for (const auto& op : g_drag.dragOrigPoints) {
@@ -2883,6 +3129,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
             ResolvedLaneEnv res;
             int newHoverPt = -1;
             int newHoverSeg = -1;
+            int newHoverSelZone = 0;
             int newHoverLane = -1;
             if (HitTestEnvelopeLaneAtPoint(editor, hwnd, pt, laneIdx, laneType, innerRc, tr, res)) {
                 newHoverLane = laneIdx;
@@ -2891,17 +3138,24 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                     const auto pts = ReadEnvelopePoints(res.env, dom);
                     newHoverPt = HitTestEnvelopePointPx(editor, pts, innerRc, pt);
                     if (newHoverPt < 0) {
-                        newHoverSeg = HitTestEnvelopeSegmentPx(editor, pts, innerRc, pt);
+                        const SelectedSpan sel = ComputeSelectedSpan(editor, pts);
+                        if (sel.count >= 2 && pt.x >= sel.minX - 6 && pt.x <= sel.maxX + 6) {
+                            const int midX = (sel.minX + sel.maxX) / 2;
+                            newHoverSelZone = (pt.y <= innerRc.top + 12 && pt.x >= midX - 24 && pt.x <= midX + 24) ? 2 : 1;
+                        } else {
+                            newHoverSeg = HitTestEnvelopeSegmentPx(editor, pts, innerRc, pt);
+                        }
                     }
                 }
             }
             if (g_hoverEditor != editor || g_hoverLaneIdx != newHoverLane ||
-                g_hoverPointIdx != newHoverPt || g_hoverSegIdx != newHoverSeg) {
+                g_hoverPointIdx != newHoverPt || g_hoverSegIdx != newHoverSeg || g_hoverSelZone != newHoverSelZone) {
                 const bool needRepaint = (g_hoverPointIdx != newHoverPt) || (g_hoverSegIdx != newHoverSeg);
                 g_hoverEditor = (newHoverLane >= 0) ? editor : nullptr;
                 g_hoverLaneIdx = newHoverLane;
                 g_hoverPointIdx = newHoverPt;
                 g_hoverSegIdx = newHoverSeg;
+                g_hoverSelZone = newHoverSelZone;
                 if (needRepaint) InvalidateEditorLanes(editor);
             }
             return DefSubclassProc(hwnd, msg, wParam, lParam);
@@ -2923,6 +3177,293 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
+COLORREF g_toolbarBgColor = RGB(62, 62, 62);
+ULONGLONG g_toolbarColorSampleMs = 0;
+int g_midiTbBtnCount = 18;
+int g_midiTbSepCount = 3;
+bool g_midiTbMetricsLoaded = false;
+
+void LoadMidiToolbarMetricsOnce() {
+    if (g_midiTbMetricsLoaded) return;
+    g_midiTbMetricsLoaded = true;
+    const char* resPath = GetResourcePath ? GetResourcePath() : nullptr;
+    if (!resPath || !*resPath) return;
+    std::ifstream ifs(std::filesystem::path(resPath) / "reaper-menu.ini");
+    if (!ifs.is_open()) return;
+    bool inSection = false;
+    int btns = 0;
+    int seps = 0;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        if (line.empty()) continue;
+        if (line.front() == '[' && line.back() == ']') {
+            inSection = (line == "[Floating MIDI toolbar 1]");
+            continue;
+        }
+        if (!inSection) continue;
+        if (line.rfind("item_", 0) == 0) {
+            const size_t eq = line.find('=');
+            if (eq != std::string::npos) {
+                const std::string rhs = line.substr(eq + 1);
+                if (rhs == "-1" || rhs.rfind("-1 ", 0) == 0) {
+                    ++seps;
+                } else if (!rhs.empty()) {
+                    ++btns;
+                }
+            }
+        }
+    }
+    if (btns > 0) {
+        g_midiTbBtnCount = btns;
+        g_midiTbSepCount = seps;
+    }
+}
+
+int EstimateMidiToolbarContentWidth(int tbHeight) noexcept {
+    LoadMidiToolbarMetricsOnce();
+    const double h = static_cast<double>(std::clamp(tbHeight, 22, 76));
+    const double btnW = h * 0.855;
+    const double sepW = h * 0.425;
+    return static_cast<int>(std::lround(g_midiTbBtnCount * btnW + g_midiTbSepCount * sepW)) + 16;
+}
+
+HWND FindDockedTopToolbarChild(HWND edHwnd, HWND mv, HWND pv) noexcept {
+    if (!edHwnd || !IsWindow(edHwnd)) return nullptr;
+    struct Finder {
+        HWND parent = nullptr;
+        HWND mv = nullptr;
+        HWND pv = nullptr;
+        HWND best = nullptr;
+    } ctx{edHwnd, mv, pv, nullptr};
+
+    EnumChildWindows(
+        edHwnd,
+        [](HWND child, LPARAM lp) -> BOOL {
+            auto* f = reinterpret_cast<Finder*>(lp);
+            if (!child || child == f->mv || child == f->pv) return TRUE;
+            if (GetParent(child) != f->parent) return TRUE;
+            if (!IsWindowVisible(child)) return TRUE;
+
+            wchar_t cls[64] = {};
+            GetClassNameW(child, cls, 64);
+            if (_wcsicmp(cls, L"ScrollBar") == 0 || _wcsicmp(cls, L"Button") == 0 ||
+                _wcsicmp(cls, L"Static") == 0 || _wcsicmp(cls, L"ComboBox") == 0 ||
+                _wcsicmp(cls, L"Edit") == 0 || _wcsicmp(cls, L"SysListView32") == 0) {
+                return TRUE;
+            }
+
+            RECT rc{};
+            GetWindowRect(child, &rc);
+            POINT tl{rc.left, rc.top};
+            POINT br{rc.right, rc.bottom};
+            ScreenToClient(f->parent, &tl);
+            ScreenToClient(f->parent, &br);
+            const int h = br.y - tl.y;
+            const int w = br.x - tl.x;
+            if (tl.y >= -2 && tl.y <= 6 && h >= 22 && h <= 76 && w >= 160) {
+                f->best = child;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    return ctx.best;
+}
+
+LRESULT CALLBACK MidiToolbarCenterSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR /*refData*/) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, MidiToolbarCenterSubclassProc, subclassId);
+        for (auto& rec : g_editors) {
+            if (rec.topToolbarHwnd == hwnd) {
+                rec.topToolbarHwnd = nullptr;
+                rec.toolbarSubclassed = false;
+            }
+        }
+        return DefSubclassProc(hwnd, msg, wParam, lParam);
+    }
+
+    if (msg == WM_WINDOWPOSCHANGING && lParam != 0) {
+        auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
+        HWND parent = GetParent(hwnd);
+        if (parent && IsWindow(parent) && !(wp->flags & SWP_HIDEWINDOW)) {
+            RECT parentRc{};
+            GetClientRect(parent, &parentRc);
+            const int parentW = static_cast<int>(parentRc.right - parentRc.left);
+
+            RECT curWinRc{};
+            GetWindowRect(hwnd, &curWinRc);
+            POINT tl{curWinRc.left, curWinRc.top};
+            ScreenToClient(parent, &tl);
+            const int curH = static_cast<int>(curWinRc.bottom - curWinRc.top);
+
+            const int targetY = (wp->flags & SWP_NOMOVE) ? static_cast<int>(tl.y) : wp->y;
+            const int targetH = (wp->flags & SWP_NOSIZE) ? curH : wp->cy;
+
+            if (targetY >= -2 && targetY <= 6 && targetH >= 22 && targetH <= 76 && parentW > 160) {
+                const int contentW = EstimateMidiToolbarContentWidth(targetH);
+                if (parentW > contentW + 24) {
+                    const int desiredX = (parentW - contentW) / 2;
+                    wp->x = desiredX;
+                    wp->y = targetY;
+                    wp->cx = contentW;
+                    wp->cy = targetH;
+                    wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+                } else {
+                    wp->x = 0;
+                    wp->y = targetY;
+                    wp->cx = parentW;
+                    wp->cy = targetH;
+                    wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+                }
+            }
+        }
+    } else if (msg == WM_PAINT) {
+        const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+        const ULONGLONG now = GetTickCount64();
+        if (g_toolbarColorSampleMs == 0 || now - g_toolbarColorSampleMs > 3000) {
+            g_toolbarColorSampleMs = now;
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            if (rc.right > 6 && rc.bottom > 6) {
+                if (HDC dc = GetDC(hwnd)) {
+                    const COLORREF px = GetPixel(dc, rc.right - 2, rc.bottom / 2);
+                    ReleaseDC(hwnd, dc);
+                    if (px != CLR_INVALID && px != g_toolbarBgColor) {
+                        g_toolbarBgColor = px;
+                        if (HWND parent = GetParent(hwnd)) {
+                            RECT band{0, 0, 4096, rc.bottom + 2};
+                            InvalidateRect(parent, &band, TRUE);
+                        }
+                    }
+                }
+            }
+        }
+        return res;
+    }
+
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+LRESULT CALLBACK MidiEditorFrameSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR /*refData*/) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, MidiEditorFrameSubclassProc, subclassId);
+        for (auto& rec : g_editors) {
+            if (rec.editorHwnd == hwnd) {
+                rec.frameSubclassed = false;
+            }
+        }
+        return DefSubclassProc(hwnd, msg, wParam, lParam);
+    }
+
+    if (msg == WM_ERASEBKGND) {
+        const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+        HWND tb = nullptr;
+        for (const auto& rec : g_editors) {
+            if (rec.editorHwnd == hwnd && rec.topToolbarHwnd && IsWindow(rec.topToolbarHwnd) &&
+                IsWindowVisible(rec.topToolbarHwnd)) {
+                tb = rec.topToolbarHwnd;
+                break;
+            }
+        }
+        if (tb) {
+            RECT tbRc{};
+            GetWindowRect(tb, &tbRc);
+            POINT tl{tbRc.left, tbRc.top};
+            POINT br{tbRc.right, tbRc.bottom};
+            ScreenToClient(hwnd, &tl);
+            ScreenToClient(hwnd, &br);
+            const int tbH = br.y - tl.y;
+            if (tl.y >= -2 && tl.y <= 6 && tbH >= 22 && tbH <= 76) {
+                RECT edRc{};
+                GetClientRect(hwnd, &edRc);
+                HDC dc = reinterpret_cast<HDC>(wParam);
+                if (dc) {
+                    HBRUSH bgBrush = CreateSolidBrush(g_toolbarBgColor);
+                    RECT leftStrip{0, tl.y, tl.x, br.y};
+                    RECT rightStrip{br.x, tl.y, edRc.right, br.y};
+                    if (leftStrip.right > leftStrip.left) FillRect(dc, &leftStrip, bgBrush);
+                    if (rightStrip.right > rightStrip.left) FillRect(dc, &rightStrip, bgBrush);
+                    DeleteObject(bgBrush);
+
+                    // 1px 底部细分隔线，与居中工具栏下沿自然衔接
+                    const int r = (std::max)(0, static_cast<int>(GetRValue(g_toolbarBgColor)) - 22);
+                    const int g = (std::max)(0, static_cast<int>(GetGValue(g_toolbarBgColor)) - 22);
+                    const int b = (std::max)(0, static_cast<int>(GetBValue(g_toolbarBgColor)) - 22);
+                    HBRUSH lineBr = CreateSolidBrush(RGB(r, g, b));
+                    RECT leftLine{0, br.y - 1, tl.x, br.y};
+                    RECT rightLine{br.x, br.y - 1, edRc.right, br.y};
+                    if (leftLine.right > leftLine.left) FillRect(dc, &leftLine, lineBr);
+                    if (rightLine.right > rightLine.left) FillRect(dc, &rightLine, lineBr);
+                    DeleteObject(lineBr);
+                }
+            }
+        }
+        return res;
+    }
+
+    if (msg == WM_SIZE) {
+        const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+        for (const auto& rec : g_editors) {
+            if (rec.editorHwnd == hwnd && rec.topToolbarHwnd && IsWindow(rec.topToolbarHwnd)) {
+                RECT tbRc{};
+                GetWindowRect(rec.topToolbarHwnd, &tbRc);
+                const int tbH = static_cast<int>(tbRc.bottom - tbRc.top);
+                if (tbH >= 22 && tbH <= 76) {
+                    RECT edRc{};
+                    GetClientRect(hwnd, &edRc);
+                    const int edW = static_cast<int>(edRc.right - edRc.left);
+                    const int contentW = EstimateMidiToolbarContentWidth(tbH);
+                    const int x = (edW > contentW + 24) ? (edW - contentW) / 2 : 0;
+                    const int w = (edW > contentW + 24) ? contentW : edW;
+                    SetWindowPos(rec.topToolbarHwnd, nullptr, x, 0, w, tbH,
+                                 SWP_NOZORDER | SWP_NOACTIVATE);
+                    RECT band{0, 0, edW, tbH + 2};
+                    InvalidateRect(hwnd, &band, TRUE);
+                }
+                break;
+            }
+        }
+        return res;
+    }
+
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void EnsureTopToolbarCentered(EditorRecord& rec) noexcept {
+    if (!rec.editorHwnd || !IsWindow(rec.editorHwnd)) return;
+    if (!rec.frameSubclassed) {
+        if (SetWindowSubclass(rec.editorHwnd, MidiEditorFrameSubclassProc, kEditorFrameSubclassId, 0)) {
+            rec.frameSubclassed = true;
+        }
+    }
+    if (!rec.topToolbarHwnd || !IsWindow(rec.topToolbarHwnd)) {
+        rec.topToolbarHwnd = FindDockedTopToolbarChild(rec.editorHwnd, rec.midiViewHwnd, rec.pianoViewHwnd);
+        rec.toolbarSubclassed = false;
+    }
+    if (rec.topToolbarHwnd && IsWindow(rec.topToolbarHwnd) && !rec.toolbarSubclassed) {
+        if (SetWindowSubclass(rec.topToolbarHwnd, MidiToolbarCenterSubclassProc, kToolbarSubclassId, 0)) {
+            rec.toolbarSubclassed = true;
+            RECT edRc{}, tbRc{};
+            GetClientRect(rec.editorHwnd, &edRc);
+            GetWindowRect(rec.topToolbarHwnd, &tbRc);
+            const int edW = static_cast<int>(edRc.right - edRc.left);
+            const int tbH = static_cast<int>(tbRc.bottom - tbRc.top);
+            if (edW > 160 && tbH >= 22 && tbH <= 76) {
+                const int contentW = EstimateMidiToolbarContentWidth(tbH);
+                const int x = (edW > contentW + 24) ? (edW - contentW) / 2 : 0;
+                const int w = (edW > contentW + 24) ? contentW : edW;
+                SetWindowPos(rec.topToolbarHwnd, nullptr, x, 0, w, tbH,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                RECT band{0, 0, edW, tbH + 2};
+                InvalidateRect(rec.editorHwnd, &band, TRUE);
+            }
+        }
+    }
+}
+
 void EnsureEditorTrackedAndSubclassed(void* editor) noexcept {
     if (!editor || !g_abi.valid) return;
     HWND edHwnd = GetEditorHwnd(editor);
@@ -2933,6 +3474,9 @@ void EnsureEditorTrackedAndSubclassed(void* editor) noexcept {
 
     for (auto& rec : g_editors) {
         if (rec.editor == editor && rec.midiViewHwnd == mv && rec.subclassed) {
+            if (!rec.toolbarSubclassed || !rec.topToolbarHwnd || !IsWindow(rec.topToolbarHwnd)) {
+                EnsureTopToolbarCentered(rec);
+            }
             return;
         }
     }
@@ -2950,6 +3494,12 @@ void EnsureEditorTrackedAndSubclassed(void* editor) noexcept {
         if (target->subclassed && target->midiViewHwnd && IsWindow(target->midiViewHwnd)) {
             RemoveWindowSubclass(target->midiViewHwnd, MidiViewEnvelopeSubclassProc, kMidiViewSubclassId);
         }
+        if (target->toolbarSubclassed && target->topToolbarHwnd && IsWindow(target->topToolbarHwnd)) {
+            RemoveWindowSubclass(target->topToolbarHwnd, MidiToolbarCenterSubclassProc, kToolbarSubclassId);
+        }
+        if (target->frameSubclassed && target->editorHwnd && IsWindow(target->editorHwnd)) {
+            RemoveWindowSubclass(target->editorHwnd, MidiEditorFrameSubclassProc, kEditorFrameSubclassId);
+        }
         *target = EditorRecord{};
     }
 
@@ -2962,6 +3512,7 @@ void EnsureEditorTrackedAndSubclassed(void* editor) noexcept {
             target->subclassed = true;
         }
     }
+    EnsureTopToolbarCentered(*target);
 }
 
 // ============================================================================
@@ -3054,14 +3605,14 @@ BOOL WINAPI Hook_TrackPopupMenu(
     HMENU envSub = BuildEnvelopeBindingSubmenu(track, ctx->origLaneType, cur, nextId);
     HMENU toolSub = BuildCubaseToolsSubmenu(nextId);
 
-    // 插入到 REAPER 原生菜单最上方（位置 0, 1, 2），统一单色 Unicode 图标与左对齐视觉
+    // 插入到 REAPER 原生菜单最上方（位置 0, 1, 2），与用户 Emoji Menu 语言包完全统一
     UINT pos = 0;
     if (envSub) {
-        const std::wstring w = Utf8ToWide("∿  轨道/FX 原生包络（稀疏零膨胀）");
+        const std::wstring w = Utf8ToWide("🎛️  轨道/FX 原生包络（稀疏零膨胀）");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(envSub), w.c_str());
     }
     if (toolSub) {
-        const std::wstring w = Utf8ToWide("✎  包络绘制工具（Cubase 风格）");
+        const std::wstring w = Utf8ToWide("✏️  包络绘制工具（Cubase 风格）");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(toolSub), w.c_str());
     }
     if (pos > 0) {
@@ -3070,7 +3621,7 @@ BOOL WINAPI Hook_TrackPopupMenu(
 
     const BOOL ret = orig(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
     const UINT cmd = static_cast<UINT>(ret);
-    if (cmd >= 50000 && cmd < 65000) {
+    if (cmd >= 50000 && cmd < 55000 && g_menuActions.find(cmd) != g_menuActions.end()) {
         ctx->handledByMod = ExecuteMenuAction(ctx->editor, ctx->origLaneType, cur.env, cmd);
         g_menuActions.clear();
         // 返回 0 给 REAPER 原生菜单函数，让 REAPER 正常销毁 hMenu 并安全退出
@@ -3279,6 +3830,20 @@ bool TryInstallNativeHooks() {
     HMODULE midiMod = GetModuleHandleW(L"reaper_midi.dll");
     if (!midiMod) return false; // 尚未打开 MIDI 编辑器时 reaper_midi.dll 可能尚未加载，稍后惰性挂载
 
+    // 后台线程执行 PE .text 特征扫描，UI 主线程 0ms 阻塞！
+    if (!g_probeStarted.exchange(true, std::memory_order_acq_rel)) {
+        g_probeThread = std::thread([midiMod]() {
+            MidiLaneAbi abi;
+            const bool ok = ProbeMidiLaneAbi(midiMod, abi);
+            g_probedAbi = std::move(abi);
+            g_probeSucceeded.store(ok, std::memory_order_release);
+            g_probeDone.store(true, std::memory_order_release);
+        });
+        return false;
+    }
+    if (!g_probeDone.load(std::memory_order_acquire)) return false;
+    if (g_probeThread.joinable()) g_probeThread.join();
+
     LoadLiceApi();
     if (!g_lice.Ready()) {
         g_hooksUnavailable.store(true, std::memory_order_release);
@@ -3286,37 +3851,39 @@ bool TryInstallNativeHooks() {
         return false;
     }
 
-    if (!ProbeMidiLaneAbi(midiMod, g_abi)) {
+    if (!g_probeSucceeded.load(std::memory_order_acquire)) {
         g_hooksUnavailable.store(true, std::memory_order_release);
-        Diagnostics::LogFormat("piano-roll-envelope: %s，已安全降级", g_abi.statusDetail.c_str());
+        Diagnostics::LogFormat("piano-roll-envelope: %s，已安全降级", g_probedAbi.statusDetail.c_str());
         return false;
     }
+    g_abi = g_probedAbi;
 
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     void* tpmAddr = user32 ? reinterpret_cast<void*>(GetProcAddress(user32, "TrackPopupMenu")) : nullptr;
 
+    // 使用 HookPolicy::Chainable + 批量原子启用，允许 expression-map 等同级通道 Mod 无缝串联，同时消除多次线程冻结
     const bool ok1 = HookRegistry::RegisterHook(
         "piano-roll-envelope", "DrawAllEvents", g_abi.drawAllEventsAddr,
-        reinterpret_cast<void*>(&Hook_DrawAllEvents), g_drawAllEventsHook, HookPolicy::Exclusive, true);
+        reinterpret_cast<void*>(&Hook_DrawAllEvents), g_drawAllEventsHook, HookPolicy::Chainable, false);
     const bool ok2 = HookRegistry::RegisterHook(
         "piano-roll-envelope", "GetCCLaneDisplayName", g_abi.getCCLaneNameAddr,
-        reinterpret_cast<void*>(&Hook_GetCCLaneDisplayName), g_getLaneNameHook, HookPolicy::Exclusive, true);
+        reinterpret_cast<void*>(&Hook_GetCCLaneDisplayName), g_getLaneNameHook, HookPolicy::Chainable, false);
     const bool ok3 = HookRegistry::RegisterHook(
         "piano-roll-envelope", "ShowCCLaneMenu", g_abi.showCCLaneMenuAddr,
-        reinterpret_cast<void*>(&Hook_ShowCCLaneMenu), g_showLaneMenuHook, HookPolicy::Exclusive, true);
+        reinterpret_cast<void*>(&Hook_ShowCCLaneMenu), g_showLaneMenuHook, HookPolicy::Chainable, false);
     const bool ok4 = tpmAddr && HookRegistry::RegisterHook(
         "piano-roll-envelope", "TrackPopupMenu", tpmAddr,
-        reinterpret_cast<void*>(&Hook_TrackPopupMenu), g_trackPopupMenuHook, HookPolicy::Chainable, true);
+        reinterpret_cast<void*>(&Hook_TrackPopupMenu), g_trackPopupMenuHook, HookPolicy::Chainable, false);
 
-    if (!ok1 || !ok2 || !ok3 || !ok4) {
+    if (!ok1 || !ok2 || !ok3 || !ok4 || !HookRegistry::EnableModHooksBatched("piano-roll-envelope")) {
         HookRegistry::DisableModHooks("piano-roll-envelope", true, 300);
         g_hooksUnavailable.store(true, std::memory_order_release);
-        Diagnostics::Log("piano-roll-envelope: 原生 Hook 注册失败，已安全回滚");
+        Diagnostics::Log("piano-roll-envelope: 原生 Hook 批量启用失败，已安全回滚");
         return false;
     }
 
     g_hooksInstalled.store(true, std::memory_order_release);
-    Diagnostics::Log("piano-roll-envelope: 原生同级包络通道已挂载（LICE 离屏渲染 + 原生下拉菜单注入）");
+    Diagnostics::Log("piano-roll-envelope: 原生同级包络通道已挂载（后台扫描 + 批量原子启用）");
     InvalidateAllKnownEditors();
     return true;
 }
@@ -3376,7 +3943,7 @@ public:
                     SaveProjectBindings();
                     SetToast(g_autoMapCcToEnvelope ? "已开启：CC 通道默认显示为稀疏包络" : "已关闭：CC 通道默认显示普通 MIDI CC");
                 },
-                "◎  CC 通道默认显示为稀疏包络",
+                "🎛️  CC 通道默认显示为稀疏包络",
                 "钢琴卷帘原生包络通道",
                 0,
                 []() -> int { return g_autoMapCcToEnvelope ? 1 : 0; }) > 0) {
@@ -3391,7 +3958,7 @@ public:
                     StateStore::SetBool("mod_piano_roll_envelope_enabled", next, true);
                     StateStore::NotifyListeners();
                 },
-                "∿  启用原生包络通道",
+                "📈  启用原生包络通道",
                 "钢琴卷帘原生包络通道",
                 0,
                 []() -> int { return g_modEnabled ? 1 : 0; }) > 0) {
@@ -3417,7 +3984,7 @@ public:
                     }
                     SetToast("请先将鼠标悬停或右键点击目标包络通道执行抽稀");
                 },
-                "◈  抽稀当前包络冗余点",
+                "✨  抽稀当前包络冗余点",
                 "钢琴卷帘原生包络通道",
                 0) > 0) {
             ++actions;
@@ -3483,9 +4050,18 @@ public:
             if (rec.subclassed && rec.midiViewHwnd && IsWindow(rec.midiViewHwnd)) {
                 RemoveWindowSubclass(rec.midiViewHwnd, MidiViewEnvelopeSubclassProc, kMidiViewSubclassId);
             }
+            if (rec.toolbarSubclassed && rec.topToolbarHwnd && IsWindow(rec.topToolbarHwnd)) {
+                RemoveWindowSubclass(rec.topToolbarHwnd, MidiToolbarCenterSubclassProc, kToolbarSubclassId);
+            }
+            if (rec.frameSubclassed && rec.editorHwnd && IsWindow(rec.editorHwnd)) {
+                RemoveWindowSubclass(rec.editorHwnd, MidiEditorFrameSubclassProc, kEditorFrameSubclassId);
+            }
             rec = {};
         }
         g_drag = {};
+        if (g_probeThread.joinable()) {
+            g_probeThread.join();
+        }
         HookRegistry::DisableModHooks(Id(), !isProcessTerminating, 400);
         g_hooksInstalled.store(false, std::memory_order_release);
         if (!isProcessTerminating) {

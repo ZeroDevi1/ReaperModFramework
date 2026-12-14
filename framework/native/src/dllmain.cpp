@@ -74,7 +74,7 @@ REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE hI
         "RMF_OPEN_SETTINGS",
         "RMF：打开 ReaperModFramework 设置与模块健康诊断",
         []() { rmf::SettingsUi::ShowDialog(); },
-        "设置与模块健康诊断...",
+        "⚙️  设置与模块健康诊断...",
         "",
         0);
 

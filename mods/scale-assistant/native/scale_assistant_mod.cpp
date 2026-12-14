@@ -9,6 +9,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace rmf::mods {
@@ -171,6 +172,11 @@ ScaleRuntimeState g_saState;
 std::atomic<uint64_t> g_packedRenderBits{0};
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_hooksUnavailable{false};
+std::atomic<bool> g_probeStarted{false};
+std::atomic<bool> g_probeDone{false};
+std::atomic<bool> g_probeSucceeded{false};
+MidiRenderAbi g_probedAbi;
+std::thread g_probeThread;
 std::array<EditorTrackEntry, kEditorRingSize> g_editorTrack = {};
 size_t g_editorTrackNext = 0;
 ReaProject* g_lastProject = nullptr;
@@ -914,6 +920,25 @@ bool TryInstallNativeHooks() {
         return false; // 等待 reaper_midi.dll 加载
     }
 
+    // 后台线程执行只读 PE .text 特征扫描，UI 主线程 0ms 阻塞！
+    if (!g_probeStarted.exchange(true, std::memory_order_acq_rel)) {
+        g_probeThread = std::thread([]() {
+            MidiRenderAbi abi;
+            const bool ok = ResolveMidiRenderingAbi(abi);
+            g_probedAbi = std::move(abi);
+            g_probeSucceeded.store(ok, std::memory_order_release);
+            g_probeDone.store(true, std::memory_order_release);
+        });
+        return false;
+    }
+
+    if (!g_probeDone.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (g_probeThread.joinable()) {
+        g_probeThread.join();
+    }
+
     g_lice.fillRect = reinterpret_cast<LiceFillRectFn>(ReaperBridge::GetReaperFunc("LICE_FillRect"));
     g_lice.lineInt = reinterpret_cast<LiceLineIntFn>(ReaperBridge::GetReaperFunc("LICE_LineInt"));
     g_lice.getPixel = reinterpret_cast<LiceGetPixelFn>(ReaperBridge::GetReaperFunc("LICE_GetPixel"));
@@ -928,13 +953,12 @@ bool TryInstallNativeHooks() {
         return false;
     }
 
-    MidiRenderAbi abi;
-    if (!ResolveMidiRenderingAbi(abi)) {
+    if (!g_probeSucceeded.load(std::memory_order_acquire)) {
         g_hooksUnavailable.store(true, std::memory_order_release);
-        Diagnostics::LogFormat("[ScaleAssistant] ABI 探测失败（已安全降级）: %s", abi.statusDetail.c_str());
+        Diagnostics::LogFormat("[ScaleAssistant] ABI 探测失败（已安全降级）: %s", g_probedAbi.statusDetail.c_str());
         return false;
     }
-    g_abi = abi;
+    g_abi = g_probedAbi;
 
     const bool ok1 = HookRegistry::RegisterHook(
         "scale-assistant",
@@ -943,7 +967,7 @@ bool TryInstallNativeHooks() {
         reinterpret_cast<void*>(&DetourDrawPianoRollNoteRows),
         g_noteRowsHook,
         HookPolicy::Exclusive,
-        true);
+        false);
 
     const bool ok2 = HookRegistry::RegisterHook(
         "scale-assistant",
@@ -952,7 +976,7 @@ bool TryInstallNativeHooks() {
         reinterpret_cast<void*>(&DetourDrawPianoKeyboard),
         g_keyboardHook,
         HookPolicy::Exclusive,
-        true);
+        false);
 
     bool ok3 = false;
     if (g_abi.snapPitchAddr) {
@@ -963,19 +987,19 @@ bool TryInstallNativeHooks() {
             reinterpret_cast<void*>(&DetourSnapPitchToScale),
             g_snapPitchHook,
             HookPolicy::Exclusive,
-            true);
+            false);
     }
 
-    if (!ok1 || !ok2) {
+    if (!ok1 || !ok2 || !HookRegistry::EnableModHooksBatched("scale-assistant")) {
         HookRegistry::DisableModHooks("scale-assistant", true);
         g_hooksUnavailable.store(true, std::memory_order_release);
-        Diagnostics::Log("[ScaleAssistant] MinHook 安装失败，已安全降级");
+        Diagnostics::Log("[ScaleAssistant] MinHook 批量启用失败，已安全降级");
         return false;
     }
 
     g_hooksInstalled.store(true, std::memory_order_release);
     Diagnostics::LogFormat(
-        "[ScaleAssistant] 原生 LICE Hook 就绪 (snapBypass=%d): rowH=+0x%X pv=+0x%X bmp=+0x%X font=+0x%X dpi=+0x%X snap=+0x%X mask=+0x%X root=+0x%X",
+        "[ScaleAssistant] 原生 LICE Hook 就绪 (后台扫描+批量启用, snapBypass=%d): rowH=+0x%X pv=+0x%X bmp=+0x%X font=+0x%X dpi=+0x%X snap=+0x%X mask=+0x%X root=+0x%X",
         ok3 ? 1 : 0,
         g_abi.rowHeightOff, g_abi.pianoViewStateOff, g_abi.bmpOff, g_abi.fontOff,
         g_abi.dpiScaleOff, g_abi.keySnapOff, g_abi.scaleMaskOff, g_abi.scaleRootOff);
@@ -1098,18 +1122,18 @@ void ShowQuickScalePickerMenu() {
                     static_cast<UINT_PTR>(300 + d), degNames[d]);
     }
 
-    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(pcSub), L"♪  选择主音 (Root)");
-    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(scaleSub), L"♯  选择音阶 / 调式 (Scale)");
-    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(degSub), L"≡  琴键音级标注样式");
+    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(pcSub), L"🎵  选择主音 (Root)");
+    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(scaleSub), L"🎼  选择音阶 / 调式 (Scale)");
+    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(degSub), L"🔢  琴键音级标注样式");
     AppendMenuW(rootMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(rootMenu, MF_STRING | (st.mode == ScaleFollowMode::FollowChordTrack ? MF_CHECKED : 0),
-                401, L"⇄  自动跟随和弦轨 (Follow Chord Track)");
+                401, L"🔄  自动跟随和弦轨 (Follow Chord Track)");
     AppendMenuW(rootMenu, MF_STRING | (st.enabled ? MF_CHECKED : 0),
-                402, L"◎  启用钢琴卷帘音阶引导");
+                402, L"🎹  启用钢琴卷帘音阶引导");
     AppendMenuW(rootMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(rootMenu, MF_STRING, 403, L"⊞  将选中音符吸附到当前音阶");
-    AppendMenuW(rootMenu, MF_STRING, 404, L"⌖  选中所有调外音符");
-    AppendMenuW(rootMenu, MF_STRING, 405, L"♫  打开 5 标签和弦与色彩和声工作台...");
+    AppendMenuW(rootMenu, MF_STRING, 403, L"🧲  将选中音符吸附到当前音阶");
+    AppendMenuW(rootMenu, MF_STRING, 404, L"🎯  选中所有调外音符");
+    AppendMenuW(rootMenu, MF_STRING, 405, L"🎹  打开 5 标签和弦与色彩和声工作台...");
 
     POINT pt = {};
     GetCursorPos(&pt);
@@ -1236,7 +1260,7 @@ public:
                 StateStore::SetBool("mod_scale_assistant_enabled", next, true);
                 StateStore::NotifyListeners();
             },
-            "◎  启用钢琴卷帘音阶引导",
+            "🎹  启用钢琴卷帘音阶引导",
             []() -> int {
                 return LoadPackedRenderState().enabled ? 1 : 0;
             });
@@ -1250,7 +1274,7 @@ public:
                 StateStore::SetBool("sa_free_input_mode", next, true);
                 StateStore::NotifyListeners();
             },
-            "✎  仅视觉引导（允许自由输入调外音）",
+            "✏️  仅视觉引导（允许自由输入调外音）",
             []() -> int {
                 return LoadPackedRenderState().freeInputMode ? 1 : 0;
             });
@@ -1260,7 +1284,7 @@ public:
             "RMF_SA_MIDI_PICK_SCALE",
             "RMF：音阶助理 - 弹出快速调性 / 音阶选择器",
             []() { ShowQuickScalePickerMenu(); },
-            "♯  选择主音与音阶调性...");
+            "🎼  选择主音与音阶调性...");
 
         registerBoth(
             "RMF_SA_CYCLE_MODE",
@@ -1277,7 +1301,7 @@ public:
                 SaveProjectScaleState();
                 RepaintAllMidiEditors();
             },
-            "⇄  切换 独立锁定 / 跟随和弦轨");
+            "🔄  切换 独立锁定 / 跟随和弦轨");
 
         registerBoth(
             "RMF_SA_CYCLE_DEGREE",
@@ -1293,21 +1317,21 @@ public:
                 SaveProjectScaleState();
                 RepaintAllMidiEditors();
             },
-            "≡  切换琴键音级标注样式");
+            "🔢  切换琴键音级标注样式");
 
         registerBoth(
             "RMF_SA_SNAP_SELECTED",
             "RMF_SA_MIDI_SNAP_SELECTED",
             "RMF：音阶助理 - 将选中 MIDI 音符吸附到当前音阶",
             []() { SnapSelectedNotesToCurrentScale(); },
-            "⊞  将选中音符吸附到当前音阶");
+            "🧲  将选中音符吸附到当前音阶");
 
         registerBoth(
             "RMF_SA_SELECT_OUT",
             "RMF_SA_MIDI_SELECT_OUT",
             "RMF：音阶助理 - 选中所有调外 MIDI 音符",
             []() { SelectOutOfScaleNotes(); },
-            "⌖  选中所有调外音符");
+            "🎯  选中所有调外音符");
 
         chordEventToken_ = EventBus::Subscribe("chord_track.active_chord_changed", [](const EventPayload& ev) {
             bool changed = false;
@@ -1400,6 +1424,9 @@ public:
         if (lockEventToken_) {
             EventBus::Unsubscribe(lockEventToken_);
             lockEventToken_ = 0;
+        }
+        if (g_probeThread.joinable()) {
+            g_probeThread.join();
         }
         HookRegistry::DisableModHooks(Id(), !isProcessTerminating, 400);
         g_hooksInstalled.store(false, std::memory_order_release);

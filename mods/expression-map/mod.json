@@ -1,0 +1,13 @@
+{
+  "id": "expression-map",
+  "name": "原生表达映射与演奏法（Cubase / Reaticulate）",
+  "version": "1.0.0",
+  "priority": 26,
+  "enabled": true,
+  "description": "在钢琴卷帘原生 CC 通道中提供与力度/CC 平级共存的 Cubase 风格表达映射（Expression Map / 演奏法）通道，兼容导入 Cubase .expressionmap 与 Reaticulate .reabank，并通过零延迟 JSFX 实时样本级转译键位开关/CC/通道路由。",
+  "native": {
+    "sources": [
+      "native/expression_map_mod.cpp"
+    ]
+  }
+}

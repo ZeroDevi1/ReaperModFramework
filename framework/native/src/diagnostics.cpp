@@ -16,6 +16,7 @@ std::wstring g_healthPath;
 std::atomic<bool> g_loggingEnabled{false};
 std::vector<ModHealthRecord> g_healthRecords;
 
+#ifndef RMF_NO_LOG
 std::string EscapeJson(const std::string& input) {
     std::string out;
     out.reserve(input.size() + 8);
@@ -44,14 +45,22 @@ bool FileExistsW(const std::wstring& path) {
     DWORD attr = GetFileAttributesW(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
+#endif
 
 } // namespace
 
 void Diagnostics::Initialize(const std::wstring& resourceDir, const std::wstring& pluginDir) {
     std::lock_guard<std::mutex> lock(g_diagMutex);
+    g_healthRecords.clear();
+#ifdef RMF_NO_LOG
+    (void)resourceDir;
+    (void)pluginDir;
+    g_logPath.clear();
+    g_healthPath.clear();
+    g_loggingEnabled.store(false, std::memory_order_release);
+#else
     g_logPath = resourceDir + L"\\ReaperModFramework.log";
     g_healthPath = resourceDir + L"\\ReaperModFramework.health.json";
-    g_healthRecords.clear();
 
     // 零开销日志开关：默认受 disable_log 标记控制，临时排错可用环境变量 RMF_ENABLE_LOG=1 覆盖
     wchar_t envBuf[16] = {};
@@ -60,19 +69,30 @@ void Diagnostics::Initialize(const std::wstring& resourceDir, const std::wstring
     bool hasDisableMarker = FileExistsW(pluginDir + L"\\rmf_disable_log") ||
                             FileExistsW(resourceDir + L"\\rmf_disable_log");
     g_loggingEnabled.store(forceEnable || !hasDisableMarker, std::memory_order_release);
+#endif
 }
 
 void Diagnostics::Shutdown() {
+#ifndef RMF_NO_LOG
     WriteHealthReportFile();
+#endif
     std::lock_guard<std::mutex> lock(g_diagMutex);
     g_loggingEnabled.store(false, std::memory_order_release);
 }
 
 bool Diagnostics::IsFileLoggingEnabled() noexcept {
+#ifdef RMF_NO_LOG
+    return false;
+#else
     return g_loggingEnabled.load(std::memory_order_acquire);
+#endif
 }
 
 void Diagnostics::Log(const char* message) {
+#ifdef RMF_NO_LOG
+    (void)message;
+    return;
+#else
     if (!message || !IsFileLoggingEnabled()) {
         return;
     }
@@ -90,9 +110,14 @@ void Diagnostics::Log(const char* message) {
     if (ofs.is_open()) {
         ofs << prefix << message << "\r\n";
     }
+#endif
 }
 
 void Diagnostics::LogFormat(const char* fmt, ...) {
+#ifdef RMF_NO_LOG
+    (void)fmt;
+    return;
+#else
     if (!fmt || !IsFileLoggingEnabled()) {
         return;
     }
@@ -102,6 +127,7 @@ void Diagnostics::LogFormat(const char* fmt, ...) {
     std::vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
     Log(buf);
+#endif
 }
 
 void Diagnostics::ReportModHealth(const ModHealthRecord& record) {
@@ -121,6 +147,9 @@ std::vector<ModHealthRecord> Diagnostics::SnapshotHealth() {
 }
 
 void Diagnostics::WriteHealthReportFile() {
+#ifdef RMF_NO_LOG
+    return;
+#else
     std::lock_guard<std::mutex> lock(g_diagMutex);
     if (g_healthPath.empty() || !g_loggingEnabled.load(std::memory_order_acquire)) {
         return;
@@ -145,6 +174,7 @@ void Diagnostics::WriteHealthReportFile() {
     if (ofs.is_open()) {
         ofs << oss.str();
     }
+#endif
 }
 
 const char* Diagnostics::StatusToString(ModHealthStatus status) noexcept {

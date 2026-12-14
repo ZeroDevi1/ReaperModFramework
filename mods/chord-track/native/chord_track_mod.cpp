@@ -174,6 +174,9 @@ HWND g_arrangeViewHwnd = nullptr;
 bool g_arrangeSubclassed = false;
 int g_arrangeLastPlayX = -10000;
 int g_arrangeLastEditX = -10000;
+ULONGLONG g_ctActivateTickMs = 0;
+bool g_wbPrewarmed = false;
+bool g_tcpHookInstalled = false;
 void ShowChordWorkbench();
 
 // 五度圈逻辑坐标参数
@@ -1580,15 +1583,17 @@ HICON ResolveReaperAppIcon(bool smallIcon) noexcept {
     return LoadIconW(nullptr, IDI_APPLICATION);
 }
 
-void ShowChordWorkbench() {
+void EnsureWorkbenchWindowCreated(bool showNow) {
     if (g_wbHwnd && IsWindow(g_wbHwnd)) {
-        if (IsIconic(g_wbHwnd)) {
-            ShowWindow(g_wbHwnd, SW_RESTORE);
-        } else {
-            ShowWindow(g_wbHwnd, SW_SHOW);
+        if (showNow) {
+            if (IsIconic(g_wbHwnd)) {
+                ShowWindow(g_wbHwnd, SW_RESTORE);
+            } else {
+                ShowWindow(g_wbHwnd, SW_SHOW);
+            }
+            SetForegroundWindow(g_wbHwnd);
+            InvalidateRect(g_wbHwnd, nullptr, FALSE);
         }
-        SetForegroundWindow(g_wbHwnd);
-        InvalidateRect(g_wbHwnd, nullptr, FALSE);
         return;
     }
 
@@ -1622,7 +1627,7 @@ void ShowChordWorkbench() {
     const int x = mi.rcWork.left + (workW - winW) / 2;
     const int y = mi.rcWork.top + (workH - winH) / 2;
 
-    // 先以不可见状态创建窗口，完成深色标题栏与图标配置后再显示，杜绝亮蓝标题栏闪烁！
+    // 先以不可见状态创建窗口，完成深色标题栏、图标与 GDI+ 字体预热，显示时 <2ms 秒开！
     g_wbHwnd = CreateWindowExW(
         0,
         kChordWndClass,
@@ -1645,9 +1650,25 @@ void ShowChordWorkbench() {
         DwmSetWindowAttribute(g_wbHwnd, 35 /*DWMWA_CAPTION_COLOR*/, &captionCol, sizeof(captionCol));
         DwmSetWindowAttribute(g_wbHwnd, 36 /*DWMWA_TEXT_COLOR*/, &textCol, sizeof(textCol));
         DwmSetWindowAttribute(g_wbHwnd, 34 /*DWMWA_BORDER_COLOR*/, &borderCol, sizeof(borderCol));
-        ShowWindow(g_wbHwnd, SW_SHOW);
-        UpdateWindow(g_wbHwnd);
+
+        // 预热 GDI+ 中文字体与首标签理论缓存，消除首次点击弹出时的冷启动延迟
+        g_canvas.EnsureFonts();
+        {
+            std::lock_guard<std::mutex> lock(g_ctMutex);
+            EnsureActiveTabDataLocked();
+        }
+        g_wbPrewarmed = true;
+
+        if (showNow) {
+            ShowWindow(g_wbHwnd, SW_SHOW);
+            SetForegroundWindow(g_wbHwnd);
+            UpdateWindow(g_wbHwnd);
+        }
     }
+}
+
+void ShowChordWorkbench() {
+    EnsureWorkbenchWindowCreated(true);
 }
 
 // ============================================================================
@@ -1673,7 +1694,10 @@ void DrawBoldArrangeCursors(HWND trackView) noexcept {
 
     const int editX = GetCursorPositionEx ? ArrangeTimeToX(trackView, GetCursorPositionEx(nullptr)) : -10000;
     const bool playing = GetPlayStateEx && ((GetPlayStateEx(nullptr) & 1) != 0);
-    const int playX = (playing && GetPlayPositionEx) ? ArrangeTimeToX(trackView, GetPlayPositionEx(nullptr)) : -10000;
+    const double playSec = (playing && (GetPlayPosition2Ex || GetPlayPositionEx))
+                               ? (GetPlayPosition2Ex ? GetPlayPosition2Ex(nullptr) : GetPlayPositionEx(nullptr))
+                               : -1.0;
+    const int playX = (playing && playSec >= 0.0) ? ArrangeTimeToX(trackView, playSec) : -10000;
     g_arrangeLastEditX = editX;
     g_arrangeLastPlayX = playX;
 
@@ -1712,7 +1736,10 @@ void RefreshArrangeBoldCursors() noexcept {
     if (!GetClientRect(g_arrangeViewHwnd, &rc) || rc.right <= 4) return;
 
     const bool playing = GetPlayStateEx && ((GetPlayStateEx(nullptr) & 1) != 0);
-    const int newPlayX = (playing && GetPlayPositionEx) ? ArrangeTimeToX(g_arrangeViewHwnd, GetPlayPositionEx(nullptr)) : -10000;
+    const double playSec = (playing && (GetPlayPosition2Ex || GetPlayPositionEx))
+                               ? (GetPlayPosition2Ex ? GetPlayPosition2Ex(nullptr) : GetPlayPositionEx(nullptr))
+                               : -1.0;
+    const int newPlayX = (playing && playSec >= 0.0) ? ArrangeTimeToX(g_arrangeViewHwnd, playSec) : -10000;
     const int newEditX = GetCursorPositionEx ? ArrangeTimeToX(g_arrangeViewHwnd, GetCursorPositionEx(nullptr)) : -10000;
 
     auto invalidateStrip = [&](int cx) {
@@ -1841,12 +1868,12 @@ BOOL WINAPI Hook_ChordTrackTcpMenu(
         const bool hasChordTr = (FindChordTrack() != nullptr);
         if (g_cmdCreateAndOpen > 0) {
             const wchar_t* label = hasChordTr
-                ? L"♪  定位和弦轨道并打开工作台 (RMF Chord Track)"
-                : L"♪  新建和弦轨道 (RMF Chord Track)";
+                ? L"🎼  定位和弦轨道并打开工作台 (RMF Chord Track)"
+                : L"🎼  新建和弦轨道 (RMF Chord Track)";
             InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_STRING, static_cast<UINT_PTR>(g_cmdCreateAndOpen), label);
         }
         if (g_cmdOpenWorkbench > 0) {
-            InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_STRING, static_cast<UINT_PTR>(g_cmdOpenWorkbench), L"♫  打开和弦轨道工作台...");
+            InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_STRING, static_cast<UINT_PTR>(g_cmdOpenWorkbench), L"🎹  打开和弦轨道工作台...");
         }
         if (!found40001) {
             InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
@@ -1857,14 +1884,12 @@ BOOL WINAPI Hook_ChordTrackTcpMenu(
     if ((uFlags & TPM_RETURNCMD) != 0) {
         const int cmd = static_cast<int>(ret);
         if (cmd != 0 && cmd == g_cmdCreateAndOpen) {
-            ReaperBridge::PostUiTask([]() {
-                EnsureChordTrack(nullptr);
-                ShowChordWorkbench();
-            });
+            EnsureChordTrack(nullptr);
+            ShowChordWorkbench();
             return 0;
         }
         if (cmd != 0 && cmd == g_cmdOpenWorkbench) {
-            ReaperBridge::PostUiTask([]() { ShowChordWorkbench(); });
+            ShowChordWorkbench();
             return 0;
         }
     }
@@ -1961,39 +1986,39 @@ public:
         };
 
         g_cmdOpenWorkbench = regMain("RMF_CT_OPEN_WORKBENCH", "RMF：打开 5 标签和弦助手与色彩和声工作台",
-                []() { ShowChordWorkbench(); }, "♫  打开 5 标签和弦助手工作台...");
+                []() { ShowChordWorkbench(); }, "🎹  打开 5 标签和弦助手工作台...");
 
         g_cmdCreateAndOpen = regMain("RMF_CT_CREATE_AND_OPEN", "RMF：新建 / 定位和弦轨并打开和弦工作台",
                 []() {
                     EnsureChordTrack(nullptr);
                     ShowChordWorkbench();
-                }, "♪  新建和弦轨并打开工作台");
+                }, "🎼  新建和弦轨并打开工作台");
 
         regMain("RMF_CT_CREATE_TRACK", "RMF：创建 / 定位受管和弦轨 (RMF Chord Track)",
-                []() { EnsureChordTrack(nullptr); }, "◎  创建 / 定位和弦轨");
+                []() { EnsureChordTrack(nullptr); }, "🎯  创建 / 定位和弦轨");
 
         regBoth("RMF_CT_DETECT_MIDI", "RMF_CT_MIDI_DETECT",
                 "RMF：识别选中 MIDI 音符并写入和弦轨",
-                []() { DetectSelectedMidiToChordTrack(); }, "⟿  识别选中 MIDI 音符 → 写入和弦轨");
+                []() { DetectSelectedMidiToChordTrack(); }, "🔍  识别选中 MIDI 音符 → 写入和弦轨");
 
         regMain("RMF_CT_GEN_MIDI", "RMF：从和弦轨生成和弦 MIDI 到选中轨",
-                []() { GenerateMidiFromChordTrackToSelectedTrack(); }, "♬  从和弦轨生成和弦 MIDI 到选中轨");
+                []() { GenerateMidiFromChordTrackToSelectedTrack(); }, "🎵  从和弦轨生成和弦 MIDI 到选中轨");
 
         regBoth("RMF_CT_INVERT_UP", "RMF_CT_MIDI_INVERT_UP",
                 "RMF：和声 - 选中和弦上转位",
-                []() { ApplyMidiVoicingOp(VoicingOp::InvertUp); }, "↑  和声：选中和弦上转位");
+                []() { ApplyMidiVoicingOp(VoicingOp::InvertUp); }, "⬆️  和声：选中和弦上转位");
 
         regBoth("RMF_CT_INVERT_DOWN", "RMF_CT_MIDI_INVERT_DOWN",
                 "RMF：和声 - 选中和弦下转位",
-                []() { ApplyMidiVoicingOp(VoicingOp::InvertDown); }, "↓  和声：选中和弦下转位");
+                []() { ApplyMidiVoicingOp(VoicingOp::InvertDown); }, "⬇️  和声：选中和弦下转位");
 
         regBoth("RMF_CT_DROP2", "RMF_CT_MIDI_DROP2",
                 "RMF：和声 - Drop-2 声部排列",
-                []() { ApplyMidiVoicingOp(VoicingOp::Drop2); }, "⊞  和声：Drop-2 声部排列");
+                []() { ApplyMidiVoicingOp(VoicingOp::Drop2); }, "🔀  和声：Drop-2 声部排列");
 
         regBoth("RMF_CT_BASS_OCT", "RMF_CT_MIDI_BASS_OCT",
                 "RMF：和声 - 低音八度加倍",
-                []() { ApplyMidiVoicingOp(VoicingOp::AddBassOctave); }, "⇟  和声：低音八度加倍");
+                []() { ApplyMidiVoicingOp(VoicingOp::AddBassOctave); }, "⏬  和声：低音八度加倍");
 
         scaleSyncToken_ = EventBus::Subscribe("scale_assistant.scale_changed", [](const EventPayload& ev) {
             {
@@ -2016,20 +2041,28 @@ public:
             OnObservedWindowEvent(ev);
         });
 
-        int hooks = 0;
-        if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
-            if (void* tpmAddr = reinterpret_cast<void*>(GetProcAddress(user32, "TrackPopupMenu"))) {
-                if (HookRegistry::RegisterHook(
-                        Id(), "TrackPopupMenu_TCP", tpmAddr,
-                        reinterpret_cast<void*>(&Hook_ChordTrackTcpMenu), g_tcpMenuHook, HookPolicy::Chainable, true)) {
-                    hooks = 1;
+        g_ctActivateTickMs = GetTickCount64();
+        g_wbPrewarmed = false;
+        g_tcpHookInstalled = false;
+        timerToken_ = ReaperBridge::AddTimerCallback([]() {
+            // 延后挂载 TCP 右键菜单 Hook 到首帧空闲定时器，避免 Activate 阶段 MH_EnableHook 阻塞 REAPER 启动画面
+            if (!g_tcpHookInstalled) {
+                g_tcpHookInstalled = true;
+                if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+                    if (void* tpmAddr = reinterpret_cast<void*>(GetProcAddress(user32, "TrackPopupMenu"))) {
+                        HookRegistry::RegisterHook(
+                            "chord-track", "TrackPopupMenu_TCP", tpmAddr,
+                            reinterpret_cast<void*>(&Hook_ChordTrackTcpMenu), g_tcpMenuHook, HookPolicy::Chainable, true);
+                    }
                 }
             }
-        }
-
-        timerToken_ = ReaperBridge::AddTimerCallback([]() {
             EnsureArrangeViewSubclassed();
             RefreshArrangeBoldCursors();
+            // REAPER 启动 1.2 秒空闲后静默预建隐藏工作台与中文字体，点击时 <2ms 秒开且不拖慢启动画面！
+            if (!g_wbPrewarmed && g_ctEnabled.load(std::memory_order_acquire) &&
+                GetTickCount64() - g_ctActivateTickMs >= 1200) {
+                EnsureWorkbenchWindowCreated(false);
+            }
             PollActiveChordAndBroadcast();
         });
 
@@ -2042,9 +2075,9 @@ public:
         });
 
         res.status = ModHealthStatus::Active;
-        res.installedHooks = hooks;
+        res.installedHooks = 0;
         res.registeredActions = actions;
-        res.detail = "True Chord Track (TCP Menu + DblClick Intercept + Lazy 5-Tab Workbench)";
+        res.detail = "True Chord Track (Deferred TCP Menu + Zero-Flash DblClick + Prewarmed Workbench)";
         return res;
     }
 

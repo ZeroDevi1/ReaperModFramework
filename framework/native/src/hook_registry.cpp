@@ -185,6 +185,39 @@ bool HookRegistry::SetHookEnabled(HookHandle& handle, bool enabled, uint32_t dra
     return true;
 }
 
+bool HookRegistry::EnableModHooksBatched(const char* modId) {
+    if (!modId) return false;
+    std::lock_guard<std::mutex> lock(g_hookMutex);
+    if (!g_initialized) return false;
+
+    std::vector<TargetSlot*> toEnable;
+    for (auto& [_, slot] : g_slots) {
+        bool belongsToMod = false;
+        for (auto& e : slot.chain) {
+            if (e.modId == modId && e.handle) {
+                e.handle->enabled.store(true, std::memory_order_release);
+                belongsToMod = true;
+            }
+        }
+        if (belongsToMod && slot.mhCreated && !slot.mhEnabled) {
+            MH_QueueEnableHook(slot.target);
+            toEnable.push_back(&slot);
+        }
+    }
+    if (toEnable.empty()) return true;
+
+    const MH_STATUS st = MH_ApplyQueued();
+    if (st != MH_OK) {
+        Diagnostics::LogFormat("[HookRegistry] MH_ApplyQueued failed (%d) for mod=%s",
+                               static_cast<int>(st), modId);
+        return false;
+    }
+    for (TargetSlot* s : toEnable) {
+        s->mhEnabled = true;
+    }
+    return true;
+}
+
 void HookRegistry::SetModHooksEnabled(const char* modId, bool enabled, uint32_t drainTimeoutMs) {
     if (!modId) return;
     std::vector<HookHandle*> handles;

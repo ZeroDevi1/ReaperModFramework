@@ -76,6 +76,7 @@ public:
         bool startEnabled = false);
 
     static bool SetHookEnabled(HookHandle& handle, bool enabled, uint32_t drainTimeoutMs = 200);
+    static bool EnableModHooksBatched(const char* modId);
     static void SetModHooksEnabled(const char* modId, bool enabled, uint32_t drainTimeoutMs = 200);
     static void DisableModHooks(const char* modId, bool removeTrampolines, uint32_t drainTimeoutMs = 500);
     static void ShutdownAll(bool isProcessTerminating);

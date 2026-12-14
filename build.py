@@ -56,7 +56,7 @@ def find_vcvars64() -> Path:
     raise FileNotFoundError("未找到 Visual Studio x64 MSVC 工具链 (vcvars64.bat)。")
 
 
-def build_native_dll(output_dir: Path, mod_specs: list[dict]) -> Path:
+def build_native_dll(output_dir: Path, mod_specs: list[dict], no_log: bool = False) -> Path:
     vcvars = find_vcvars64()
     output_dir.mkdir(parents=True, exist_ok=True)
     dll_out = output_dir / DLL_NAME
@@ -82,13 +82,15 @@ def build_native_dll(output_dir: Path, mod_specs: list[dict]) -> Path:
                 f'if errorlevel 1 exit /b 1'
             )
 
+        extra_defs = "/DRMF_NO_LOG=1 /DNDEBUG /Gy " if no_log else ""
+        extra_link = "/OPT:REF /OPT:ICF " if no_log else ""
         cpp_objs: list[Path] = []
         cpp_cmds: list[str] = []
         for idx, cpp_src in enumerate(cpp_sources):
             obj = tmp_path / f"cpp_{idx}_{cpp_src.stem}.obj"
             cpp_objs.append(obj)
             cpp_cmds.append(
-                f'cl /nologo /c /utf-8 /std:c++20 /O2 /W4 /EHsc /MD '
+                f'cl /nologo /c /utf-8 /std:c++20 /O2 /W4 /EHsc /MD {extra_defs}'
                 f'/DWIN32_LEAN_AND_MEAN /DNOMINMAX /DUNICODE /D_UNICODE '
                 f'/I"{framework_inc}" /I"{minhook_inc}" /I"{reaper_sdk_inc}" '
                 f'/Fo"{obj}" "{cpp_src}"\r\n'
@@ -97,7 +99,7 @@ def build_native_dll(output_dir: Path, mod_specs: list[dict]) -> Path:
 
         all_objs = " ".join(f'"{o}"' for o in (mh_objs + cpp_objs))
         link_cmd = (
-            f'link /nologo /DLL /OUT:"{temp_dll}" {all_objs} '
+            f'link /nologo /DLL {extra_link}/OUT:"{temp_dll}" {all_objs} '
             f'user32.lib gdi32.lib gdiplus.lib dwmapi.lib comctl32.lib msimg32.lib shell32.lib ole32.lib\r\n'
             f'if errorlevel 1 exit /b 1'
         )
@@ -111,7 +113,8 @@ def build_native_dll(output_dir: Path, mod_specs: list[dict]) -> Path:
         ]
         bat_path.write_text("\r\n".join(script_lines) + "\r\n", encoding="utf-8")
 
-        print(f"[build] 使用 {vcvars} 编译 {DLL_NAME} ({len(cpp_sources)} C++ 单元 + MinHook v1.3.4) ...")
+        mode_tag = " [NO-LOG RELEASE]" if no_log else ""
+        print(f"[build] 使用 {vcvars} 编译 {DLL_NAME}{mode_tag} ({len(cpp_sources)} C++ 单元 + MinHook v1.3.4) ...")
         res = subprocess.run(["cmd.exe", "/d", "/c", str(bat_path)], cwd=tmp_path)
         if res.returncode != 0:
             raise RuntimeError(f"MSVC 编译失败，退出码 {res.returncode}")
@@ -136,6 +139,7 @@ def build_release_zip(output_dir: Path, version: str) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description="构建 Reaper Mod Framework 原生 x64 扩展")
     parser.add_argument("--mods", nargs="*", help="仅构建指定 Mod ID 列表（默认全部启用 Mod）")
+    parser.add_argument("--no-log", action="store_true", help="编译无日志 Release 版本（编译期剔除全部日志文件与健康报告写入）")
     parser.add_argument("--release-zip", metavar="VERSION", help="同时生成 Release 压缩包（如 v0.1.0）")
     args = parser.parse_args()
 
@@ -146,7 +150,7 @@ def main() -> int:
     print("[mods] 已发现启用 Mod: " + ", ".join(f"{m['id']} (p={m.get('priority', 100)})" for m in mod_specs))
 
     output_dir = ROOT / "dist"
-    dll_path = build_native_dll(output_dir, mod_specs)
+    dll_path = build_native_dll(output_dir, mod_specs, no_log=args.no_log)
     print(f"[ok] Native DLL: {dll_path}")
     print(f"     SHA-256:    {sha256_file(dll_path)}")
 

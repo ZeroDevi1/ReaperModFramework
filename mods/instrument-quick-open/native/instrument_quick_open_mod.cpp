@@ -268,10 +268,10 @@ void ShowMultiInstrumentMenu(
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuTextW(menu, MF_STRING, 2001, "⊞  全部打开本轨音源");
-    AppendMenuTextW(menu, MF_STRING, 2002, "✕  全部关闭本轨音源");
+    AppendMenuTextW(menu, MF_STRING, 2001, "🎹  全部打开本轨音源");
+    AppendMenuTextW(menu, MF_STRING, 2002, "❌  全部关闭本轨音源");
     if (targetTrack) {
-        AppendMenuTextW(menu, MF_STRING, 2003, "⚙  查看本轨 FX 效果器链");
+        AppendMenuTextW(menu, MF_STRING, 2003, "⚙️  查看本轨 FX 效果器链");
     }
 
     POINT pt = {};
@@ -297,9 +297,9 @@ void ShowNoInstrumentMenu(MediaTrack* targetTrack, HWND ownerHwnd) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    AppendMenuTextW(menu, MF_STRING, 3001, "+  添加音源 / 打开插件浏览器...");
+    AppendMenuTextW(menu, MF_STRING, 3001, "➕  添加音源 / 打开插件浏览器...");
     if (targetTrack) {
-        AppendMenuTextW(menu, MF_STRING, 3002, "⚙  打开本轨效果器链 (FX Chain)");
+        AppendMenuTextW(menu, MF_STRING, 3002, "⚙️  打开本轨效果器链 (FX Chain)");
     }
 
     // 顺手列出工程内其他轨道已加载的音源，方便未路由 MIDI 轨快速直达
@@ -321,7 +321,7 @@ void ShowNoInstrumentMenu(MediaTrack* targetTrack, HWND ownerHwnd) {
             AppendMenuTextW(otherSub, MF_STRING | (isOpen ? MF_CHECKED : 0), 4000 + i,
                             s.trackName + "  —  " + s.fxName);
         }
-        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(otherSub), "♫  快速打开工程内其他轨道音源");
+        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(otherSub), "🎹  快速打开工程内其他轨道音源");
     }
 
     POINT pt = {};
@@ -388,7 +388,7 @@ public:
                 "RMF_INST_TOGGLE_MAIN",
                 "RMF：智能开关当前轨道音源界面（仅音源，Cubase 风格）",
                 []() { ExecuteSmartToggleInstrument(false); },
-                "♪  智能开关当前轨音源界面 (I)",
+                "🎹  智能开关当前轨音源界面 (I)",
                 "音源快捷开关",
                 0,
                 []() -> int { return QueryInstrumentToggleState(false); }) > 0) {
@@ -414,7 +414,7 @@ public:
                     StateStore::SetBool("inst_single_focus_mode", next, true);
                     StateStore::NotifyListeners();
                 },
-                "◎  音源独显模式（防多窗堆叠）",
+                "🎯  音源独显模式（防多窗堆叠）",
                 "音源快捷开关",
                 0,
                 []() -> int { return g_singleFocusMode ? 1 : 0; }) > 0) {
