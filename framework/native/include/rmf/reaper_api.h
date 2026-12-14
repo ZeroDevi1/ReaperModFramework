@@ -15,6 +15,7 @@
 #define REAPERAPI_WANT_DeleteEnvelopePointEx
 #define REAPERAPI_WANT_DeleteEnvelopePointRange
 #define REAPERAPI_WANT_DeleteTrackMediaItem
+#define REAPERAPI_WANT_EnumProjectMarkers3
 #define REAPERAPI_WANT_EnumProjects
 #define REAPERAPI_WANT_Envelope_Evaluate
 #define REAPERAPI_WANT_Envelope_FormatValue

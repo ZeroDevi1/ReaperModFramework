@@ -302,6 +302,10 @@ bool ReadChordFromItem(MediaItem* item, theory::ChordSpec& out) {
 void SelectReferenceChord(const std::string& symbol, bool updatePrev) {
     theory::ParsedChord parsed;
     if (!theory::ParseChordSymbol(symbol, parsed)) return;
+    int newRoot = 0;
+    bool newMinor = false;
+    uint16_t chordMask = 0;
+    std::string cleanLabel;
     {
         std::lock_guard<std::mutex> lock(g_ctMutex);
         if (updatePrev && !g_wb.currentChord.clean.empty() && g_wb.currentChord.mask != parsed.mask) {
@@ -309,8 +313,23 @@ void SelectReferenceChord(const std::string& symbol, bool updatePrev) {
             g_wb.hasPrevChord = true;
         }
         g_wb.currentChord = parsed;
+        // 同步更新工作台中心调性与五度圈中心，让邻近雷达 / 列表 / 色彩和声立刻围绕所选和弦重新展开
+        g_wb.keyRoot = parsed.root;
+        g_wb.isMinor = parsed.isMinor;
+        g_wb.cofCenter = parsed.root;
         MarkAllTabsDirtyLocked();
+        newRoot = parsed.root;
+        newMinor = parsed.isMinor;
+        chordMask = parsed.mask;
+        cleanLabel = parsed.clean;
     }
+    EventBus::Publish("chord_track.active_chord_changed", {
+        {"has_chord", "1"},
+        {"root", std::to_string(newRoot)},
+        {"scale_id", newMinor ? "minor" : "major"},
+        {"label", cleanLabel},
+        {"chord_mask", std::to_string(static_cast<int>(chordMask))},
+    });
     if (g_wbHwnd && IsWindow(g_wbHwnd)) {
         InvalidateRect(g_wbHwnd, nullptr, FALSE);
     }
@@ -1205,6 +1224,11 @@ void HandleWorkbenchClick(HWND hwnd, POINT pt, bool rightClick) {
             if (hit.param >= 0 && hit.param < static_cast<int>(g_wb.inferredScales.size())) {
                 r = g_wb.inferredScales[static_cast<size_t>(hit.param)].root;
                 scId = g_wb.inferredScales[static_cast<size_t>(hit.param)].scaleId;
+                g_wb.keyRoot = r;
+                g_wb.cofCenter = r;
+                g_wb.isMinor = (scId == "minor" || scId == "dorian" || scId == "phrygian" ||
+                                scId == "harmonic_minor" || scId == "melodic_minor");
+                MarkAllTabsDirtyLocked();
             }
         }
         if (!scId.empty()) {

@@ -16,7 +16,9 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import struct
 import zipfile
+import zlib
 
 
 def rgb_to_colorref(hex_rgb: str) -> int:
@@ -107,6 +109,153 @@ def patch_reaper_theme_text(text: str) -> tuple[str, int]:
     return "\r\n".join(out_lines) + "\r\n", patched
 
 
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def _decode_rgb_png(data: bytes) -> tuple[int, int, list[bytearray]]:
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    pos = 8
+    w = h = 0
+    idat = bytearray()
+    while pos < len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        ctype = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            w, h, bit_depth, color_type = struct.unpack(">IIBB", chunk[:10])
+            if bit_depth != 8 or color_type != 2:
+                raise ValueError(f"仅支持 8-bit RGB PNG (当前 {bit_depth}/{color_type})")
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    raw = zlib.decompress(bytes(idat))
+    stride = w * 3
+    rows: list[bytearray] = []
+    idx = 0
+    prev = bytearray(stride)
+    for _ in range(h):
+        flt = raw[idx]
+        idx += 1
+        cur = bytearray(raw[idx:idx + stride])
+        idx += stride
+        if flt == 1:
+            for x in range(3, stride):
+                cur[x] = (cur[x] + cur[x - 3]) & 0xFF
+        elif flt == 2:
+            for x in range(stride):
+                cur[x] = (cur[x] + prev[x]) & 0xFF
+        elif flt == 3:
+            for x in range(stride):
+                a = cur[x - 3] if x >= 3 else 0
+                cur[x] = (cur[x] + ((a + prev[x]) >> 1)) & 0xFF
+        elif flt == 4:
+            for x in range(stride):
+                a = cur[x - 3] if x >= 3 else 0
+                b = prev[x]
+                c = prev[x - 3] if x >= 3 else 0
+                cur[x] = (cur[x] + _paeth(a, b, c)) & 0xFF
+        rows.append(cur)
+        prev = cur
+    return w, h, rows
+
+
+def _encode_rgb_png(w: int, h: int, rows: list[bytearray]) -> bytes:
+    def make_chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    raw = bytearray()
+    for r in rows:
+        raw.append(0)  # Filter None
+        raw.extend(r)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + make_chunk(b"IHDR", ihdr)
+        + make_chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + make_chunk(b"IEND", b"")
+    )
+
+
+def _lerp_rgb(c0: tuple[int, int, int], c1: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    t = max(0.0, min(1.0, t))
+    return (
+        int(round(c0[0] + (c1[0] - c0[0]) * t)),
+        int(round(c0[1] + (c1[1] - c0[1]) * t)),
+        int(round(c0[2] + (c1[2] - c0[2]) * t)),
+    )
+
+
+def _cubase_velocity_rgb(vel: int) -> tuple[int, int, int]:
+    # Cubase 风格自然平滑力度梯度：弱音清透钢蓝 -> 中弱青绿 -> 中强琥珀金 -> 强音暖橙 -> 极强亮红
+    stops = [
+        (0.00, (72, 130, 206)),   # 弱音：柔和钢蓝
+        (0.28, (64, 162, 178)),   # 中弱：清爽青蓝
+        (0.52, (98, 178, 128)),   # 中等：自然柔绿
+        (0.74, (226, 158, 58)),   # 中强：暖琥珀橙
+        (0.90, (228, 96, 54)),    # 强音：珊瑚橘红
+        (1.00, (214, 54, 62)),    # 极强：饱和深红
+    ]
+    u = max(0.0, min(1.0, vel / 127.0))
+    for i in range(len(stops) - 1):
+        u0, c0 = stops[i]
+        u1, c1 = stops[i + 1]
+        if u <= u1:
+            return _lerp_rgb(c0, c1, (u - u0) / max(1e-6, u1 - u0))
+    return stops[-1][1]
+
+
+def patch_velocity_colormap_png(data: bytes) -> bytes:
+    w, h, rows = _decode_rgb_png(data)
+    if w < 128 or h < 130:
+        return data
+
+    # 仅重写 x=0..127（力度映射列），完整保留 x=128..156 的通道/音高配色列
+    half = h // 2  # 65px 未选中 + 65px 选中
+    for x in range(128):
+        base = _cubase_velocity_rgb(x)
+        # 未选中（y = 0 .. half-1）：柔和立体渐变 + 细深边框
+        border_un = tuple(max(0, int(c * 0.58)) for c in base)
+        top_un = tuple(min(255, int(c * 1.10 + 10)) for c in base)
+        bot_un = tuple(max(0, int(c * 0.88)) for c in base)
+        for y in range(half):
+            if y == 0 or y == half - 1:
+                rgb = border_un
+            else:
+                t = (y - 1) / max(1, half - 3)
+                rgb = _lerp_rgb(top_un, bot_un, t)
+            off = x * 3
+            rows[y][off] = rgb[0]
+            rows[y][off + 1] = rgb[1]
+            rows[y][off + 2] = rgb[2]
+
+        # 选中（y = half .. h-1）：更亮饱和提亮 + 清晰深黑外框，一眼区分选中状态
+        sel_base = tuple(min(255, int(c * 1.15 + 34)) for c in base)
+        border_sel = (28, 34, 46)
+        top_sel = tuple(min(255, int(c * 1.06 + 14)) for c in sel_base)
+        bot_sel = tuple(max(0, int(c * 0.92)) for c in sel_base)
+        for y in range(half, h):
+            ly = y - half
+            if ly == 0 or ly == (h - half - 1):
+                rgb = border_sel
+            else:
+                t = (ly - 1) / max(1, (h - half) - 3)
+                rgb = _lerp_rgb(top_sel, bot_sel, t)
+            off = x * 3
+            rows[y][off] = rgb[0]
+            rows[y][off + 1] = rgb[1]
+            rows[y][off + 2] = rgb[2]
+
+    return _encode_rgb_png(w, h, rows)
+
+
 def build_optimized_theme(src_zip: Path, dst_zip: Path) -> int:
     if not src_zip.exists():
         raise FileNotFoundError(f"未找到源主题文件: {src_zip}")
@@ -120,10 +269,13 @@ def build_optimized_theme(src_zip: Path, dst_zip: Path) -> int:
     with zipfile.ZipFile(src_zip, "r") as zin, zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
         for info in zin.infolist():
             data = zin.read(info.filename)
-            if info.filename.lower().endswith(".reapertheme"):
+            lower = info.filename.lower()
+            if lower.endswith(".reapertheme"):
                 text = data.decode("utf-8", errors="replace")
                 new_text, patched_keys = patch_reaper_theme_text(text)
                 zout.writestr(info, new_text.encode("utf-8"))
+            elif lower.endswith("midi_note_colormap.png"):
+                zout.writestr(info, patch_velocity_colormap_png(data))
             else:
                 zout.writestr(info, data)
 

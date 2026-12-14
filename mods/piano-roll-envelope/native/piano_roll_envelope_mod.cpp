@@ -211,6 +211,19 @@ struct DragState {
     std::vector<EnvPointData> dragOrigPoints;
 };
 
+struct VelocityBrushState {
+    bool active = false;
+    void* editor = nullptr;
+    HWND midiViewHwnd = nullptr;
+    MediaItem_Take* take = nullptr;
+    int laneIdx = -1;
+    RECT laneInnerRc = {};
+    POINT prevPt = {};
+    POINT curPt = {};
+    bool dirty = false;
+    bool hasSelectionFilter = false;
+};
+
 struct NativeMenuInjectionCtx {
     void* editor = nullptr;
     HWND pianoViewHwnd = nullptr;
@@ -262,7 +275,7 @@ std::atomic<bool> g_hooksUnavailable{false};
 bool g_modEnabled = true;
 bool g_autoMapCcToEnvelope = true; // 默认开启：点 + 选 CC 通道即以稀疏轨道包络显示编辑
 
-EnvTool g_activeTool = EnvTool::Parabola;
+EnvTool g_activeTool = EnvTool::Pencil;
 double g_snapQN = 0.25;          // 0=自由, 0.25=1/16, 0.5=1/8, 1.0=1/4, 2.0=1/2, 4.0=1小节
 double g_parabolaTension = 0.55; // [-0.95, +0.95]
 double g_wavePeriodQN = 1.0;     // [0.25, 8.0]
@@ -275,6 +288,7 @@ std::array<EditorRecord, kEditorRingSize> g_editors = {};
 size_t g_editorNext = 0;
 
 DragState g_drag;
+VelocityBrushState g_velBrush;
 void* g_hoverEditor = nullptr;
 int g_hoverLaneIdx = -1;
 int g_hoverPointIdx = -1;
@@ -1069,7 +1083,7 @@ std::vector<GeneratedNode> BuildToolNodes(
                 dedup.push_back(p);
             }
         }
-        auto simp = SimplifyCurveRdp(dedup, 0.014);
+        auto simp = SimplifyCurveRdp(dedup, 0.028);
         for (const auto& p : simp) {
             nodes.push_back(GeneratedNode{p.first, p.second, 0, 0.0});
         }
@@ -2014,6 +2028,222 @@ bool HitTestEnvelopeLaneAtPoint(
     return true;
 }
 
+bool HitTestVelocityLaneAtPoint(
+    void* editor,
+    HWND midiViewHwnd,
+    POINT pt,
+    int& outLaneIdx,
+    RECT& outInnerRc,
+    MediaItem_Take*& outTake) {
+    outLaneIdx = -1;
+    outTake = nullptr;
+    if (!g_modEnabled || !editor || !g_abi.valid || !g_abi.hitTestVelLane) return false;
+    int laneTopY = 0, laneH = 0;
+    const int laneIdx = g_abi.hitTestVelLane(editor, pt.y, &laneTopY, &laneH, 0);
+    if (laneIdx < 0) return false;
+    const int divH = GetLaneDividerHeight(editor);
+    if (pt.y < laneTopY + divH) return false;
+    if (GetCCLaneType(editor, laneIdx) != -1) return false; // 仅原生力度栏 (-1)
+
+    MediaItem* item = nullptr;
+    MediaTrack* track = nullptr;
+    if (!GetEditorContext(editor, outTake, item, track) || !outTake) return false;
+
+    // 若用户显式将 -1 绑定成了某条轨道包络，则走包络模式而非力度刷绘
+    const ResolvedLaneEnv res = ResolveLaneEnvelope(track, -1);
+    if (res.isEnvelopeLane) return false;
+
+    RECT mvRc = {};
+    GetClientRect(midiViewHwnd, &mvRc);
+    outLaneIdx = laneIdx;
+    outInnerRc = RECT{0, laneTopY + divH, mvRc.right, laneTopY + laneH};
+    return true;
+}
+
+bool ApplyVelocityBrushSegment(
+    void* editor,
+    MediaItem_Take* take,
+    const RECT& innerRc,
+    POINT p0,
+    POINT p1,
+    bool filterSelectedOnly) {
+    if (!take || !MIDI_CountEvts || !MIDI_GetNote || !MIDI_SetNote || !MIDI_GetProjTimeFromPPQPos) return false;
+    int noteCnt = 0, ccCnt = 0, txtCnt = 0;
+    MIDI_CountEvts(take, &noteCnt, &ccCnt, &txtCnt);
+    if (noteCnt <= 0) return false;
+
+    const double xMin = static_cast<double>((std::min)(p0.x, p1.x)) - 10.0;
+    const double xMax = static_cast<double>((std::max)(p0.x, p1.x)) + 10.0;
+    const bool isSingleClick = (std::abs(p1.x - p0.x) <= 2 && std::abs(p1.y - p0.y) <= 2);
+
+    bool changed = false;
+    bool noSort = true;
+    int closestIdx = -1;
+    double closestDist = 18.0; // 单击时自动吸附最近 18px 内的音符，无需精准瞄准 2px 细竖线
+
+    for (int i = 0; i < noteCnt; ++i) {
+        bool sel = false, muted = false;
+        double startPpq = 0.0, endPpq = 0.0;
+        int ch = 0, pitch = 0, vel = 0;
+        if (!MIDI_GetNote(take, i, &sel, &muted, &startPpq, &endPpq, &ch, &pitch, &vel)) continue;
+        if (filterSelectedOnly && !sel) continue;
+
+        const double noteSec = MIDI_GetProjTimeFromPPQPos(take, startPpq);
+        const double nx = EditorProjTimeToX(editor, noteSec);
+        if (nx < xMin || nx > xMax) continue;
+
+        if (isSingleClick) {
+            const double d = std::abs(nx - static_cast<double>(p1.x));
+            if (d < closestDist) {
+                closestDist = d;
+                closestIdx = i;
+            }
+            continue;
+        }
+
+        const double spanX = static_cast<double>(p1.x - p0.x);
+        const double u = (std::abs(spanX) > 1.0)
+                             ? std::clamp((nx - static_cast<double>(p0.x)) / spanX, 0.0, 1.0)
+                             : 1.0;
+        const double interpY = static_cast<double>(p0.y) + (static_cast<double>(p1.y) - static_cast<double>(p0.y)) * u;
+        const double norm = LaneYToNorm(interpY, innerRc);
+        int newVel = std::clamp(static_cast<int>(std::round(norm * 126.0)) + 1, 1, 127);
+        if (newVel != vel) {
+            MIDI_SetNote(take, i, &sel, &muted, &startPpq, &endPpq, &ch, &pitch, &newVel, &noSort);
+            changed = true;
+        }
+    }
+
+    if (isSingleClick && closestIdx >= 0) {
+        bool sel = false, muted = false;
+        double startPpq = 0.0, endPpq = 0.0;
+        int ch = 0, pitch = 0, vel = 0;
+        if (MIDI_GetNote(take, closestIdx, &sel, &muted, &startPpq, &endPpq, &ch, &pitch, &vel)) {
+            const double norm = LaneYToNorm(static_cast<double>(p1.y), innerRc);
+            int newVel = std::clamp(static_cast<int>(std::round(norm * 126.0)) + 1, 1, 127);
+            if (newVel != vel) {
+                MIDI_SetNote(take, closestIdx, &sel, &muted, &startPpq, &endPpq, &ch, &pitch, &newVel, &noSort);
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+bool TakeHasSelectedNotes(MediaItem_Take* take) {
+    if (!take || !MIDI_CountEvts || !MIDI_GetNote) return false;
+    int noteCnt = 0, ccCnt = 0, txtCnt = 0;
+    MIDI_CountEvts(take, &noteCnt, &ccCnt, &txtCnt);
+    for (int i = 0; i < noteCnt; ++i) {
+        bool sel = false, muted = false;
+        double s = 0, e = 0;
+        int c = 0, p = 0, v = 0;
+        if (MIDI_GetNote(take, i, &sel, &muted, &s, &e, &c, &p, &v) && sel) return true;
+    }
+    return false;
+}
+
+void RenderGlobalChordAndMarkerStrip(void* editor, void* liceBmp, int viewW) {
+    if (!g_lice.Ready() || !g_lice.TextReady() || !liceBmp || viewW < 40) return;
+    const int dpi = GetEditorDpiScale256(editor);
+    const int rulerH = (dpi << 6) / 256;
+    if (rulerH < 44) return;
+
+    const int fontPx = std::clamp(11 * dpi / 256, 11, 14);
+    void* font = EnsureBadgeFont(fontPx);
+    if (!font) return;
+
+    // 1. 在顶部暗色标尺最上方的空白区 (y = 2..20) 绘制全局 RMF Chord Track 和弦块
+    if (CountTracks && GetTrack && GetSetMediaTrackInfo_String && CountTrackMediaItems &&
+        GetTrackMediaItem && GetMediaItemInfo_Value && GetSetMediaItemInfo_String) {
+        MediaTrack* chordTr = nullptr;
+        const int tc = CountTracks(nullptr);
+        for (int i = 0; i < tc; ++i) {
+            MediaTrack* tr = GetTrack(nullptr, i);
+            if (!tr) continue;
+            char tag[32] = {};
+            if (GetSetMediaTrackInfo_String(tr, "P_EXT:RMF_CHORD_TRACK", tag, false) && tag[0] == '1') {
+                chordTr = tr;
+                break;
+            }
+            char nm[128] = {};
+            if (GetSetMediaTrackInfo_String(tr, "P_NAME", nm, false) && std::strcmp(nm, "RMF Chord Track") == 0) {
+                chordTr = tr;
+                break;
+            }
+        }
+        if (chordTr) {
+            const int ic = CountTrackMediaItems(chordTr);
+            const int bandY = 2;
+            const int bandH = (std::max)(16, (rulerH - 26) / 2);
+            for (int i = 0; i < ic; ++i) {
+                MediaItem* it = GetTrackMediaItem(chordTr, i);
+                if (!it) continue;
+                const double pos = GetMediaItemInfo_Value(it, "D_POSITION");
+                const double len = GetMediaItemInfo_Value(it, "D_LENGTH");
+                if (len <= 0.01) continue;
+                const int x0 = static_cast<int>(std::round(EditorProjTimeToX(editor, pos)));
+                const int x1 = static_cast<int>(std::round(EditorProjTimeToX(editor, pos + len)));
+                if (x1 < 0 || x0 > viewW) continue;
+                const int cx0 = std::clamp(x0, 0, viewW - 1);
+                const int cx1 = std::clamp(x1, 0, viewW - 1);
+                const int cw = cx1 - cx0;
+                if (cw < 6) continue;
+
+                char chordTxt[96] = {};
+                if (!GetSetMediaItemInfo_String(it, "P_NOTES", chordTxt, false) || chordTxt[0] == '\0') continue;
+
+                g_lice.fillRect(liceBmp, cx0 + 1, bandY, (std::max)(2, cw - 2), bandH, LiceRgb(46, 82, 128), 0.88f, 0);
+                DrawLiceRectOutline(liceBmp, cx0 + 1, bandY, (std::max)(2, cw - 2), bandH, LiceRgb(96, 152, 224), 0.9f);
+                if (cw >= 18) {
+                    RECT tr{cx0 + 5, bandY, cx1 - 3, bandY + bandH};
+                    g_lice.setTextColor(font, LiceRgb(242, 247, 255));
+                    g_lice.drawText(font, liceBmp, chordTxt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                }
+            }
+        }
+    }
+
+    // 2. 在标尺第二行 (y = 21..37) 绘制全局工程标记与区域名称
+    if (EnumProjectMarkers3) {
+        const int bandY = 2 + (std::max)(16, (rulerH - 26) / 2) + 1;
+        const int bandH = (std::max)(14, rulerH - 24 - bandY);
+        if (bandH >= 12) {
+            int idx = 0;
+            bool isRgn = false;
+            double pos = 0.0, rgnEnd = 0.0;
+            const char* name = nullptr;
+            int num = 0, col = 0;
+            while (EnumProjectMarkers3(nullptr, idx, &isRgn, &pos, &rgnEnd, &name, &num, &col) > 0) {
+                ++idx;
+                const int x0 = static_cast<int>(std::round(EditorProjTimeToX(editor, pos)));
+                if (isRgn) {
+                    const int x1 = static_cast<int>(std::round(EditorProjTimeToX(editor, rgnEnd)));
+                    if (x1 < 0 || x0 > viewW) continue;
+                    const int cx0 = std::clamp(x0, 0, viewW - 1);
+                    const int cx1 = std::clamp(x1, 0, viewW - 1);
+                    if (cx1 - cx0 >= 6) {
+                        g_lice.fillRect(liceBmp, cx0 + 1, bandY, cx1 - cx0 - 2, bandH, LiceRgb(48, 108, 86), 0.80f, 0);
+                        char label[128] = {};
+                        sprintf_s(label, sizeof(label), "%d:%s", num, (name && *name) ? name : "");
+                        RECT tr{cx0 + 4, bandY, cx1 - 2, bandY + bandH};
+                        g_lice.setTextColor(font, LiceRgb(230, 246, 238));
+                        g_lice.drawText(font, liceBmp, label, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    }
+                } else {
+                    if (x0 < -4 || x0 > viewW + 4) continue;
+                    g_lice.lineInt(liceBmp, x0, bandY, x0, rulerH - 1, LiceRgb(235, 162, 54), 0.9f, 0, false);
+                    char label[128] = {};
+                    sprintf_s(label, sizeof(label), "M%d %s", num, (name && *name) ? name : "");
+                    RECT tr{x0 + 3, bandY, (std::min)(viewW - 2, x0 + 120), bandY + bandH};
+                    g_lice.setTextColor(font, LiceRgb(245, 206, 134));
+                    g_lice.drawText(font, liceBmp, label, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                }
+            }
+        }
+    }
+}
+
 TrackEnvelope* EnsureLaneEnvelopeForWrite(MediaTrack* track, int laneType, const ResolvedLaneEnv& resolved) {
     if (resolved.env) return resolved.env;
     if (resolved.isAutoCcMode && laneType >= 0 && laneType <= 127) {
@@ -2039,6 +2269,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
 
     if (msg == WM_NCDESTROY) {
         if (g_drag.active && g_drag.midiViewHwnd == hwnd) g_drag = {};
+        if (g_velBrush.active && g_velBrush.midiViewHwnd == hwnd) g_velBrush = {};
         for (auto& rec : g_editors) {
             if (rec.midiViewHwnd == hwnd) {
                 rec.subclassed = false;
@@ -2052,6 +2283,10 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
     if (msg == WM_CAPTURECHANGED) {
         if (g_drag.active && g_drag.midiViewHwnd == hwnd) {
             g_drag = {};
+            InvalidateEditorLanes(editor);
+        }
+        if (g_velBrush.active && g_velBrush.midiViewHwnd == hwnd) {
+            g_velBrush = {};
             InvalidateEditorLanes(editor);
         }
         return DefSubclassProc(hwnd, msg, wParam, lParam);
@@ -2214,6 +2449,28 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
             MediaTrack* tr = nullptr;
             ResolvedLaneEnv res;
             if (!HitTestEnvelopeLaneAtPoint(editor, hwnd, pt, laneIdx, laneType, innerRc, tr, res)) {
+                // 原生力度栏（-1）：Cubase 风格直接点击/横扫刷绘力度，无需死盯 2px 细竖线！
+                MediaItem_Take* velTake = nullptr;
+                if ((GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
+                    HitTestVelocityLaneAtPoint(editor, hwnd, pt, laneIdx, innerRc, velTake)) {
+                    SetFocus(hwnd);
+                    g_velBrush = {};
+                    g_velBrush.active = true;
+                    g_velBrush.editor = editor;
+                    g_velBrush.midiViewHwnd = hwnd;
+                    g_velBrush.take = velTake;
+                    g_velBrush.laneIdx = laneIdx;
+                    g_velBrush.laneInnerRc = innerRc;
+                    g_velBrush.prevPt = pt;
+                    g_velBrush.curPt = pt;
+                    g_velBrush.hasSelectionFilter = TakeHasSelectedNotes(velTake);
+                    if (ApplyVelocityBrushSegment(editor, velTake, innerRc, pt, pt, g_velBrush.hasSelectionFilter)) {
+                        g_velBrush.dirty = true;
+                    }
+                    SetCapture(hwnd);
+                    InvalidateEditorLanes(editor);
+                    return 0;
+                }
                 return DefSubclassProc(hwnd, msg, wParam, lParam);
             }
 
@@ -2282,6 +2539,16 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
 
         case WM_MOUSEMOVE: {
             POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+            if (g_velBrush.active && g_velBrush.midiViewHwnd == hwnd) {
+                g_velBrush.curPt = pt;
+                if (ApplyVelocityBrushSegment(editor, g_velBrush.take, g_velBrush.laneInnerRc,
+                                              g_velBrush.prevPt, pt, g_velBrush.hasSelectionFilter)) {
+                    g_velBrush.dirty = true;
+                }
+                g_velBrush.prevPt = pt;
+                InvalidateEditorLanes(editor);
+                return 0;
+            }
             if (g_drag.active && g_drag.midiViewHwnd == hwnd) {
                 const bool bypassSnap = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                 g_drag.curPt = pt;
@@ -2343,6 +2610,17 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
         }
 
         case WM_LBUTTONUP: {
+            if (g_velBrush.active && g_velBrush.midiViewHwnd == hwnd) {
+                ReleaseCapture();
+                if (g_velBrush.dirty && g_velBrush.take) {
+                    ScopedUndoBlock undo("RMF：Cubase 风格刷绘音符力度");
+                    if (MIDI_Sort) MIDI_Sort(g_velBrush.take);
+                    if (UpdateArrange) UpdateArrange();
+                }
+                g_velBrush = {};
+                InvalidateEditorLanes(editor);
+                return 0;
+            }
             if (!g_drag.active || g_drag.midiViewHwnd != hwnd) {
                 return DefSubclassProc(hwnd, msg, wParam, lParam);
             }
@@ -2472,6 +2750,17 @@ void* __fastcall Hook_DrawAllEvents(
 
         RenderNativeEnvelopeLane(editor, liceBmp, w, i, laneTopY, laneH, item, laneEnv);
     }
+
+    // 力度刷绘进行中时，绘制一条轻巧指示准星线
+    if (g_velBrush.active && g_velBrush.editor == editor && g_lice.Ready()) {
+        const int py = std::clamp(static_cast<int>(g_velBrush.curPt.y),
+                                  static_cast<int>(g_velBrush.laneInnerRc.top + 2),
+                                  static_cast<int>(g_velBrush.laneInnerRc.bottom - 2));
+        g_lice.lineInt(liceBmp, 0, py, w - 1, py, LiceRgb(230, 126, 34), 0.55f, 0, false);
+    }
+
+    // 钢琴卷帘顶部标尺空余区原生绘制全局和弦轨 + 工程标记/区域
+    RenderGlobalChordAndMarkerStrip(editor, liceBmp, w);
     return ret;
 }
 
@@ -2711,7 +3000,7 @@ bool ProbeMidiLaneAbi(HMODULE mod, MidiLaneAbi& out) {
         out.statusDetail = "未匹配 GetNumVelLanes 调用特征";
         return false;
     }
-    const uint8_t* numLanesFn = resolveCallTarget(numLanesCall + 23);
+    const uint8_t* numLanesFn = resolveCallTarget(numLanesCall + 24);
     if (!numLanesFn) {
         out.statusDetail = "无法解析 GetNumVelLanes 地址";
         return false;

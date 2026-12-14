@@ -158,10 +158,35 @@ def update_keybindings(kb_path: Path) -> None:
     kb_path.write_text("\r\n".join(filtered) + "\r\n", encoding="utf-8")
 
 
+def update_reaper_ini_multitrack(ini_path: Path) -> None:
+    if not ini_path.exists():
+        return
+    text = ini_path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    out: list[str] = []
+    updated = False
+    for line in lines:
+        if line.startswith("midieditor="):
+            try:
+                val = int(line.split("=", 1)[1].strip())
+            except ValueError:
+                val = 197377
+            # 保留单工程单编辑器(0x1) + 选中联动可见(0x100) + 避免自动将其他轨设为可编辑(0x20000)
+            # 关闭“选中联动可编辑”(0x200)与“默认令次要片段可编辑”(0x10000)，实现多轨可见但仅编辑当前选中轨
+            val = (val | 0x20101) & ~0x10200
+            out.append(f"midieditor={val}")
+            updated = True
+        else:
+            out.append(line)
+    if updated:
+        ini_path.write_text("\r\n".join(out) + "\r\n", encoding="utf-8")
+
+
 def main() -> int:
     reaper_dir = get_reaper_dir()
     menu_path = reaper_dir / "reaper-menu.ini"
     kb_path = reaper_dir / "reaper-kb.ini"
+    ini_path = reaper_dir / "reaper.ini"
     if not menu_path.exists() or not kb_path.exists():
         print("[error] 未找到 reaper-menu.ini 或 reaper-kb.ini。", file=sys.stderr)
         return 1
@@ -171,6 +196,8 @@ def main() -> int:
     backup_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(menu_path, backup_dir / "reaper-menu.ini")
     shutil.copy2(kb_path, backup_dir / "reaper-kb.ini")
+    if ini_path.exists():
+        shutil.copy2(ini_path, backup_dir / "reaper.ini")
 
     menu_text = menu_path.read_text(encoding="utf-8", errors="replace")
     menu_text = replace_ini_section(menu_text, "Floating toolbar 1", build_main_toolbar_1())
@@ -178,9 +205,11 @@ def main() -> int:
     menu_path.write_text(menu_text, encoding="utf-8")
 
     update_keybindings(kb_path)
+    update_reaper_ini_multitrack(ini_path)
 
     print(f"[ok] 原配置已备份至: {backup_dir}")
-    print(f"[ok] 已优化主界面顶栏 [Floating toolbar 1] 与钢琴卷帘顶栏 [Floating MIDI toolbar 1]")
+    print("[ok] 已优化主界面顶栏 [Floating toolbar 1] 与钢琴卷帘顶栏 [Floating MIDI toolbar 1]")
+    print("[ok] 已配置多轨编辑：其他轨可作鬼音参考，仅允许编辑当前选中轨音符 (midieditor=0x20101)")
     print("[ok] 已绑定快捷键: I = 主界面/钢琴卷帘智能开关音源；钢琴卷帘 1~8 = Cubase 原生包络工具")
     return 0
 
