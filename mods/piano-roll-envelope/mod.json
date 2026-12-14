@@ -1,0 +1,13 @@
+{
+  "id": "piano-roll-envelope",
+  "name": "钢琴卷帘原生包络通道（Cubase 工具）",
+  "version": "2.0.0",
+  "priority": 25,
+  "enabled": true,
+  "description": "将 REAPER 轨道/FX 原生稀疏矢量包络无缝嵌入钢琴卷帘原生 CC 通道体系（与力度/CC 完全同级共存、共用原生 +/下拉菜单与分隔条、LICE 离屏零闪烁绘制），内置 Cubase 风格选择/画笔自动抽稀/线/2点贝塞尔抛物线/正弦/三角波/方波/擦除工具与一键 CC 转稀疏包络。",
+  "native": {
+    "sources": [
+      "native/piano_roll_envelope_mod.cpp"
+    ]
+  }
+}

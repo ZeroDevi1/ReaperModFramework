@@ -1,0 +1,13 @@
+{
+  "id": "scale-assistant",
+  "displayName": "钢琴卷帘音阶助理 (Scale Assistant)",
+  "version": "1.0.0",
+  "priority": 20,
+  "enabled": true,
+  "description": "在保持 REAPER Key Snap 关闭自由输入的前提下，为钢琴卷帘叠加 Cubase 式主音高亮、调内/调外行引导、琴键首调/罗马/唱名音级标注、内嵌快捷控制条与和弦轨实时跟随。",
+  "native": {
+    "sources": [
+      "native/scale_assistant_mod.cpp"
+    ]
+  }
+}

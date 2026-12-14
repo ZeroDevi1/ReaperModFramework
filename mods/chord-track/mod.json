@@ -1,0 +1,13 @@
+{
+  "id": "chord-track",
+  "displayName": "原生和弦轨与和声工作台 (Chord Track)",
+  "version": "1.0.0",
+  "priority": 30,
+  "enabled": true,
+  "description": "在 REAPER 中提供受管和弦轨（原生时间轴 Item + 色彩功能配色 + Undo 支持）、顺阶/离调和弦一键写入、选中 MIDI 音符和弦识别、和弦 MIDI 生成、转位/Drop-2 声部排列，并向钢琴卷帘音阶助理实时广播当前和弦。",
+  "native": {
+    "sources": [
+      "native/chord_track_mod.cpp"
+    ]
+  }
+}

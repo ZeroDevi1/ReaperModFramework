@@ -1,0 +1,13 @@
+{
+  "id": "dialog-table-autofit",
+  "displayName": "模态框表格列宽优化 (Dialog Table Auto-Fit)",
+  "version": "1.0.0",
+  "priority": 10,
+  "enabled": true,
+  "description": "自动适配列宽并持久化记忆 REAPER 弹窗与工具窗口中的 SysListView32 表格列宽，支持适度拓宽过窄的可调整模态框。",
+  "native": {
+    "sources": [
+      "native/dialog_table_autofit_mod.cpp"
+    ]
+  }
+}

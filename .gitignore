@@ -1,0 +1,11 @@
+dist/
+*.obj
+*.pdb
+*.exp
+*.lib
+*.ilk
+*.log
+__pycache__/
+.vs/
+.vscode/
+.env

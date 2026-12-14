@@ -1,0 +1,453 @@
+#include "rmf/mod_api.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace rmf::mods {
+namespace {
+
+struct InstrumentSlot {
+    MediaTrack* track = nullptr;
+    int fxIndex = -1;
+    std::string fxName;
+    std::string trackName;
+    std::string routeHint; // "", "MIDI Send", "父文件夹轨"
+};
+
+bool g_modEnabled = true;
+bool g_singleFocusMode = true; // 切换轨道打开新音源时，自动关闭上一轨通过本功能打开的旧音源浮窗
+MediaTrack* g_lastAutoTrack = nullptr;
+int g_lastAutoFx = -1;
+
+std::wstring Utf8ToWide(const std::string& utf8) {
+    if (utf8.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), out.data(), n);
+    return out;
+}
+
+bool StartsWithCaseInsensitive(const std::string& s, const char* prefix) {
+    const size_t n = std::strlen(prefix);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) != std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ContainsCaseInsensitive(const std::string& s, const char* needle) {
+    const size_t n = std::strlen(needle);
+    if (n == 0 || s.size() < n) return false;
+    for (size_t i = 0; i + n <= s.size(); ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < n; ++j) {
+            if (std::tolower(static_cast<unsigned char>(s[i + j])) != std::tolower(static_cast<unsigned char>(needle[j]))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+std::string GetTrackDisplayName(MediaTrack* tr) {
+    if (!tr || !GetSetMediaTrackInfo_String) return "未命名轨道";
+    char buf[256] = {};
+    if (GetSetMediaTrackInfo_String(tr, "P_NAME", buf, false) && buf[0] != '\0') {
+        return buf;
+    }
+    return "未命名轨道";
+}
+
+// 严格剔除 MIDI 工具与效果器，只保留真正的乐器音源插件
+bool IsExcludedNonInstrument(const std::string& fxName) {
+    if (ContainsCaseInsensitive(fxName, "ReaControlMIDI")) return true;
+    if (ContainsCaseInsensitive(fxName, "RMF Sparse CC")) return true;
+    if (ContainsCaseInsensitive(fxName, "RMF_SparseCC")) return true;
+    if (ContainsCaseInsensitive(fxName, "ReaEQ")) return true;
+    if (ContainsCaseInsensitive(fxName, "ReaComp")) return true;
+    if (ContainsCaseInsensitive(fxName, "ReaLimit")) return true;
+    if (ContainsCaseInsensitive(fxName, "ReaGate")) return true;
+    if (ContainsCaseInsensitive(fxName, "ReaDelay")) return true;
+    if (ContainsCaseInsensitive(fxName, "ReaVerb")) return true;
+    return false;
+}
+
+bool IsInstrumentFx(MediaTrack* tr, int fxIndex, int primaryInstIdx, std::string& outName) {
+    outName.clear();
+    if (!tr || fxIndex < 0 || !TrackFX_GetFXName) return false;
+    char nm[256] = {};
+    if (!TrackFX_GetFXName(tr, fxIndex, nm, static_cast<int>(sizeof(nm)))) return false;
+    outName = nm;
+    if (IsExcludedNonInstrument(outName)) return false;
+
+    if (fxIndex == primaryInstIdx) return true;
+    if (StartsWithCaseInsensitive(outName, "VSTi:") ||
+        StartsWithCaseInsensitive(outName, "VST3i:") ||
+        StartsWithCaseInsensitive(outName, "AUi:") ||
+        StartsWithCaseInsensitive(outName, "CLAPi:") ||
+        StartsWithCaseInsensitive(outName, "LV2i:") ||
+        StartsWithCaseInsensitive(outName, "DXi:") ||
+        ContainsCaseInsensitive(outName, "ReaSynth") ||
+        ContainsCaseInsensitive(outName, "ReaSamplOmatic")) {
+        return true;
+    }
+    return false;
+}
+
+void CollectTrackInstruments(MediaTrack* tr, const char* routeHint, std::vector<InstrumentSlot>& out) {
+    if (!tr || !TrackFX_GetCount) return;
+    const int primaryInst = TrackFX_GetInstrument ? TrackFX_GetInstrument(tr) : -1;
+    const int cnt = TrackFX_GetCount(tr);
+    const std::string trName = GetTrackDisplayName(tr);
+    for (int i = 0; i < cnt; ++i) {
+        std::string fxName;
+        if (IsInstrumentFx(tr, i, primaryInst, fxName)) {
+            out.push_back(InstrumentSlot{tr, i, std::move(fxName), trName, routeHint ? routeHint : ""});
+        }
+    }
+}
+
+// 解析当前应操作的轨道：钢琴卷帘触发或处于前台时优先追踪当前编辑 MIDI Take 所在轨
+MediaTrack* ResolveActiveTargetTrack(bool fromMidiEditor) {
+    HWND activeMidi = MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr;
+    HWND fg = GetForegroundWindow();
+    const bool midiIsContext = fromMidiEditor ||
+                               (activeMidi && fg && (fg == activeMidi || IsChild(activeMidi, fg)));
+    if (midiIsContext && activeMidi && MIDIEditor_GetTake && GetMediaItemTake_Track) {
+        if (MediaItem_Take* take = MIDIEditor_GetTake(activeMidi)) {
+            if (MediaTrack* tr = GetMediaItemTake_Track(take)) {
+                return tr;
+            }
+        }
+    }
+    if (GetSelectedTrack) {
+        if (MediaTrack* tr = GetSelectedTrack(nullptr, 0)) {
+            return tr;
+        }
+    }
+    if (GetLastTouchedTrack) {
+        return GetLastTouchedTrack();
+    }
+    return nullptr;
+}
+
+// 多级路由发现：本轨 -> MIDI Send 目标轨（适配 Kontakt 多轨模板） -> 父文件夹轨
+std::vector<InstrumentSlot> DiscoverInstrumentsForTrack(MediaTrack* startTrack) {
+    std::vector<InstrumentSlot> found;
+    if (!startTrack) return found;
+
+    // 1. 直接查找本轨音源
+    CollectTrackInstruments(startTrack, "", found);
+    if (!found.empty()) return found;
+
+    // 2. 沿 MIDI Send 查找目标音源轨（跳过音频纯 Send：I_MIDIFLAGS == 31 表示不发 MIDI）
+    std::set<MediaTrack*> visited;
+    visited.insert(startTrack);
+    if (GetTrackNumSends && GetTrackSendInfo_Value && GetSetTrackSendInfo) {
+        const int sendCount = GetTrackNumSends(startTrack, 0);
+        for (int s = 0; s < sendCount; ++s) {
+            const int midiFlags = static_cast<int>(GetTrackSendInfo_Value(startTrack, 0, s, "I_MIDIFLAGS"));
+            if ((midiFlags & 0x1F) == 31) continue; // MIDI 发送已关闭
+            auto* dest = reinterpret_cast<MediaTrack*>(GetSetTrackSendInfo(startTrack, 0, s, "P_DESTTRACK", nullptr));
+            if (!dest || !visited.insert(dest).second) continue;
+            CollectTrackInstruments(dest, "MIDI Send", found);
+        }
+        if (!found.empty()) return found;
+    }
+
+    // 3. 沿父文件夹轨向上查找
+    if (GetParentTrack) {
+        MediaTrack* p = GetParentTrack(startTrack);
+        for (int depth = 0; p && depth < 8; ++depth, p = GetParentTrack(p)) {
+            if (!visited.insert(p).second) break;
+            CollectTrackInstruments(p, "父文件夹轨", found);
+            if (!found.empty()) return found;
+        }
+    }
+    return found;
+}
+
+bool ValidateTrackExists(MediaTrack* target) {
+    if (!target || !CountTracks || !GetTrack) return false;
+    const int n = CountTracks(nullptr);
+    for (int i = 0; i < n; ++i) {
+        if (GetTrack(nullptr, i) == target) return true;
+    }
+    return false;
+}
+
+void CloseLastAutoOpenedIfDifferent(MediaTrack* newTrack, int newFx) {
+    if (!g_singleFocusMode || !g_lastAutoTrack || g_lastAutoFx < 0) return;
+    if (g_lastAutoTrack == newTrack && g_lastAutoFx == newFx) return;
+    if (!ValidateTrackExists(g_lastAutoTrack) || !TrackFX_GetCount || !TrackFX_Show || !TrackFX_GetFloatingWindow) {
+        g_lastAutoTrack = nullptr;
+        g_lastAutoFx = -1;
+        return;
+    }
+    if (g_lastAutoFx < TrackFX_GetCount(g_lastAutoTrack)) {
+        if (TrackFX_GetFloatingWindow(g_lastAutoTrack, g_lastAutoFx) != nullptr) {
+            TrackFX_Show(g_lastAutoTrack, g_lastAutoFx, 2); // 关闭旧轨的音源浮窗，避免满屏窗口堆叠
+        }
+    }
+    g_lastAutoTrack = nullptr;
+    g_lastAutoFx = -1;
+}
+
+void OpenOrRaiseInstrument(MediaTrack* tr, int fxIdx) {
+    if (!tr || fxIdx < 0 || !TrackFX_Show) return;
+    CloseLastAutoOpenedIfDifferent(tr, fxIdx);
+    TrackFX_Show(tr, fxIdx, 3); // 3 = show floating window
+    if (TrackFX_GetFloatingWindow) {
+        if (HWND fw = TrackFX_GetFloatingWindow(tr, fxIdx)) {
+            if (IsIconic(fw)) ShowWindow(fw, SW_RESTORE);
+            SetForegroundWindow(fw);
+        }
+    }
+    g_lastAutoTrack = tr;
+    g_lastAutoFx = fxIdx;
+}
+
+void ToggleSingleInstrument(const InstrumentSlot& slot, HWND returnFocusHwnd) {
+    if (!slot.track || slot.fxIndex < 0 || !TrackFX_Show || !TrackFX_GetFloatingWindow) return;
+    HWND fw = TrackFX_GetFloatingWindow(slot.track, slot.fxIndex);
+    if (!fw) {
+        OpenOrRaiseInstrument(slot.track, slot.fxIndex);
+        return;
+    }
+
+    // 若浮窗已打开但被遮挡在后台，优先置顶；若已在前台则关闭并把焦点还给主界面/钢琴卷帘
+    HWND fg = GetForegroundWindow();
+    const bool isAlreadyFront = (fg == fw) || (fg && IsChild(fw, fg)) || (GetAncestor(fg, GA_ROOTOWNER) == fw);
+    if (isAlreadyFront) {
+        TrackFX_Show(slot.track, slot.fxIndex, 2); // 2 = hide floating window
+        if (g_lastAutoTrack == slot.track && g_lastAutoFx == slot.fxIndex) {
+            g_lastAutoTrack = nullptr;
+            g_lastAutoFx = -1;
+        }
+        if (returnFocusHwnd && IsWindow(returnFocusHwnd)) {
+            SetForegroundWindow(returnFocusHwnd);
+        }
+    } else {
+        if (IsIconic(fw)) ShowWindow(fw, SW_RESTORE);
+        SetForegroundWindow(fw);
+        g_lastAutoTrack = slot.track;
+        g_lastAutoFx = slot.fxIndex;
+    }
+}
+
+void AppendMenuTextW(HMENU menu, UINT flags, UINT_PTR id, const std::string& utf8) {
+    const std::wstring w = Utf8ToWide(utf8);
+    AppendMenuW(menu, flags, id, w.c_str());
+}
+
+void ShowMultiInstrumentMenu(
+    MediaTrack* targetTrack,
+    const std::vector<InstrumentSlot>& slots,
+    HWND ownerHwnd) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    for (size_t i = 0; i < slots.size() && i < 32; ++i) {
+        const auto& s = slots[i];
+        const bool isOpen = TrackFX_GetFloatingWindow && (TrackFX_GetFloatingWindow(s.track, s.fxIndex) != nullptr);
+        std::string label = s.fxName;
+        if (!s.routeHint.empty()) {
+            label += "  [" + s.routeHint + ": " + s.trackName + "]";
+        }
+        AppendMenuTextW(menu, MF_STRING | (isOpen ? MF_CHECKED : 0), 1000 + i, label);
+    }
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuTextW(menu, MF_STRING, 2001, "全部打开本轨音源");
+    AppendMenuTextW(menu, MF_STRING, 2002, "全部关闭本轨音源");
+    if (targetTrack) {
+        AppendMenuTextW(menu, MF_STRING, 2003, "查看本轨 FX 效果器链");
+    }
+
+    POINT pt = {};
+    GetCursorPos(&pt);
+    HWND host = (ownerHwnd && IsWindow(ownerHwnd)) ? ownerHwnd : (GetMainHwnd ? GetMainHwnd() : nullptr);
+    const UINT cmd = static_cast<UINT>(TrackPopupMenu(
+        menu, TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+        pt.x, pt.y, 0, host, nullptr));
+    DestroyMenu(menu);
+
+    if (cmd >= 1000 && cmd < 1000 + slots.size()) {
+        ToggleSingleInstrument(slots[cmd - 1000], host);
+    } else if (cmd == 2001 && TrackFX_Show) {
+        for (const auto& s : slots) TrackFX_Show(s.track, s.fxIndex, 3);
+    } else if (cmd == 2002 && TrackFX_Show) {
+        for (const auto& s : slots) TrackFX_Show(s.track, s.fxIndex, 2);
+    } else if (cmd == 2003 && targetTrack && TrackFX_Show) {
+        TrackFX_Show(targetTrack, 0, 1);
+    }
+}
+
+void ShowNoInstrumentMenu(MediaTrack* targetTrack, HWND ownerHwnd) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    AppendMenuTextW(menu, MF_STRING, 3001, "添加音源 / 打开插件浏览器...");
+    if (targetTrack) {
+        AppendMenuTextW(menu, MF_STRING, 3002, "打开本轨效果器链 (FX Chain)");
+    }
+
+    // 顺手列出工程内其他轨道已加载的音源，方便未路由 MIDI 轨快速直达
+    std::vector<InstrumentSlot> projInsts;
+    if (CountTracks && GetTrack) {
+        const int tc = CountTracks(nullptr);
+        for (int i = 0; i < tc && projInsts.size() < 24; ++i) {
+            MediaTrack* tr = GetTrack(nullptr, i);
+            if (!tr || tr == targetTrack) continue;
+            CollectTrackInstruments(tr, nullptr, projInsts);
+        }
+    }
+    if (!projInsts.empty()) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        HMENU otherSub = CreatePopupMenu();
+        for (size_t i = 0; i < projInsts.size(); ++i) {
+            const auto& s = projInsts[i];
+            const bool isOpen = TrackFX_GetFloatingWindow && (TrackFX_GetFloatingWindow(s.track, s.fxIndex) != nullptr);
+            AppendMenuTextW(otherSub, MF_STRING | (isOpen ? MF_CHECKED : 0), 4000 + i,
+                            s.trackName + "  —  " + s.fxName);
+        }
+        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(otherSub), "快速打开工程内其他轨道音源");
+    }
+
+    POINT pt = {};
+    GetCursorPos(&pt);
+    HWND host = (ownerHwnd && IsWindow(ownerHwnd)) ? ownerHwnd : (GetMainHwnd ? GetMainHwnd() : nullptr);
+    const UINT cmd = static_cast<UINT>(TrackPopupMenu(
+        menu, TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+        pt.x, pt.y, 0, host, nullptr));
+    DestroyMenu(menu);
+
+    if (cmd == 3001 && Main_OnCommandEx) {
+        Main_OnCommandEx(40271, 0, nullptr); // View: Show FX browser window
+    } else if (cmd == 3002 && targetTrack && TrackFX_Show) {
+        TrackFX_Show(targetTrack, 0, 1);
+    } else if (cmd >= 4000 && cmd < 4000 + projInsts.size()) {
+        ToggleSingleInstrument(projInsts[cmd - 4000], host);
+    }
+}
+
+void ExecuteSmartToggleInstrument(bool fromMidiEditor) {
+    if (!g_modEnabled) return;
+    HWND returnHwnd = fromMidiEditor && MIDIEditor_GetActive ? MIDIEditor_GetActive()
+                                                             : (GetMainHwnd ? GetMainHwnd() : nullptr);
+    MediaTrack* target = ResolveActiveTargetTrack(fromMidiEditor);
+    if (!target) {
+        ShowNoInstrumentMenu(nullptr, returnHwnd);
+        return;
+    }
+
+    const auto slots = DiscoverInstrumentsForTrack(target);
+    if (slots.empty()) {
+        ShowNoInstrumentMenu(target, returnHwnd);
+    } else if (slots.size() == 1) {
+        ToggleSingleInstrument(slots[0], returnHwnd);
+    } else {
+        ShowMultiInstrumentMenu(target, slots, returnHwnd);
+    }
+}
+
+int QueryInstrumentToggleState(bool fromMidiEditor) {
+    if (!g_modEnabled || !TrackFX_GetFloatingWindow) return 0;
+    MediaTrack* target = ResolveActiveTargetTrack(fromMidiEditor);
+    if (!target) return 0;
+    const auto slots = DiscoverInstrumentsForTrack(target);
+    for (const auto& s : slots) {
+        if (TrackFX_GetFloatingWindow(s.track, s.fxIndex) != nullptr) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+class InstrumentQuickOpenMod final : public IMod {
+public:
+    const char* Id() const noexcept override { return "instrument-quick-open"; }
+    const char* DisplayName() const noexcept override { return "Cubase 风格智能音源快捷开关"; }
+    int Priority() const noexcept override { return 28; }
+
+    ModActivationResult Activate(const ModContext& /*ctx*/) override {
+        ModActivationResult res;
+        int actions = 0;
+
+        if (ReaperBridge::RegisterAction(
+                "RMF_INST_TOGGLE_MAIN",
+                "RMF：智能开关当前轨道音源界面（仅音源，Cubase 风格）",
+                []() { ExecuteSmartToggleInstrument(false); },
+                "智能开关当前轨音源界面 (I)",
+                "音源快捷开关",
+                0,
+                []() -> int { return QueryInstrumentToggleState(false); }) > 0) {
+            ++actions;
+        }
+
+        if (ReaperBridge::RegisterAction(
+                "RMF_INST_TOGGLE_MIDI",
+                "RMF：智能开关当前轨道音源界面（仅音源，Cubase 风格）",
+                []() { ExecuteSmartToggleInstrument(true); },
+                "",
+                "",
+                32060,
+                []() -> int { return QueryInstrumentToggleState(true); }) > 0) {
+            ++actions;
+        }
+
+        if (ReaperBridge::RegisterAction(
+                "RMF_INST_SINGLE_MODE",
+                "RMF：音源独显模式（切换轨道打开新音源时自动关闭旧音源）",
+                []() {
+                    const bool next = !StateStore::GetBool("inst_single_focus_mode", true);
+                    StateStore::SetBool("inst_single_focus_mode", next, true);
+                    StateStore::NotifyListeners();
+                },
+                "音源独显模式（防多窗堆叠）",
+                "音源快捷开关",
+                0,
+                []() -> int { return g_singleFocusMode ? 1 : 0; }) > 0) {
+            ++actions;
+        }
+
+        SettingsUi::RegisterSection(SettingsSection{
+            Id(),
+            "智能音源快捷开关",
+            "精准识别 VSTi/VST3i/CLAPi/AUi 音源并自动追踪 MIDI Send 与父轨，绝不误弹 EQ/压缩/JSFX；在主界面与钢琴卷帘均支持单键开关。",
+            []() { ExecuteSmartToggleInstrument(false); },
+            "立即开关当前轨音源界面",
+        });
+
+        res.status = ModHealthStatus::Active;
+        res.installedHooks = 0;
+        res.registeredActions = actions;
+        res.detail = "Official SDK smart VSTi/VST3i/CLAPi/AUi toggle + MIDI Send/Parent routing active";
+        return res;
+    }
+
+    void OnStateChanged(const StateSnapshot& state) override {
+        g_modEnabled = IsEnabledInState(state);
+        g_singleFocusMode = state.GetBool("inst_single_focus_mode", true);
+    }
+
+    void Shutdown(bool /*isProcessTerminating*/) override {
+        g_lastAutoTrack = nullptr;
+        g_lastAutoFx = -1;
+    }
+};
+
+} // namespace
+} // namespace rmf::mods
+
+RMF_REGISTER_MOD(rmf::mods::InstrumentQuickOpenMod)

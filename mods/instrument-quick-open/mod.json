@@ -1,0 +1,13 @@
+{
+  "id": "instrument-quick-open",
+  "name": "Cubase 风格智能音源快捷开关",
+  "version": "1.0.0",
+  "priority": 28,
+  "enabled": true,
+  "description": "精准区分音源（VSTi/VST3i/CLAPi/AUi）与效果器/MIDI 工具，按单键即开关当前轨（或 MIDI Send / 父文件夹路由目标轨）的音源浮窗；支持钢琴卷帘上下文追踪、独显防多窗堆叠、被遮挡时优先置顶与多音源原生菜单选择，不污染撤销历史。",
+  "native": {
+    "sources": [
+      "native/instrument_quick_open_mod.cpp"
+    ]
+  }
+}

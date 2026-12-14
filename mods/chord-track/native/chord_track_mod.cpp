@@ -1,0 +1,1558 @@
+#include "rmf/mod_api.h"
+#include "rmf/music_theory.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <dwmapi.h>
+#include <memory>
+#include <mutex>
+#include <objidl.h>
+#include <string>
+#include <vector>
+#include <gdiplus.h>
+
+namespace rmf::mods {
+namespace {
+
+constexpr wchar_t kChordWndClass[] = L"RMF_ChordAssistant5TabClass";
+constexpr char kChordTrackTagKey[] = "P_EXT:RMF_CHORD_TRACK";
+constexpr char kChordItemDataKey[] = "P_EXT:RMF_CHORD_DATA";
+
+// 逻辑矢量画布基准（实际窗口默认 980×690，支持任意拖拽放大与最大化，矢量高清渲染）
+constexpr float kBaseW = 760.0f;
+constexpr float kBaseH = 540.0f;
+constexpr double kPi = 3.14159265358979323846;
+
+enum class HitKind {
+    None = 0,
+    Tab,
+    DurCycle,
+    BtnCreateTrack,
+    BtnDetectMidi,
+    BtnGenMidi,
+    InferredScale,
+    ChordCard,
+    EditRoot,
+    EditQuality,
+    EditBass,
+    EditInsert,
+    VoicingOpBtn,
+    ListMode,
+    ComplexityToggle,
+    MinorToggle,
+    ProxModeToggle,
+    CofVoicing,
+    CofRotate,
+    ColorMode,
+};
+
+struct HitZone {
+    HitKind kind = HitKind::None;
+    int param = 0;
+    std::string text;
+    Gdiplus::RectF rc = {}; // 逻辑坐标 [0..kBaseW, 0..kBaseH]
+};
+
+struct WorkbenchState {
+    int activeTab = 4; // 0=编辑, 1=列表(24), 2=邻近雷达(26), 3=五度圈(360°), 4=色彩和声
+    int durIndex = 1;  // 0=1/2小节, 1=1小节, 2=2小节, 3=4小节
+    int keyRoot = 0;
+    bool isMinor = false;
+    int complexity = 0;
+    int listMode = 0;
+    int proxMode = 0;
+    int cofCenter = 0;
+    int cofVoicing = 1;
+    int colorMode = 0;
+
+    int editRoot = 0;
+    int editQualIdx = 3;
+    int editBass = -1;
+
+    theory::ParsedChord currentChord;
+    theory::ParsedChord prevChord;
+    bool hasPrevChord = false;
+
+    // 懒计算脏标志：每次仅计算当前激活标签，杜绝打开和切页卡顿
+    bool dirtyHeader = true;
+    bool dirtyTab[5] = {true, true, true, true, true};
+
+    theory::ChordColorAnalysis colorInfo;
+    std::vector<theory::InferredScaleCandidate> inferredScales;
+    std::vector<theory::ProgressionSlot> listSlots;
+    std::vector<theory::ProximityNode> proxNodes;
+    theory::CofWheelData cofData;
+    std::vector<theory::ProgressionSlot> colorSlots;
+};
+
+struct CachedCanvas {
+    HDC memDc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ oldBmp = nullptr;
+    int w = 0;
+    int h = 0;
+
+    std::unique_ptr<Gdiplus::FontFamily> ff;
+    std::unique_ptr<Gdiplus::Font> fontSm;
+    std::unique_ptr<Gdiplus::Font> fontMd;
+    std::unique_ptr<Gdiplus::Font> fontMdB;
+    std::unique_ptr<Gdiplus::Font> fontLgB;
+    std::unique_ptr<Gdiplus::Font> fontXlB;
+
+    void ReleaseSurface() noexcept {
+        if (memDc && oldBmp) {
+            SelectObject(memDc, oldBmp);
+            oldBmp = nullptr;
+        }
+        if (bmp) { DeleteObject(bmp); bmp = nullptr; }
+        if (memDc) { DeleteDC(memDc); memDc = nullptr; }
+        w = 0;
+        h = 0;
+    }
+
+    void ReleaseAll() noexcept {
+        ReleaseSurface();
+        fontSm.reset();
+        fontMd.reset();
+        fontMdB.reset();
+        fontLgB.reset();
+        fontXlB.reset();
+        ff.reset();
+    }
+
+    bool EnsureSurface(HDC refDc, int targetW, int targetH) {
+        if (targetW <= 0 || targetH <= 0) return false;
+        if (memDc && bmp && w == targetW && h == targetH) return true;
+        ReleaseSurface();
+        memDc = CreateCompatibleDC(refDc);
+        if (!memDc) return false;
+        bmp = CreateCompatibleBitmap(refDc, targetW, targetH);
+        if (!bmp) { ReleaseSurface(); return false; }
+        oldBmp = SelectObject(memDc, bmp);
+        w = targetW;
+        h = targetH;
+        return true;
+    }
+
+    void EnsureFonts() {
+        if (ff) return;
+        ff = std::make_unique<Gdiplus::FontFamily>(L"Microsoft YaHei UI");
+        if (ff->GetLastStatus() != Gdiplus::Ok) {
+            ff = std::make_unique<Gdiplus::FontFamily>(L"Segoe UI");
+        }
+        fontSm = std::make_unique<Gdiplus::Font>(ff.get(), 11.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        fontMd = std::make_unique<Gdiplus::Font>(ff.get(), 12.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        fontMdB = std::make_unique<Gdiplus::Font>(ff.get(), 12.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        fontLgB = std::make_unique<Gdiplus::Font>(ff.get(), 15.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        fontXlB = std::make_unique<Gdiplus::Font>(ff.get(), 21.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    }
+};
+
+std::atomic<bool> g_ctEnabled{true};
+std::mutex g_ctMutex;
+
+HWND g_wbHwnd = nullptr;
+WorkbenchState g_wb;
+CachedCanvas g_canvas;
+std::vector<HitZone> g_hitZones;
+int g_hoverZoneIdx = -1;
+
+// 五度圈逻辑坐标参数
+constexpr float kCofCx = 224.0f;
+constexpr float kCofCy = 328.0f;
+constexpr float kCofOuterR = 148.0f;
+constexpr float kCofMidR = 100.0f;
+constexpr float kCofInnerR = 54.0f;
+
+// 极低开销轮询缓存（停播且光标未移动时直接返回）
+std::string g_lastBroadcastSig;
+ULONGLONG g_lastPollTick = 0;
+double g_lastPolledPos = -9999.0;
+int g_lastPlayState = -1;
+ULONGLONG g_lastTrackLookupTick = 0;
+MediaTrack* g_cachedChordTrack = nullptr;
+
+Gdiplus::Color RgbToGdip(uint32_t rgb, BYTE a = 255) {
+    return Gdiplus::Color(a,
+                          static_cast<BYTE>((rgb >> 16) & 0xFF),
+                          static_cast<BYTE>((rgb >> 8) & 0xFF),
+                          static_cast<BYTE>(rgb & 0xFF));
+}
+
+void AddRoundedRect(Gdiplus::GraphicsPath& path, Gdiplus::RectF r, float radius) {
+    const float d = radius * 2.0f;
+    path.AddArc(r.X, r.Y, d, d, 180.0f, 90.0f);
+    path.AddArc(r.X + r.Width - d, r.Y, d, d, 270.0f, 90.0f);
+    path.AddArc(r.X + r.Width - d, r.Y + r.Height - d, d, d, 0.0f, 90.0f);
+    path.AddArc(r.X, r.Y + r.Height - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+void MarkAllTabsDirtyLocked() {
+    g_wb.dirtyHeader = true;
+    for (bool& d : g_wb.dirtyTab) d = true;
+}
+
+void EnsureActiveTabDataLocked() {
+    if (g_wb.currentChord.clean.empty()) {
+        theory::ParseChordSymbol("Cmaj7", g_wb.currentChord);
+    }
+    if (g_wb.dirtyHeader) {
+        g_wb.colorInfo = theory::AnalyzeChordColor(g_wb.currentChord, g_wb.keyRoot, g_wb.isMinor);
+        g_wb.inferredScales = theory::InferBestScales(g_wb.currentChord, g_wb.hasPrevChord ? &g_wb.prevChord : nullptr);
+        g_wb.dirtyHeader = false;
+    }
+    const int tab = std::clamp(g_wb.activeTab, 0, 4);
+    if (!g_wb.dirtyTab[tab]) return;
+
+    if (tab == 1) {
+        g_wb.listSlots = theory::BuildProgressionListSlots(g_wb.currentChord, g_wb.keyRoot, g_wb.isMinor, g_wb.listMode, g_wb.complexity);
+    } else if (tab == 2) {
+        g_wb.proxNodes = theory::BuildProximityArcSlots(g_wb.currentChord, g_wb.keyRoot, g_wb.isMinor, g_wb.complexity, g_wb.proxMode);
+    } else if (tab == 3) {
+        g_wb.cofData = theory::BuildCofWheel(g_wb.cofCenter, g_wb.cofVoicing, g_wb.isMinor);
+    } else if (tab == 4) {
+        g_wb.colorSlots = theory::BuildColorTrajectorySlots(g_wb.currentChord, g_wb.keyRoot, g_wb.isMinor, g_wb.colorMode, g_wb.complexity, 12);
+    }
+    g_wb.dirtyTab[tab] = false;
+}
+
+double DurationBarsFromIndex(int idx) {
+    switch (idx) {
+    case 0: return 0.5;
+    case 1: return 1.0;
+    case 2: return 2.0;
+    case 3: return 4.0;
+    default: return 1.0;
+    }
+}
+
+int MakeReaperColor(uint32_t rgb) {
+    if (!ColorToNative) return 0;
+    const int r = static_cast<int>((rgb >> 16) & 0xFF);
+    const int g = static_cast<int>((rgb >> 8) & 0xFF);
+    const int b = static_cast<int>(rgb & 0xFF);
+    return ColorToNative(r, g, b) | 0x01000000;
+}
+
+MediaTrack* FindChordTrack(ReaProject* proj = nullptr) {
+    if (!CountTracks || !GetTrack || !GetSetMediaTrackInfo_String) return nullptr;
+    const int n = CountTracks(proj);
+    char buf[512] = {};
+    for (int i = 0; i < n; ++i) {
+        MediaTrack* tr = GetTrack(proj, i);
+        if (!tr) continue;
+        buf[0] = '\0';
+        if (GetSetMediaTrackInfo_String(tr, kChordTrackTagKey, buf, false) && std::string(buf) == "1") {
+            return tr;
+        }
+        buf[0] = '\0';
+        if (GetSetMediaTrackInfo_String(tr, "P_NAME", buf, false) && std::string(buf) == "RMF Chord Track") {
+            return tr;
+        }
+    }
+    return nullptr;
+}
+
+MediaTrack* EnsureChordTrack(ReaProject* proj = nullptr) {
+    if (MediaTrack* existing = FindChordTrack(proj)) {
+        g_cachedChordTrack = existing;
+        return existing;
+    }
+    if (!InsertTrackAtIndex || !GetTrack || !GetSetMediaTrackInfo_String || !SetMediaTrackInfo_Value) {
+        return nullptr;
+    }
+
+    ScopedUndoBlock undo("RMF：创建受管和弦轨", proj);
+    InsertTrackAtIndex(0, false);
+    MediaTrack* tr = GetTrack(proj, 0);
+    if (!tr) return nullptr;
+
+    char nameBuf[] = "RMF Chord Track";
+    GetSetMediaTrackInfo_String(tr, "P_NAME", nameBuf, true);
+    char tagVal[] = "1";
+    GetSetMediaTrackInfo_String(tr, kChordTrackTagKey, tagVal, true);
+
+    SetMediaTrackInfo_Value(tr, "B_MUTE", 1.0);
+    SetMediaTrackInfo_Value(tr, "I_HEIGHTOVERRIDE", 48.0);
+    SetMediaTrackInfo_Value(tr, "I_CUSTOMCOLOR", static_cast<double>(MakeReaperColor(0xD99B38)));
+
+    g_cachedChordTrack = tr;
+    if (TrackList_AdjustWindows) TrackList_AdjustWindows(false);
+    if (UpdateArrange) UpdateArrange();
+    return tr;
+}
+
+bool ReadChordFromItem(MediaItem* item, theory::ChordSpec& out) {
+    if (!item || !GetSetMediaItemInfo_String) return false;
+    char buf[512] = {};
+    if (GetSetMediaItemInfo_String(item, kChordItemDataKey, buf, false) && buf[0] != '\0') {
+        if (theory::ChordSpec::Deserialize(buf, out)) return true;
+    }
+    buf[0] = '\0';
+    if (GetSetMediaItemInfo_String(item, "P_NOTES", buf, false) && buf[0] != '\0') {
+        out = theory::ChordSpecFromSymbol(buf);
+        return true;
+    }
+    return false;
+}
+
+void SelectReferenceChord(const std::string& symbol, bool updatePrev) {
+    theory::ParsedChord parsed;
+    if (!theory::ParseChordSymbol(symbol, parsed)) return;
+    {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        if (updatePrev && !g_wb.currentChord.clean.empty() && g_wb.currentChord.mask != parsed.mask) {
+            g_wb.prevChord = g_wb.currentChord;
+            g_wb.hasPrevChord = true;
+        }
+        g_wb.currentChord = parsed;
+        MarkAllTabsDirtyLocked();
+    }
+    if (g_wbHwnd && IsWindow(g_wbHwnd)) {
+        InvalidateRect(g_wbHwnd, nullptr, FALSE);
+    }
+}
+
+bool InsertChordSymbolAtCursor(const std::string& symbol, bool advanceCursor = true) {
+    theory::ChordSpec spec = theory::ChordSpecFromSymbol(symbol);
+    MediaTrack* tr = EnsureChordTrack(nullptr);
+    if (!tr || !AddMediaItemToTrack || !SetMediaItemInfo_Value || !GetSetMediaItemInfo_String ||
+        !GetCursorPositionEx || !TimeMap2_timeToBeats || !TimeMap2_beatsToTime) {
+        return false;
+    }
+
+    double durationBars = 1.0;
+    int keyRoot = 0;
+    bool isMinor = false;
+    {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        durationBars = DurationBarsFromIndex(g_wb.durIndex);
+        keyRoot = g_wb.keyRoot;
+        isMinor = g_wb.isMinor;
+    }
+
+    const double startSec = GetCursorPositionEx(nullptr);
+    int measures = 0;
+    int cml = 4;
+    double fullBeats = 0.0;
+    int cdenom = 4;
+    TimeMap2_timeToBeats(nullptr, startSec, &measures, &cml, &fullBeats, &cdenom);
+    const double beatsLen = static_cast<double>(cml > 0 ? cml : 4) * durationBars;
+    const double endSec = TimeMap2_beatsToTime(nullptr, fullBeats + beatsLen, nullptr);
+    const double lenSec = (std::max)(0.05, endSec - startSec);
+
+    ScopedUndoBlock undo("RMF：写入和弦到和弦轨");
+
+    if (CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value && DeleteTrackMediaItem) {
+        const int count = CountTrackMediaItems(tr);
+        for (int i = count - 1; i >= 0; --i) {
+            MediaItem* existing = GetTrackMediaItem(tr, i);
+            if (!existing) continue;
+            const double pos = GetMediaItemInfo_Value(existing, "D_POSITION");
+            if (std::fabs(pos - startSec) < 0.02) {
+                DeleteTrackMediaItem(tr, existing);
+            }
+        }
+    }
+
+    MediaItem* item = AddMediaItemToTrack(tr);
+    if (!item) return false;
+
+    SetMediaItemInfo_Value(item, "D_POSITION", startSec);
+    SetMediaItemInfo_Value(item, "D_LENGTH", lenSec);
+
+    const auto col = theory::AnalyzeChordColor(spec.FormatLabel(false), keyRoot, isMinor);
+    SetMediaItemInfo_Value(item, "I_CUSTOMCOLOR", static_cast<double>(MakeReaperColor(theory::TierBadgeRgb(col.colorTier))));
+
+    std::string label = spec.FormatLabel(false);
+    std::string serialized = spec.Serialize();
+    GetSetMediaItemInfo_String(item, "P_NOTES", label.data(), true);
+    GetSetMediaItemInfo_String(item, kChordItemDataKey, serialized.data(), true);
+
+    if (UpdateItemInProject) UpdateItemInProject(item);
+    if (UpdateArrange) UpdateArrange();
+    if (advanceCursor && SetEditCurPos2) {
+        SetEditCurPos2(nullptr, endSec, true, false);
+    }
+
+    SelectReferenceChord(label, true);
+    g_lastBroadcastSig.clear();
+    g_lastPolledPos = -9999.0;
+    return true;
+}
+
+bool DetectSelectedMidiToChordTrack() {
+    if (!MIDIEditor_GetActive || !MIDIEditor_GetTake || !MIDI_CountEvts || !MIDI_GetNote || !MIDI_GetProjTimeFromPPQPos) {
+        return false;
+    }
+    HWND ed = MIDIEditor_GetActive();
+    if (!ed) return false;
+    MediaItem_Take* take = MIDIEditor_GetTake(ed);
+    if (!take) return false;
+
+    int noteCount = 0, ccCount = 0, textCount = 0;
+    MIDI_CountEvts(take, &noteCount, &ccCount, &textCount);
+    std::vector<int> pitches;
+    double minPpq = 1e18, maxPpq = -1.0;
+
+    for (int i = 0; i < noteCount; ++i) {
+        bool selected = false, muted = false;
+        double s = 0.0, e = 0.0;
+        int ch = 0, p = 0, v = 0;
+        if (MIDI_GetNote(take, i, &selected, &muted, &s, &e, &ch, &p, &v) && selected) {
+            pitches.push_back(p);
+            if (s < minPpq) minPpq = s;
+            if (e > maxPpq) maxPpq = e;
+        }
+    }
+
+    theory::ChordSpec detected;
+    if (!theory::DetectChordFromPitches(pitches, detected)) {
+        if (ShowMessageBox) {
+            ShowMessageBox("请在活动 MIDI 编辑器中选中至少 2 个组成和弦的音符。", "RMF 和弦识别", 0);
+        }
+        return false;
+    }
+
+    MediaTrack* tr = EnsureChordTrack(nullptr);
+    if (!tr || !AddMediaItemToTrack) return false;
+
+    const double startSec = MIDI_GetProjTimeFromPPQPos(take, minPpq);
+    const double endSec = MIDI_GetProjTimeFromPPQPos(take, maxPpq);
+    const double lenSec = (std::max)(0.1, endSec - startSec);
+
+    ScopedUndoBlock undo("RMF：识别选中 MIDI 音符并写入和弦轨");
+    MediaItem* item = AddMediaItemToTrack(tr);
+    if (!item) return false;
+    SetMediaItemInfo_Value(item, "D_POSITION", startSec);
+    SetMediaItemInfo_Value(item, "D_LENGTH", lenSec);
+
+    int keyRoot = 0;
+    bool isMinor = false;
+    {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        keyRoot = g_wb.keyRoot;
+        isMinor = g_wb.isMinor;
+    }
+    const std::string label = detected.FormatLabel(false);
+    const auto col = theory::AnalyzeChordColor(label, keyRoot, isMinor);
+    SetMediaItemInfo_Value(item, "I_CUSTOMCOLOR", static_cast<double>(MakeReaperColor(theory::TierBadgeRgb(col.colorTier))));
+
+    std::string mutLabel = label;
+    std::string serialized = detected.Serialize();
+    GetSetMediaItemInfo_String(item, "P_NOTES", mutLabel.data(), true);
+    GetSetMediaItemInfo_String(item, kChordItemDataKey, serialized.data(), true);
+
+    if (UpdateItemInProject) UpdateItemInProject(item);
+    if (UpdateArrange) UpdateArrange();
+    SelectReferenceChord(label, true);
+    g_lastBroadcastSig.clear();
+    g_lastPolledPos = -9999.0;
+    return true;
+}
+
+bool GenerateMidiFromChordTrackToSelectedTrack() {
+    MediaTrack* chordTr = FindChordTrack(nullptr);
+    if (!chordTr || !CountTrackMediaItems || !GetTrackMediaItem || !GetSelectedTrack || !CreateNewMIDIItemInProj) {
+        if (ShowMessageBox) {
+            ShowMessageBox("未找到 RMF Chord Track，请先创建和弦轨并添加和弦。", "RMF 和弦生成", 0);
+        }
+        return false;
+    }
+    MediaTrack* dstTr = GetSelectedTrack(nullptr, 0);
+    if (!dstTr || dstTr == chordTr) {
+        if (ShowMessageBox) {
+            ShowMessageBox("请先选中一条目标乐器/MIDI 轨道（非和弦轨本身）。", "RMF 和弦生成", 0);
+        }
+        return false;
+    }
+    const int itemCount = CountTrackMediaItems(chordTr);
+    if (itemCount <= 0) return false;
+
+    ScopedUndoBlock undo("RMF：从和弦轨生成和弦 MIDI");
+    int created = 0;
+    for (int i = 0; i < itemCount; ++i) {
+        MediaItem* src = GetTrackMediaItem(chordTr, i);
+        if (!src) continue;
+        theory::ChordSpec spec;
+        if (!ReadChordFromItem(src, spec)) continue;
+        const double pos = GetMediaItemInfo_Value(src, "D_POSITION");
+        const double len = GetMediaItemInfo_Value(src, "D_LENGTH");
+        if (len <= 0.02) continue;
+
+        MediaItem* midiItem = CreateNewMIDIItemInProj(dstTr, pos, pos + len, nullptr);
+        if (!midiItem) continue;
+        MediaItem_Take* take = GetActiveTake ? GetActiveTake(midiItem) : nullptr;
+        if (!take) continue;
+
+        const double startPpq = MIDI_GetPPQPosFromProjTime(take, pos);
+        const double endPpq = MIDI_GetPPQPosFromProjTime(take, pos + len - 0.01);
+        const auto notes = theory::BuildChordMidiNotes(spec, 4);
+        bool noSort = true;
+        for (int p : notes) {
+            MIDI_InsertNote(take, false, false, startPpq, endPpq, 0, p, 88, &noSort);
+        }
+        if (MIDI_Sort) MIDI_Sort(take);
+        ++created;
+    }
+    if (UpdateArrange) UpdateArrange();
+    return created > 0;
+}
+
+enum class VoicingOp { InvertUp = 0, InvertDown = 1, Drop2 = 2, AddBassOctave = 3 };
+
+void ApplyMidiVoicingOp(VoicingOp op) {
+    if (!MIDIEditor_GetActive || !MIDIEditor_GetTake || !MIDI_CountEvts || !MIDI_GetNote || !MIDI_SetNote) return;
+    HWND ed = MIDIEditor_GetActive();
+    if (!ed) return;
+    MediaItem_Take* take = MIDIEditor_GetTake(ed);
+    if (!take) return;
+
+    struct SelNote {
+        int idx = 0;
+        bool muted = false;
+        double s = 0.0, e = 0.0;
+        int ch = 0, p = 0, v = 96;
+    };
+    int noteCount = 0, ccCount = 0, textCount = 0;
+    MIDI_CountEvts(take, &noteCount, &ccCount, &textCount);
+    std::vector<SelNote> notes;
+    for (int i = 0; i < noteCount; ++i) {
+        bool selected = false, muted = false;
+        double s = 0.0, e = 0.0;
+        int ch = 0, p = 0, v = 0;
+        if (MIDI_GetNote(take, i, &selected, &muted, &s, &e, &ch, &p, &v) && selected) {
+            notes.push_back(SelNote{i, muted, s, e, ch, p, v});
+        }
+    }
+    if (notes.empty()) return;
+    std::sort(notes.begin(), notes.end(), [](const SelNote& a, const SelNote& b) { return a.p < b.p; });
+
+    bool selTrue = true;
+    const bool noSort = true;
+    if (op == VoicingOp::InvertUp) {
+        ScopedUndoBlock undo("RMF：和弦上转位");
+        auto& low = notes.front();
+        int np = std::clamp(low.p + 12, 0, 127);
+        MIDI_SetNote(take, low.idx, &selTrue, &low.muted, &low.s, &low.e, &low.ch, &np, &low.v, &noSort);
+    } else if (op == VoicingOp::InvertDown) {
+        ScopedUndoBlock undo("RMF：和弦下转位");
+        auto& high = notes.back();
+        int np = std::clamp(high.p - 12, 0, 127);
+        MIDI_SetNote(take, high.idx, &selTrue, &high.muted, &high.s, &high.e, &high.ch, &np, &high.v, &noSort);
+    } else if (op == VoicingOp::Drop2 && notes.size() >= 3) {
+        ScopedUndoBlock undo("RMF：和弦 Drop-2 排列");
+        auto& secondHigh = notes[notes.size() - 2];
+        int np = std::clamp(secondHigh.p - 12, 0, 127);
+        MIDI_SetNote(take, secondHigh.idx, &selTrue, &secondHigh.muted, &secondHigh.s, &secondHigh.e,
+                     &secondHigh.ch, &np, &secondHigh.v, &noSort);
+    } else if (op == VoicingOp::AddBassOctave && MIDI_InsertNote) {
+        ScopedUndoBlock undo("RMF：和弦低音八度加倍");
+        const auto& low = notes.front();
+        const int bassPitch = low.p - 12;
+        if (bassPitch >= 12) {
+            MIDI_InsertNote(take, true, low.muted, low.s, low.e, low.ch, bassPitch,
+                            (std::max)(40, low.v - 8), &noSort);
+        }
+    }
+    if (MIDI_Sort) MIDI_Sort(take);
+    if (UpdateArrange) UpdateArrange();
+}
+
+// 极低开销轮询：停播且光标未变化时 0 轨道遍历、0 Item 读取
+void PollActiveChordAndBroadcast() {
+    if (!g_ctEnabled.load(std::memory_order_acquire)) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now - g_lastPollTick < 100) return;
+    g_lastPollTick = now;
+
+    const int playState = GetPlayStateEx ? GetPlayStateEx(nullptr) : 0;
+    const bool playing = (playState & 1) != 0;
+    const double curPos = (playing && GetPlayPositionEx)
+                              ? GetPlayPositionEx(nullptr)
+                              : (GetCursorPositionEx ? GetCursorPositionEx(nullptr) : 0.0);
+
+    if (!playing && playState == g_lastPlayState && std::fabs(curPos - g_lastPolledPos) < 1e-6) {
+        return; // 静止且光标未动，直接退出
+    }
+    g_lastPlayState = playState;
+    g_lastPolledPos = curPos;
+
+    // 每 1.5s 验证一次缓存轨道指针，避免每帧扫描全部轨道名
+    if (!g_cachedChordTrack || now - g_lastTrackLookupTick >= 1500) {
+        g_cachedChordTrack = FindChordTrack(nullptr);
+        g_lastTrackLookupTick = now;
+    }
+
+    bool found = false;
+    theory::ChordSpec activeSpec;
+    if (g_cachedChordTrack && CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value) {
+        const int n = CountTrackMediaItems(g_cachedChordTrack);
+        for (int i = 0; i < n; ++i) {
+            MediaItem* item = GetTrackMediaItem(g_cachedChordTrack, i);
+            if (!item) continue;
+            const double pos = GetMediaItemInfo_Value(item, "D_POSITION");
+            const double len = GetMediaItemInfo_Value(item, "D_LENGTH");
+            if (curPos >= pos - 0.001 && curPos < pos + len) {
+                if (ReadChordFromItem(item, activeSpec)) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::string sig = found ? activeSpec.Serialize() : "NONE";
+    if (sig == g_lastBroadcastSig) return;
+    g_lastBroadcastSig = sig;
+
+    if (found) {
+        const std::string label = activeSpec.FormatLabel(false);
+        theory::ParsedChord pcInfo;
+        const uint16_t chordMask = theory::ParseChordSymbol(label, pcInfo) ? pcInfo.mask : 0;
+        EventBus::Publish("chord_track.active_chord_changed", {
+            {"has_chord", "1"},
+            {"root", std::to_string(activeSpec.root)},
+            {"quality", activeSpec.quality},
+            {"bass", std::to_string(activeSpec.bass)},
+            {"scale_id", activeSpec.suggestedScaleId},
+            {"label", label},
+            {"chord_mask", std::to_string(chordMask)},
+        });
+        SelectReferenceChord(label, false);
+    } else {
+        EventBus::Publish("chord_track.active_chord_changed", {{"has_chord", "0"}, {"chord_mask", "0"}});
+    }
+}
+
+// ============================================================================
+// 纯 GDI+ 矢量自适应 5 标签和弦助手（支持任意缩放/最大化 + 按标签懒计算 + 缓存字体）
+// ============================================================================
+void PaintWorkbench(HWND hwnd, HDC hdc) {
+    RECT rc = {};
+    GetClientRect(hwnd, &rc);
+    const int clientW = rc.right - rc.left;
+    const int clientH = rc.bottom - rc.top;
+    if (clientW <= 0 || clientH <= 0) return;
+
+    if (!g_canvas.EnsureSurface(hdc, clientW, clientH)) return;
+    g_canvas.EnsureFonts();
+
+    WorkbenchState st;
+    int hoverIdx = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        EnsureActiveTabDataLocked();
+        st = g_wb;
+        hoverIdx = g_hoverZoneIdx;
+    }
+
+    std::vector<HitZone> zones;
+    auto pushZone = [&](HitKind kind, int param, const std::string& text, float x, float y, float bw, float bh) -> int {
+        const int idx = static_cast<int>(zones.size());
+        zones.push_back(HitZone{kind, param, text, Gdiplus::RectF(x, y, bw, bh)});
+        return idx;
+    };
+
+    const float scaleX = static_cast<float>(clientW) / kBaseW;
+    const float scaleY = static_cast<float>(clientH) / kBaseH;
+
+    Gdiplus::Graphics g(g_canvas.memDc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+    g.ScaleTransform(scaleX, scaleY);
+
+    Gdiplus::SolidBrush bgBr(Gdiplus::Color(255, 25, 28, 34));
+    g.FillRectangle(&bgBr, 0.0f, 0.0f, kBaseW, kBaseH);
+
+    Gdiplus::StringFormat sfCenter;
+    sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
+    sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    Gdiplus::StringFormat sfLeft;
+    sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
+    sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    Gdiplus::StringFormat sfRight;
+    sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
+    sfRight.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+    auto drawPill = [&](HitKind kind, int param, const std::string& payload,
+                        float x, float y, float bw, float bh,
+                        const std::wstring& label, bool active,
+                        uint32_t accentRgb = 0x4494F0) {
+        const int idx = pushZone(kind, param, payload, x, y, bw, bh);
+        const bool hovered = (idx == hoverIdx);
+        Gdiplus::RectF rf(x, y, bw, bh);
+        Gdiplus::GraphicsPath p;
+        AddRoundedRect(p, rf, 4.5f);
+
+        Gdiplus::Color fill = active
+                                  ? RgbToGdip(accentRgb, 235)
+                                  : (hovered ? Gdiplus::Color(255, 52, 59, 72) : Gdiplus::Color(255, 36, 41, 50));
+        Gdiplus::Color border = active
+                                    ? RgbToGdip(accentRgb, 255)
+                                    : (hovered ? Gdiplus::Color(255, 92, 148, 224) : Gdiplus::Color(255, 54, 61, 74));
+        Gdiplus::Color txt = active ? Gdiplus::Color(255, 250, 252, 255) : Gdiplus::Color(255, 216, 224, 234);
+
+        Gdiplus::SolidBrush fb(fill);
+        Gdiplus::Pen bp(border, 1.0f);
+        Gdiplus::SolidBrush tb(txt);
+        g.FillPath(&fb, &p);
+        g.DrawPath(&bp, &p);
+        g.DrawString(label.c_str(), -1, active ? g_canvas.fontMdB.get() : g_canvas.fontMd.get(), rf, &sfCenter, &tb);
+    };
+
+    // --- 顶部导航栏 ---
+    Gdiplus::SolidBrush topBarBr(Gdiplus::Color(255, 20, 23, 28));
+    g.FillRectangle(&topBarBr, 0.0f, 0.0f, kBaseW, 44.0f);
+    Gdiplus::Pen divPen(Gdiplus::Color(255, 46, 52, 64), 1.0f);
+    g.DrawLine(&divPen, 0.0f, 44.0f, kBaseW, 44.0f);
+
+    static constexpr const wchar_t* kTabNames[5] = {L"编辑", L"列表 (24)", L"邻近雷达", L"五度圈", L"色彩和声"};
+    float tx = 14.0f;
+    for (int t = 0; t < 5; ++t) {
+        const float tw = (t == 1 || t == 2 || t == 4) ? 80.0f : 64.0f;
+        drawPill(HitKind::Tab, t, "", tx, 9.0f, tw, 26.0f, kTabNames[t], st.activeTab == t);
+        tx += tw + 6.0f;
+    }
+
+    static constexpr const wchar_t* kDurLabels[4] = {L"1/2小节", L"1小节", L"2小节", L"4小节"};
+    drawPill(HitKind::DurCycle, 0, "", 448.0f, 9.0f, 68.0f, 26.0f, kDurLabels[std::clamp(st.durIndex, 0, 3)], false);
+    drawPill(HitKind::BtnCreateTrack, 0, "", 522.0f, 9.0f, 72.0f, 26.0f, L"+和弦轨", false);
+    drawPill(HitKind::BtnDetectMidi, 0, "", 600.0f, 9.0f, 72.0f, 26.0f, L"识MIDI", false);
+    drawPill(HitKind::BtnGenMidi, 0, "", 678.0f, 9.0f, 68.0f, 26.0f, L"生MIDI", false);
+
+    // --- 上下文信息卡 ---
+    {
+        Gdiplus::RectF card(14.0f, 52.0f, kBaseW - 28.0f, 52.0f);
+        Gdiplus::GraphicsPath cp;
+        AddRoundedRect(cp, card, 6.0f);
+        Gdiplus::SolidBrush cardBr(Gdiplus::Color(255, 32, 36, 44));
+        g.FillPath(&cardBr, &cp);
+        g.DrawPath(&divPen, &cp);
+
+        Gdiplus::SolidBrush tierBr(RgbToGdip(theory::TierAccentRgb(st.colorInfo.colorTier)));
+        g.FillRectangle(&tierBr, 16.0f, 58.0f, 4.0f, 40.0f);
+
+        std::wstring chordW = ReaperBridge::Utf8ToWide(st.currentChord.clean);
+        Gdiplus::SolidBrush whiteBr(Gdiplus::Color(255, 242, 246, 252));
+        Gdiplus::SolidBrush subBr(Gdiplus::Color(255, 162, 174, 192));
+        g.DrawString(chordW.c_str(), -1, g_canvas.fontXlB.get(), Gdiplus::RectF(28.0f, 54.0f, 130.0f, 28.0f), &sfLeft, &whiteBr);
+
+        std::string notesLine = theory::MaskToNoteList(st.currentChord.mask, theory::PreferFlatsForKey(st.keyRoot, st.isMinor));
+        std::wstring notesW = ReaperBridge::Utf8ToWide(notesLine + "  ·  " + st.colorInfo.moodZh);
+        g.DrawString(notesW.c_str(), -1, g_canvas.fontSm.get(), Gdiplus::RectF(28.0f, 82.0f, 250.0f, 18.0f), &sfLeft, &subBr);
+
+        char metricBuf[128];
+        std::snprintf(metricBuf, sizeof(metricBuf), "谐和 %d  张力 %d  温度 %+d  纯五跨度 %d",
+                      st.colorInfo.consonance, st.colorInfo.tension, st.colorInfo.temperature, st.colorInfo.fifthSpan);
+        std::wstring metricW = ReaperBridge::Utf8ToWide(metricBuf);
+        g.DrawString(metricW.c_str(), -1, g_canvas.fontSm.get(), Gdiplus::RectF(158.0f, 58.0f, 250.0f, 20.0f), &sfLeft, &subBr);
+
+        g.DrawString(L"推算调式（点击一键锁定钢琴卷帘）:", -1, g_canvas.fontSm.get(), Gdiplus::RectF(418.0f, 54.0f, 320.0f, 16.0f), &sfLeft, &subBr);
+        float sx = 418.0f;
+        for (size_t i = 0; i < st.inferredScales.size() && i < 3; ++i) {
+            const auto& sc = st.inferredScales[i];
+            std::wstring slabel = ReaperBridge::Utf8ToWide(sc.label);
+            drawPill(HitKind::InferredScale, static_cast<int>(i), sc.scaleId, sx, 74.0f, 104.0f, 24.0f, slabel, false);
+            sx += 108.0f;
+        }
+    }
+
+    // --- 主画布区域 ---
+    if (st.activeTab == 0) {
+        Gdiplus::SolidBrush lblBr(Gdiplus::Color(255, 174, 186, 204));
+        g.DrawString(L"根音 (Root):", -1, g_canvas.fontMdB.get(), Gdiplus::RectF(16.0f, 118.0f, 140.0f, 20.0f), &sfLeft, &lblBr);
+        for (int pc = 0; pc < 12; ++pc) {
+            drawPill(HitKind::EditRoot, pc, "", 16.0f + pc * 61.0f, 142.0f, 56.0f, 28.0f,
+                     ReaperBridge::Utf8ToWide(theory::MusicalNoteName(pc)), st.editRoot == pc);
+        }
+
+        g.DrawString(L"和弦品质 (Quality):", -1, g_canvas.fontMdB.get(), Gdiplus::RectF(16.0f, 182.0f, 180.0f, 20.0f), &sfLeft, &lblBr);
+        const auto& quals = theory::AllChordQualities();
+        for (size_t i = 0; i < quals.size(); ++i) {
+            const int row = static_cast<int>(i) / 6;
+            const int col = static_cast<int>(i) % 6;
+            std::wstring qLbl = ReaperBridge::Utf8ToWide(quals[i].id);
+            drawPill(HitKind::EditQuality, static_cast<int>(i), quals[i].id,
+                     16.0f + col * 122.0f, 206.0f + row * 34.0f, 115.0f, 28.0f, qLbl, st.editQualIdx == static_cast<int>(i));
+        }
+
+        g.DrawString(L"转位低音 (Slash Bass):", -1, g_canvas.fontMdB.get(), Gdiplus::RectF(16.0f, 352.0f, 200.0f, 20.0f), &sfLeft, &lblBr);
+        drawPill(HitKind::EditBass, -1, "", 16.0f, 376.0f, 58.0f, 26.0f, L"原位", st.editBass < 0);
+        for (int pc = 0; pc < 12; ++pc) {
+            drawPill(HitKind::EditBass, pc, "", 80.0f + pc * 55.5f, 376.0f, 50.0f, 26.0f,
+                     L"/" + ReaperBridge::Utf8ToWide(theory::MusicalNoteName(pc)), st.editBass == pc);
+        }
+
+        drawPill(HitKind::EditInsert, 0, "", 16.0f, 430.0f, 186.0f, 38.0f, L"写入当前和弦到和弦轨", true, 0x3C8B4F);
+        drawPill(HitKind::VoicingOpBtn, 0, "", 218.0f, 430.0f, 124.0f, 38.0f, L"选中MIDI 上转位", false);
+        drawPill(HitKind::VoicingOpBtn, 1, "", 350.0f, 430.0f, 124.0f, 38.0f, L"选中MIDI 下转位", false);
+        drawPill(HitKind::VoicingOpBtn, 2, "", 482.0f, 430.0f, 124.0f, 38.0f, L"Drop-2 排列", false);
+        drawPill(HitKind::VoicingOpBtn, 3, "", 614.0f, 430.0f, 130.0f, 38.0f, L"低音八度加倍", false);
+    } else if (st.activeTab == 1) {
+        static constexpr const wchar_t* kListModes[4] = {L"终止式", L"共同音", L"流行爵士", L"色彩轨迹"};
+        for (int m = 0; m < 4; ++m) {
+            drawPill(HitKind::ListMode, m, "", 14.0f + m * 82.0f, 114.0f, 76.0f, 24.0f, kListModes[m], st.listMode == m);
+        }
+        drawPill(HitKind::ComplexityToggle, 0, "", 556.0f, 114.0f, 92.0f, 24.0f, st.complexity == 0 ? L"基础和弦" : L"爵士延伸", st.complexity == 1);
+        drawPill(HitKind::MinorToggle, 0, "", 654.0f, 114.0f, 92.0f, 24.0f, st.isMinor ? L"参考:小调" : L"参考:大调", st.isMinor);
+
+        Gdiplus::SolidBrush txtMain(Gdiplus::Color(255, 238, 242, 248));
+        Gdiplus::SolidBrush txtSub(Gdiplus::Color(255, 166, 176, 192));
+        for (size_t i = 0; i < st.listSlots.size() && i < 24; ++i) {
+            const auto& slot = st.listSlots[i];
+            const int col = static_cast<int>(i) / 12;
+            const int row = static_cast<int>(i) % 12;
+            const float rx = 14.0f + col * 370.0f;
+            const float ry = 146.0f + row * 29.0f;
+            const float rw = 362.0f;
+            const float rh = 25.0f;
+
+            const int zIdx = pushZone(HitKind::ChordCard, static_cast<int>(i), slot.chord, rx, ry, rw, rh);
+            const bool hov = (zIdx == hoverIdx);
+
+            Gdiplus::RectF rrf(rx, ry, rw, rh);
+            Gdiplus::GraphicsPath rp;
+            AddRoundedRect(rp, rrf, 4.0f);
+            Gdiplus::SolidBrush rbg(hov ? Gdiplus::Color(255, 48, 55, 68) : Gdiplus::Color(255, 31, 35, 43));
+            g.FillPath(&rbg, &rp);
+            if (hov) {
+                Gdiplus::Pen hp(Gdiplus::Color(255, 86, 152, 236), 1.0f);
+                g.DrawPath(&hp, &rp);
+            }
+
+            Gdiplus::RectF badgeRc(rx + 4.0f, ry + 3.0f, 68.0f, 19.0f);
+            Gdiplus::GraphicsPath bp;
+            AddRoundedRect(bp, badgeRc, 3.0f);
+            Gdiplus::SolidBrush bbg(RgbToGdip(theory::TierBadgeRgb(slot.tier)));
+            g.FillPath(&bbg, &bp);
+            std::wstring cw = ReaperBridge::Utf8ToWide(slot.chord);
+            g.DrawString(cw.c_str(), -1, g_canvas.fontMdB.get(), badgeRc, &sfCenter, &txtMain);
+
+            std::wstring fw = ReaperBridge::Utf8ToWide(slot.formula);
+            g.DrawString(fw.c_str(), -1, g_canvas.fontSm.get(), Gdiplus::RectF(rx + 78.0f, ry, 196.0f, rh), &sfLeft, &txtMain);
+
+            std::wstring rwTxt = ReaperBridge::Utf8ToWide(slot.role);
+            g.DrawString(rwTxt.c_str(), -1, g_canvas.fontSm.get(), Gdiplus::RectF(rx + 276.0f, ry, 82.0f, rh), &sfRight, &txtSub);
+        }
+    } else if (st.activeTab == 2) {
+        drawPill(HitKind::ProxModeToggle, 0, "", 14.0f, 114.0f, 98.0f, 24.0f, L"和声距离", st.proxMode == 0);
+        drawPill(HitKind::ProxModeToggle, 1, "", 118.0f, 114.0f, 98.0f, 24.0f, L"色彩极坐标", st.proxMode == 1);
+        drawPill(HitKind::ComplexityToggle, 0, "", 556.0f, 114.0f, 92.0f, 24.0f, st.complexity == 0 ? L"基础和弦" : L"爵士延伸", st.complexity == 1);
+        drawPill(HitKind::MinorToggle, 0, "", 654.0f, 114.0f, 92.0f, 24.0f, st.isMinor ? L"参考:小调" : L"参考:大调", st.isMinor);
+
+        Gdiplus::SolidBrush legTxt(Gdiplus::Color(255, 162, 174, 190));
+        g.DrawString(st.proxMode == 0 ? L"内→外：顺阶核心 / 七和弦 / 借用 / 高张离调" : L"内→外：低张→高张  |  左→右：清冷→炽暖",
+                     -1, g_canvas.fontSm.get(), Gdiplus::RectF(230.0f, 116.0f, 320.0f, 20.0f), &sfLeft, &legTxt);
+
+        const float cx = kBaseW * 0.5f;
+        const float cy = 474.0f;
+        constexpr float radii[4] = {94.0f, 160.0f, 226.0f, 294.0f};
+        constexpr int ringCounts[4] = {5, 6, 7, 8};
+
+        Gdiplus::Pen arcPen(Gdiplus::Color(255, 52, 60, 74), 1.2f);
+        for (int r = 0; r < 4; ++r) {
+            const float rad = radii[r];
+            g.DrawArc(&arcPen, cx - rad, cy - rad, rad * 2.0f, rad * 2.0f, 192.0f, 156.0f);
+        }
+
+        {
+            Gdiplus::RectF hubRc(cx - 50.0f, cy - 30.0f, 100.0f, 34.0f);
+            Gdiplus::GraphicsPath hp;
+            AddRoundedRect(hp, hubRc, 16.0f);
+            Gdiplus::SolidBrush hbg(Gdiplus::Color(255, 44, 108, 196));
+            Gdiplus::SolidBrush hw(Gdiplus::Color(255, 255, 255, 255));
+            g.FillPath(&hbg, &hp);
+            std::wstring cw = ReaperBridge::Utf8ToWide(st.currentChord.clean);
+            g.DrawString(cw.c_str(), -1, g_canvas.fontLgB.get(), hubRc, &sfCenter, &hw);
+        }
+
+        size_t nodeIdx = 0;
+        for (int rg = 0; rg < 4; ++rg) {
+            const int cnt = ringCounts[rg];
+            const float rad = radii[rg];
+            const double startDeg = 166.0 - rg * 2.0;
+            const double endDeg = 14.0 + rg * 2.0;
+            for (int k = 0; k < cnt && nodeIdx < st.proxNodes.size(); ++k, ++nodeIdx) {
+                const auto& nd = st.proxNodes[nodeIdx];
+                const double t = (cnt > 1) ? (static_cast<double>(k) / static_cast<double>(cnt - 1)) : 0.5;
+                const double deg = startDeg + (endDeg - startDeg) * t;
+                const double radAng = deg * kPi / 180.0;
+                const float nx = cx + rad * static_cast<float>(std::cos(radAng)) - 32.0f;
+                const float ny = cy - rad * static_cast<float>(std::sin(radAng)) - 13.0f;
+                const float nw = 64.0f;
+                const float nh = 26.0f;
+
+                const int zIdx = pushZone(HitKind::ChordCard, static_cast<int>(nodeIdx), nd.chord, nx, ny, nw, nh);
+                const bool hov = (zIdx == hoverIdx);
+
+                Gdiplus::RectF cr(nx, ny, nw, 21.0f);
+                Gdiplus::GraphicsPath cp;
+                AddRoundedRect(cp, cr, 4.0f);
+                Gdiplus::SolidBrush cbg(hov ? Gdiplus::Color(255, 58, 68, 84) : Gdiplus::Color(255, 36, 41, 50));
+                Gdiplus::Pen cpen(hov ? Gdiplus::Color(255, 88, 160, 248) : Gdiplus::Color(255, 62, 70, 84), 1.0f);
+                g.FillPath(&cbg, &cp);
+                g.DrawPath(&cpen, &cp);
+
+                Gdiplus::PointF tri[3] = {
+                    {nx + nw * 0.5f - 4.0f, ny + 21.0f},
+                    {nx + nw * 0.5f + 4.0f, ny + 21.0f},
+                    {nx + nw * 0.5f, ny + 26.0f},
+                };
+                Gdiplus::SolidBrush tbr(RgbToGdip(theory::TierAccentRgb(nd.tier)));
+                g.FillPolygon(&tbr, tri, 3);
+
+                Gdiplus::SolidBrush txtBr(Gdiplus::Color(255, 236, 242, 250));
+                std::wstring cw = ReaperBridge::Utf8ToWide(nd.chord);
+                g.DrawString(cw.c_str(), -1, g_canvas.fontMdB.get(), cr, &sfCenter, &txtBr);
+            }
+        }
+    } else if (st.activeTab == 3) {
+        static constexpr const wchar_t* kVoicingLabels[4] = {L"三和弦", L"七和弦", L"九和弦", L"挂留"};
+        for (int v = 0; v < 4; ++v) {
+            drawPill(HitKind::CofVoicing, v, "", 14.0f + v * 68.0f, 114.0f, 62.0f, 24.0f, kVoicingLabels[v], st.cofVoicing == v);
+        }
+        drawPill(HitKind::CofRotate, -1, "", 302.0f, 114.0f, 62.0f, 24.0f, L"↺ 左旋", false);
+        drawPill(HitKind::CofRotate, 1, "", 370.0f, 114.0f, 62.0f, 24.0f, L"↻ 右旋", false);
+        drawPill(HitKind::MinorToggle, 0, "", 654.0f, 114.0f, 92.0f, 24.0f, st.isMinor ? L"关系小调" : L"关系大调", st.isMinor);
+
+        Gdiplus::Pen wheelDiv(Gdiplus::Color(255, 25, 28, 34), 2.0f);
+        for (int i = 0; i < 12; ++i) {
+            const float startAng = -105.0f + i * 30.0f;
+            const bool isTopKey = (i == 0);
+            const bool isNeighbor = (i == 1 || i == 11);
+
+            {
+                Gdiplus::GraphicsPath wp;
+                wp.AddArc(kCofCx - kCofOuterR, kCofCy - kCofOuterR, kCofOuterR * 2.0f, kCofOuterR * 2.0f, startAng, 30.0f);
+                wp.AddArc(kCofCx - kCofMidR, kCofCy - kCofMidR, kCofMidR * 2.0f, kCofMidR * 2.0f, startAng + 30.0f, -30.0f);
+                wp.CloseFigure();
+
+                Gdiplus::Color col = isTopKey && !st.isMinor
+                                         ? Gdiplus::Color(255, 62, 134, 224)
+                                         : (isNeighbor ? Gdiplus::Color(255, 48, 66, 86) : Gdiplus::Color(255, 38, 43, 52));
+                Gdiplus::SolidBrush wb(col);
+                g.FillPath(&wb, &wp);
+                g.DrawPath(&wheelDiv, &wp);
+
+                const double midRad = (startAng + 15.0) * kPi / 180.0;
+                const float lx = kCofCx + (kCofOuterR + kCofMidR) * 0.5f * static_cast<float>(std::cos(midRad));
+                const float ly = kCofCy + (kCofOuterR + kCofMidR) * 0.5f * static_cast<float>(std::sin(midRad));
+                std::wstring txt = ReaperBridge::Utf8ToWide(st.cofData.majChords[static_cast<size_t>(i)]);
+                Gdiplus::SolidBrush tb(Gdiplus::Color(255, 240, 245, 252));
+                g.DrawString(txt.c_str(), -1, isTopKey ? g_canvas.fontMdB.get() : g_canvas.fontMd.get(),
+                             Gdiplus::RectF(lx - 26.0f, ly - 10.0f, 52.0f, 20.0f), &sfCenter, &tb);
+            }
+
+            {
+                Gdiplus::GraphicsPath ip;
+                ip.AddArc(kCofCx - kCofMidR, kCofCy - kCofMidR, kCofMidR * 2.0f, kCofMidR * 2.0f, startAng, 30.0f);
+                ip.AddArc(kCofCx - kCofInnerR, kCofCy - kCofInnerR, kCofInnerR * 2.0f, kCofInnerR * 2.0f, startAng + 30.0f, -30.0f);
+                ip.CloseFigure();
+
+                Gdiplus::Color col = isTopKey && st.isMinor
+                                         ? Gdiplus::Color(255, 62, 134, 224)
+                                         : (isNeighbor ? Gdiplus::Color(255, 42, 54, 70) : Gdiplus::Color(255, 31, 35, 44));
+                Gdiplus::SolidBrush ib(col);
+                g.FillPath(&ib, &ip);
+                g.DrawPath(&wheelDiv, &ip);
+
+                const double midRad = (startAng + 15.0) * kPi / 180.0;
+                const float lx = kCofCx + (kCofMidR + kCofInnerR) * 0.5f * static_cast<float>(std::cos(midRad));
+                const float ly = kCofCy + (kCofMidR + kCofInnerR) * 0.5f * static_cast<float>(std::sin(midRad));
+                std::wstring txt = ReaperBridge::Utf8ToWide(st.cofData.minChords[static_cast<size_t>(i)]);
+                Gdiplus::SolidBrush tb(Gdiplus::Color(255, 206, 218, 234));
+                g.DrawString(txt.c_str(), -1, g_canvas.fontSm.get(),
+                             Gdiplus::RectF(lx - 22.0f, ly - 9.0f, 44.0f, 18.0f), &sfCenter, &tb);
+            }
+        }
+
+        Gdiplus::SolidBrush hubBr(Gdiplus::Color(255, 22, 25, 31));
+        g.FillEllipse(&hubBr, kCofCx - kCofInnerR + 2.0f, kCofCy - kCofInnerR + 2.0f,
+                      (kCofInnerR - 2.0f) * 2.0f, (kCofInnerR - 2.0f) * 2.0f);
+        Gdiplus::SolidBrush hubTxt(Gdiplus::Color(255, 236, 204, 114));
+        std::wstring hubW = ReaperBridge::Utf8ToWide(st.cofData.hubText);
+        g.DrawString(hubW.c_str(), -1, g_canvas.fontMdB.get(),
+                     Gdiplus::RectF(kCofCx - 44.0f, kCofCy - 14.0f, 88.0f, 28.0f), &sfCenter, &hubTxt);
+
+        Gdiplus::SolidBrush titleBr(Gdiplus::Color(255, 230, 236, 245));
+        std::wstring titleW = ReaperBridge::Utf8ToWide(st.cofData.title);
+        g.DrawString(titleW.c_str(), -1, g_canvas.fontLgB.get(), Gdiplus::RectF(442.0f, 166.0f, 300.0f, 24.0f), &sfLeft, &titleBr);
+
+        for (int d = 0; d < 7; ++d) {
+            const float dx = 442.0f;
+            const float dy = 200.0f + d * 41.0f;
+            const float dw = 302.0f;
+            const float dh = 34.0f;
+            const std::string& chStr = st.cofData.diaChords[static_cast<size_t>(d)];
+            const int zIdx = pushZone(HitKind::ChordCard, 100 + d, chStr, dx, dy, dw, dh);
+            const bool hov = (zIdx == hoverIdx);
+
+            Gdiplus::RectF dr(dx, dy, dw, dh);
+            Gdiplus::GraphicsPath dp;
+            AddRoundedRect(dp, dr, 5.0f);
+            Gdiplus::SolidBrush dbg(hov ? Gdiplus::Color(255, 50, 58, 72) : Gdiplus::Color(255, 33, 38, 47));
+            Gdiplus::Pen dpen(hov ? Gdiplus::Color(255, 86, 152, 236) : Gdiplus::Color(255, 50, 58, 72), 1.0f);
+            g.FillPath(&dbg, &dp);
+            g.DrawPath(&dpen, &dp);
+
+            const int tier = (d == 0 || d == 5) ? 0 : ((d == 3 || d == 1) ? 1 : ((d == 4) ? 3 : 2));
+            Gdiplus::SolidBrush barBr(RgbToGdip(theory::TierAccentRgb(tier)));
+            g.FillRectangle(&barBr, dx + 2.0f, dy + 5.0f, 4.0f, dh - 10.0f);
+
+            Gdiplus::SolidBrush degBr(Gdiplus::Color(255, 162, 174, 194));
+            std::wstring dwTxt = ReaperBridge::Utf8ToWide(st.cofData.diaDegrees[static_cast<size_t>(d)]);
+            g.DrawString(dwTxt.c_str(), -1, g_canvas.fontMdB.get(), Gdiplus::RectF(dx + 14.0f, dy, 46.0f, dh), &sfLeft, &degBr);
+
+            Gdiplus::SolidBrush chBr(Gdiplus::Color(255, 240, 245, 252));
+            std::wstring cwTxt = ReaperBridge::Utf8ToWide(chStr);
+            g.DrawString(cwTxt.c_str(), -1, g_canvas.fontLgB.get(), Gdiplus::RectF(dx + 66.0f, dy, 218.0f, dh), &sfLeft, &chBr);
+        }
+    } else {
+        Gdiplus::SolidBrush lblBr(Gdiplus::Color(255, 170, 182, 200));
+
+        auto drawMeter = [&](float mx, const wchar_t* name, int val, int minV, int maxV, uint32_t fillRgb, bool bipolar) {
+            std::wstring hdr = std::wstring(name) + L" " + std::to_wstring(val);
+            g.DrawString(hdr.c_str(), -1, g_canvas.fontSm.get(), Gdiplus::RectF(mx, 114.0f, 224.0f, 16.0f), &sfLeft, &lblBr);
+            Gdiplus::RectF track(mx, 134.0f, 224.0f, 9.0f);
+            Gdiplus::GraphicsPath tp;
+            AddRoundedRect(tp, track, 4.0f);
+            Gdiplus::SolidBrush tbg(Gdiplus::Color(255, 20, 23, 29));
+            g.FillPath(&tbg, &tp);
+
+            if (!bipolar) {
+                const float ratio = std::clamp(static_cast<float>(val - minV) / static_cast<float>(maxV - minV), 0.04f, 1.0f);
+                Gdiplus::RectF fill(track.X, track.Y, track.Width * ratio, track.Height);
+                Gdiplus::GraphicsPath fp;
+                AddRoundedRect(fp, fill, 4.0f);
+                Gdiplus::SolidBrush fb(RgbToGdip(fillRgb));
+                g.FillPath(&fb, &fp);
+            } else {
+                const float midX = track.X + track.Width * 0.5f;
+                const float halfW = track.Width * 0.5f;
+                Gdiplus::SolidBrush coolBg(Gdiplus::Color(55, 74, 152, 232));
+                Gdiplus::SolidBrush warmBg(Gdiplus::Color(55, 235, 132, 58));
+                g.FillRectangle(&coolBg, track.X, track.Y, halfW, track.Height);
+                g.FillRectangle(&warmBg, midX, track.Y, halfW, track.Height);
+
+                const float ratio = std::clamp(static_cast<float>(val) / 100.0f, -1.0f, 1.0f);
+                if (ratio >= 0.0f) {
+                    Gdiplus::SolidBrush wb(Gdiplus::Color(255, 235, 132, 58));
+                    g.FillRectangle(&wb, midX, track.Y, halfW * ratio, track.Height);
+                } else {
+                    Gdiplus::SolidBrush cb(Gdiplus::Color(255, 74, 152, 232));
+                    const float fw = halfW * (-ratio);
+                    g.FillRectangle(&cb, midX - fw, track.Y, fw, track.Height);
+                }
+                const float thumbX = midX + halfW * ratio;
+                Gdiplus::SolidBrush thumbBr(Gdiplus::Color(255, 245, 248, 252));
+                g.FillRectangle(&thumbBr, thumbX - 2.0f, track.Y - 1.0f, 4.0f, track.Height + 2.0f);
+            }
+        };
+
+        drawMeter(16.0f, L"静态谐和度 r", st.colorInfo.consonance, 0, 100, 0xC48C44, false);
+        drawMeter(268.0f, L"空间张力 T", st.colorInfo.tension, 0, 100,
+                  st.colorInfo.tension >= 66 ? 0xEA5E5E : (st.colorInfo.tension >= 42 ? 0xE2C64A : 0x48BC64), false);
+        drawMeter(520.0f, L"色彩温度 W (冷↔暖)", st.colorInfo.temperature, -100, 100, 0xEB843A, true);
+
+        static constexpr const wchar_t* kColorModes[4] = {L"↗ 明朗", L"↘ 深邃", L"↑ 增张", L"↓ 释放"};
+        static constexpr uint32_t kColorModeAccents[4] = {0xD48A34, 0x3E7BB8, 0xC45454, 0x3C8B4F};
+        for (int m = 0; m < 4; ++m) {
+            drawPill(HitKind::ColorMode, m, "", 16.0f + m * 88.0f, 156.0f, 82.0f, 26.0f, kColorModes[m], st.colorMode == m, kColorModeAccents[m]);
+        }
+        drawPill(HitKind::ComplexityToggle, 0, "", 556.0f, 156.0f, 92.0f, 26.0f, st.complexity == 0 ? L"基础和弦" : L"爵士延伸", st.complexity == 1);
+        drawPill(HitKind::MinorToggle, 0, "", 654.0f, 156.0f, 92.0f, 26.0f, st.isMinor ? L"参考:小调" : L"参考:大调", st.isMinor);
+
+        for (size_t i = 0; i < st.colorSlots.size() && i < 12; ++i) {
+            const auto& slot = st.colorSlots[i];
+            const int row = static_cast<int>(i) / 4;
+            const int col = static_cast<int>(i) % 4;
+            const float cx = 16.0f + col * 184.0f;
+            const float cy = 196.0f + row * 98.0f;
+            const float cw = 176.0f;
+            const float ch = 88.0f;
+
+            const int zIdx = pushZone(HitKind::ChordCard, static_cast<int>(i), slot.chord, cx, cy, cw, ch);
+            const bool hov = (zIdx == hoverIdx);
+
+            Gdiplus::RectF cr(cx, cy, cw, ch);
+            Gdiplus::GraphicsPath cp;
+            AddRoundedRect(cp, cr, 6.0f);
+            Gdiplus::SolidBrush cbg(hov ? Gdiplus::Color(255, 48, 56, 70) : Gdiplus::Color(255, 33, 38, 47));
+            Gdiplus::Pen cpen(hov ? Gdiplus::Color(255, 86, 156, 244) : Gdiplus::Color(255, 52, 60, 74), 1.0f);
+            g.FillPath(&cbg, &cp);
+            g.DrawPath(&cpen, &cp);
+
+            Gdiplus::SolidBrush barBr(RgbToGdip(theory::TierAccentRgb(slot.tier)));
+            g.FillRectangle(&barBr, cx + 10.0f, cy + 6.0f, cw - 20.0f, 3.5f);
+
+            Gdiplus::SolidBrush chTxt(Gdiplus::Color(255, 244, 248, 254));
+            std::wstring cwStr = ReaperBridge::Utf8ToWide(slot.chord);
+            g.DrawString(cwStr.c_str(), -1, g_canvas.fontLgB.get(), Gdiplus::RectF(cx + 10.0f, cy + 16.0f, cw - 20.0f, 26.0f), &sfCenter, &chTxt);
+
+            Gdiplus::SolidBrush roleTxt(Gdiplus::Color(255, 178, 190, 208));
+            std::wstring rwStr = ReaperBridge::Utf8ToWide(slot.role);
+            g.DrawString(rwStr.c_str(), -1, g_canvas.fontSm.get(), Gdiplus::RectF(cx + 8.0f, cy + 44.0f, cw - 16.0f, 18.0f), &sfCenter, &roleTxt);
+
+            char deltaBuf[48];
+            std::snprintf(deltaBuf, sizeof(deltaBuf), "Δ温 %+d   Δ张 %+d", slot.deltaTemp, slot.deltaTension);
+            std::wstring dwStr = ReaperBridge::Utf8ToWide(deltaBuf);
+            Gdiplus::SolidBrush subTxt(Gdiplus::Color(255, 134, 148, 168));
+            g.DrawString(dwStr.c_str(), -1, g_canvas.fontSm.get(), Gdiplus::RectF(cx + 8.0f, cy + 64.0f, cw - 16.0f, 16.0f), &sfCenter, &subTxt);
+        }
+    }
+
+    // --- 底部提示栏 ---
+    g.DrawLine(&divPen, 14.0f, 504.0f, kBaseW - 14.0f, 504.0f);
+    Gdiplus::SolidBrush footBr(Gdiplus::Color(255, 140, 152, 172));
+    g.DrawString(L"左键点击和弦 → 写入 RMF Chord Track 并推进光标（单步 Undo）   |   右键点击 → 仅设为参考中心   |   支持拖拽边缘缩放与最大化",
+                 -1, g_canvas.fontSm.get(), Gdiplus::RectF(14.0f, 509.0f, kBaseW - 28.0f, 22.0f), &sfLeft, &footBr);
+
+    {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        g_hitZones = std::move(zones);
+    }
+
+    BitBlt(hdc, 0, 0, clientW, clientH, g_canvas.memDc, 0, 0, SRCCOPY);
+}
+
+Gdiplus::PointF ClientToLogical(HWND hwnd, POINT pt) {
+    RECT rc = {};
+    GetClientRect(hwnd, &rc);
+    const float w = static_cast<float>((std::max)(1L, rc.right - rc.left));
+    const float h = static_cast<float>((std::max)(1L, rc.bottom - rc.top));
+    return Gdiplus::PointF(static_cast<float>(pt.x) * (kBaseW / w),
+                           static_cast<float>(pt.y) * (kBaseH / h));
+}
+
+bool HitTestCofWheelLogical(Gdiplus::PointF lpt, bool& outIsMinorRing, int& outSectorIdx) {
+    const double dx = static_cast<double>(lpt.X) - kCofCx;
+    const double dy = static_cast<double>(lpt.Y) - kCofCy;
+    const double r = std::hypot(dx, dy);
+    if (r < kCofInnerR || r > kCofOuterR) return false;
+
+    double deg = std::atan2(dy, dx) * 180.0 / kPi;
+    double shifted = std::fmod(deg + 105.0 + 360.0, 360.0);
+    outSectorIdx = static_cast<int>(shifted / 30.0) % 12;
+    outIsMinorRing = (r < kCofMidR);
+    return true;
+}
+
+void HandleWorkbenchClick(HWND hwnd, POINT pt, bool rightClick) {
+    const Gdiplus::PointF lpt = ClientToLogical(hwnd, pt);
+
+    int activeTab = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        activeTab = g_wb.activeTab;
+    }
+
+    if (activeTab == 3) {
+        bool isMinRing = false;
+        int sectorIdx = 0;
+        if (HitTestCofWheelLogical(lpt, isMinRing, sectorIdx)) {
+            std::string chordSym;
+            {
+                std::lock_guard<std::mutex> lock(g_ctMutex);
+                chordSym = isMinRing
+                               ? g_wb.cofData.minChords[static_cast<size_t>(sectorIdx)]
+                               : g_wb.cofData.majChords[static_cast<size_t>(sectorIdx)];
+            }
+            if (!chordSym.empty()) {
+                if (rightClick) SelectReferenceChord(chordSym, true);
+                else InsertChordSymbolAtCursor(chordSym, true);
+            }
+            return;
+        }
+    }
+
+    HitZone hit;
+    {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        for (const auto& z : g_hitZones) {
+            if (z.rc.Contains(lpt)) {
+                hit = z;
+                break;
+            }
+        }
+    }
+    if (hit.kind == HitKind::None) return;
+
+    switch (hit.kind) {
+    case HitKind::Tab: {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        g_wb.activeTab = hit.param;
+        break;
+    }
+    case HitKind::DurCycle: {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        g_wb.durIndex = (g_wb.durIndex + 1) % 4;
+        break;
+    }
+    case HitKind::BtnCreateTrack: EnsureChordTrack(nullptr); break;
+    case HitKind::BtnDetectMidi: DetectSelectedMidiToChordTrack(); break;
+    case HitKind::BtnGenMidi: GenerateMidiFromChordTrackToSelectedTrack(); break;
+    case HitKind::InferredScale: {
+        int r = 0;
+        std::string scId;
+        {
+            std::lock_guard<std::mutex> lock(g_ctMutex);
+            if (hit.param >= 0 && hit.param < static_cast<int>(g_wb.inferredScales.size())) {
+                r = g_wb.inferredScales[static_cast<size_t>(hit.param)].root;
+                scId = g_wb.inferredScales[static_cast<size_t>(hit.param)].scaleId;
+            }
+        }
+        if (!scId.empty()) {
+            EventBus::Publish("scale_assistant.lock_scale", {
+                {"root", std::to_string(r)},
+                {"scale_id", scId},
+            });
+        }
+        break;
+    }
+    case HitKind::ChordCard:
+        if (rightClick) SelectReferenceChord(hit.text, true);
+        else InsertChordSymbolAtCursor(hit.text, true);
+        break;
+    case HitKind::EditRoot: { std::lock_guard<std::mutex> lock(g_ctMutex); g_wb.editRoot = hit.param; break; }
+    case HitKind::EditQuality: { std::lock_guard<std::mutex> lock(g_ctMutex); g_wb.editQualIdx = hit.param; break; }
+    case HitKind::EditBass: { std::lock_guard<std::mutex> lock(g_ctMutex); g_wb.editBass = hit.param; break; }
+    case HitKind::EditInsert: {
+        theory::ChordSpec spec;
+        {
+            std::lock_guard<std::mutex> lock(g_ctMutex);
+            spec.root = g_wb.editRoot;
+            const auto& quals = theory::AllChordQualities();
+            if (g_wb.editQualIdx >= 0 && g_wb.editQualIdx < static_cast<int>(quals.size())) {
+                spec.quality = quals[static_cast<size_t>(g_wb.editQualIdx)].id;
+            }
+            spec.bass = g_wb.editBass;
+        }
+        InsertChordSymbolAtCursor(spec.FormatLabel(false), true);
+        break;
+    }
+    case HitKind::VoicingOpBtn: ApplyMidiVoicingOp(static_cast<VoicingOp>(hit.param)); break;
+    case HitKind::ListMode: {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        g_wb.listMode = hit.param;
+        g_wb.dirtyTab[1] = true;
+        break;
+    }
+    case HitKind::ComplexityToggle: {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        g_wb.complexity = (g_wb.complexity == 0) ? 1 : 0;
+        g_wb.dirtyTab[1] = g_wb.dirtyTab[2] = g_wb.dirtyTab[4] = true;
+        break;
+    }
+    case HitKind::MinorToggle: {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        g_wb.isMinor = !g_wb.isMinor;
+        MarkAllTabsDirtyLocked();
+        break;
+    }
+    case HitKind::ProxModeToggle: {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        g_wb.proxMode = hit.param;
+        g_wb.dirtyTab[2] = true;
+        break;
+    }
+    case HitKind::CofVoicing: {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        g_wb.cofVoicing = hit.param;
+        g_wb.dirtyTab[3] = true;
+        break;
+    }
+    case HitKind::CofRotate: {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        g_wb.cofCenter = ((g_wb.cofCenter + hit.param) % 12 + 12) % 12;
+        g_wb.dirtyTab[3] = true;
+        break;
+    }
+    case HitKind::ColorMode: {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        g_wb.colorMode = hit.param;
+        g_wb.dirtyTab[4] = true;
+        break;
+    }
+    default: break;
+    }
+
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+LRESULT CALLBACK ChordWorkbenchProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+        mmi->ptMinTrackSize.x = 760;
+        mmi->ptMinTrackSize.y = 540;
+        return 0;
+    }
+    case WM_SIZE:
+        if (wParam != SIZE_MINIMIZED) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_EXITSIZEMOVE: {
+        if (!IsZoomed(hwnd) && !IsIconic(hwnd)) {
+            RECT rc = {};
+            GetWindowRect(hwnd, &rc);
+            StateStore::SetInt("ct_wb_w", rc.right - rc.left, false);
+            StateStore::SetInt("ct_wb_h", rc.bottom - rc.top, true);
+        }
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps = {};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        PaintWorkbench(hwnd, hdc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        POINT pt = {static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+        const Gdiplus::PointF lpt = ClientToLogical(hwnd, pt);
+        int hit = -1;
+        {
+            std::lock_guard<std::mutex> lock(g_ctMutex);
+            for (size_t i = 0; i < g_hitZones.size(); ++i) {
+                if (g_hitZones[i].rc.Contains(lpt)) {
+                    hit = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (g_hoverZoneIdx != hit) {
+                g_hoverZoneIdx = hit;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
+        TRACKMOUSEEVENT tme = {};
+        tme.cbSize = sizeof(tme);
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = hwnd;
+        TrackMouseEvent(&tme);
+        return 0;
+    }
+    case WM_MOUSELEAVE: {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        if (g_hoverZoneIdx != -1) {
+            g_hoverZoneIdx = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        POINT pt = {static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+        HandleWorkbenchClick(hwnd, pt, false);
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        POINT pt = {static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+        HandleWorkbenchClick(hwnd, pt, true);
+        return 0;
+    }
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        g_canvas.ReleaseSurface();
+        g_wbHwnd = nullptr;
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void ShowChordWorkbench() {
+    if (g_wbHwnd && IsWindow(g_wbHwnd)) {
+        ShowWindow(g_wbHwnd, SW_SHOW);
+        SetForegroundWindow(g_wbHwnd);
+        InvalidateRect(g_wbHwnd, nullptr, FALSE);
+        return;
+    }
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = ChordWorkbenchProc;
+    wc.hInstance = ReaperBridge::SelfInstance();
+    wc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+    wc.lpszClassName = kChordWndClass;
+    RegisterClassExW(&wc);
+
+    HWND parent = ReaperBridge::MainHwnd();
+    HMONITOR mon = MonitorFromWindow(parent ? parent : GetDesktopWindow(), MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+    const int workW = mi.rcWork.right - mi.rcWork.left;
+    const int workH = mi.rcWork.bottom - mi.rcWork.top;
+
+    // 默认按屏幕工作区自适应给出舒展大尺寸（至少 980×690），并记忆用户调整后的尺寸
+    const int defW = std::clamp(static_cast<int>(workW * 0.56), 980, 1360);
+    const int defH = std::clamp(static_cast<int>(workH * 0.64), 690, 960);
+    const int winW = StateStore::GetInt("ct_wb_w", 760, workW, defW);
+    const int winH = StateStore::GetInt("ct_wb_h", 540, workH, defH);
+
+    const int x = mi.rcWork.left + (workW - winW) / 2;
+    const int y = mi.rcWork.top + (workH - winH) / 2;
+
+    g_wbHwnd = CreateWindowExW(
+        0,
+        kChordWndClass,
+        L"RMF 和弦助手 · 华萃康《色彩和声》工作台",
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        x, y, winW, winH,
+        parent,
+        nullptr,
+        ReaperBridge::SelfInstance(),
+        nullptr);
+
+    if (g_wbHwnd) {
+        BOOL dark = TRUE;
+        DwmSetWindowAttribute(g_wbHwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+        ShowWindow(g_wbHwnd, SW_SHOW);
+        UpdateWindow(g_wbHwnd);
+    }
+}
+
+class ChordTrackMod final : public IMod {
+public:
+    const char* Id() const noexcept override { return "chord-track"; }
+    const char* DisplayName() const noexcept override { return "原生和弦轨与 5 标签色彩和声助手"; }
+    int Priority() const noexcept override { return 30; }
+
+    ModActivationResult Activate(const ModContext& /*ctx*/) override {
+        ModActivationResult res;
+        int actions = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(g_ctMutex);
+            theory::ParseChordSymbol("Cmaj7", g_wb.currentChord);
+            MarkAllTabsDirtyLocked(); // 启动零计算，打开工作台时按需懒计算
+        }
+
+        auto regMain = [&](const std::string& id, const std::string& desc,
+                           std::function<void()> cb, const std::string& menu) {
+            if (ReaperBridge::RegisterAction(id, desc, std::move(cb), menu, "和弦轨与色彩和声", 0) > 0) {
+                ++actions;
+            }
+        };
+
+        auto regBoth = [&](const std::string& idMain, const std::string& idMidi,
+                           const std::string& desc, std::function<void()> cb, const std::string& menu) {
+            if (ReaperBridge::RegisterAction(idMain, desc, cb, menu, "和弦轨与色彩和声", 0) > 0) {
+                ++actions;
+            }
+            if (ReaperBridge::RegisterAction(idMidi, desc, cb, "", "", 32060) > 0) {
+                ++actions;
+            }
+        };
+
+        regMain("RMF_CT_OPEN_WORKBENCH", "RMF：打开 5 标签和弦助手与色彩和声工作台",
+                []() { ShowChordWorkbench(); }, "打开 5 标签和弦助手工作台...");
+
+        regMain("RMF_CT_CREATE_TRACK", "RMF：创建 / 定位受管和弦轨 (RMF Chord Track)",
+                []() { EnsureChordTrack(nullptr); }, "创建 / 定位和弦轨");
+
+        regBoth("RMF_CT_DETECT_MIDI", "RMF_CT_MIDI_DETECT",
+                "RMF：识别选中 MIDI 音符并写入和弦轨",
+                []() { DetectSelectedMidiToChordTrack(); }, "识别选中 MIDI 音符 → 写入和弦轨");
+
+        regMain("RMF_CT_GEN_MIDI", "RMF：从和弦轨生成和弦 MIDI 到选中轨",
+                []() { GenerateMidiFromChordTrackToSelectedTrack(); }, "从和弦轨生成和弦 MIDI 到选中轨");
+
+        regBoth("RMF_CT_INVERT_UP", "RMF_CT_MIDI_INVERT_UP",
+                "RMF：和声 - 选中和弦上转位",
+                []() { ApplyMidiVoicingOp(VoicingOp::InvertUp); }, "和声：选中和弦上转位");
+
+        regBoth("RMF_CT_INVERT_DOWN", "RMF_CT_MIDI_INVERT_DOWN",
+                "RMF：和声 - 选中和弦下转位",
+                []() { ApplyMidiVoicingOp(VoicingOp::InvertDown); }, "和声：选中和弦下转位");
+
+        regBoth("RMF_CT_DROP2", "RMF_CT_MIDI_DROP2",
+                "RMF：和声 - Drop-2 声部排列",
+                []() { ApplyMidiVoicingOp(VoicingOp::Drop2); }, "和声：Drop-2 声部排列");
+
+        regBoth("RMF_CT_BASS_OCT", "RMF_CT_MIDI_BASS_OCT",
+                "RMF：和声 - 低音八度加倍",
+                []() { ApplyMidiVoicingOp(VoicingOp::AddBassOctave); }, "和声：低音八度加倍");
+
+        scaleSyncToken_ = EventBus::Subscribe("scale_assistant.scale_changed", [](const EventPayload& ev) {
+            {
+                std::lock_guard<std::mutex> lock(g_ctMutex);
+                g_wb.keyRoot = std::clamp(ev.GetInt("root", 0), 0, 11);
+                const std::string scId = ev.GetString("scale_id", "major");
+                g_wb.isMinor = (scId.find("minor") != std::string::npos || scId == "dorian" || scId == "phrygian" || scId == "locrian");
+                MarkAllTabsDirtyLocked();
+            }
+            if (g_wbHwnd && IsWindow(g_wbHwnd)) {
+                InvalidateRect(g_wbHwnd, nullptr, FALSE);
+            }
+        });
+
+        openWbToken_ = EventBus::Subscribe("chord_track.open_workbench", [](const EventPayload&) {
+            ReaperBridge::PostUiTask([]() { ShowChordWorkbench(); });
+        });
+
+        timerToken_ = ReaperBridge::AddTimerCallback([]() {
+            PollActiveChordAndBroadcast();
+        });
+
+        SettingsUi::RegisterSection(SettingsSection{
+            Id(),
+            "原生和弦轨与 5 标签色彩和声助手",
+            "按需懒计算秒开 + 自由缩放最大化；含编辑 / 24行色块列表 / 4层同心弧雷达 / 360°双环五度圈 / 华萃康《色彩和声》工作台。",
+            []() { ShowChordWorkbench(); },
+            "打开 5 标签和弦助手",
+        });
+
+        res.status = ModHealthStatus::Active;
+        res.installedHooks = 0;
+        res.registeredActions = actions;
+        res.detail = "Lazy-eval resizable 5-Tab GDI+ Chord Assistant active";
+        return res;
+    }
+
+    void OnStateChanged(const StateSnapshot& state) override {
+        g_ctEnabled.store(IsEnabledInState(state), std::memory_order_release);
+    }
+
+    void Shutdown(bool /*isProcessTerminating*/) override {
+        if (timerToken_) {
+            ReaperBridge::RemoveTimerCallback(timerToken_);
+            timerToken_ = 0;
+        }
+        if (scaleSyncToken_) {
+            EventBus::Unsubscribe(scaleSyncToken_);
+            scaleSyncToken_ = 0;
+        }
+        if (openWbToken_) {
+            EventBus::Unsubscribe(openWbToken_);
+            openWbToken_ = 0;
+        }
+        if (g_wbHwnd && IsWindow(g_wbHwnd)) {
+            DestroyWindow(g_wbHwnd);
+            g_wbHwnd = nullptr;
+        }
+        g_canvas.ReleaseAll();
+        g_cachedChordTrack = nullptr;
+    }
+
+private:
+    uint64_t timerToken_ = 0;
+    EventBus::Token scaleSyncToken_ = 0;
+    EventBus::Token openWbToken_ = 0;
+};
+
+} // namespace
+} // namespace rmf::mods
+
+RMF_REGISTER_MOD(rmf::mods::ChordTrackMod)
