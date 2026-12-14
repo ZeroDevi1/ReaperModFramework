@@ -6,14 +6,20 @@
 
 #define REAPERAPI_WANT_AddExtensionsMainMenu
 #define REAPERAPI_WANT_AddMediaItemToTrack
+#define REAPERAPI_WANT_AddProjectMarker2
+#define REAPERAPI_WANT_AddTakeToMediaItem
 #define REAPERAPI_WANT_ColorToNative
 #define REAPERAPI_WANT_CountEnvelopePoints
+#define REAPERAPI_WANT_CountProjectMarkers
+#define REAPERAPI_WANT_CountTempoTimeSigMarkers
 #define REAPERAPI_WANT_CountTrackEnvelopes
 #define REAPERAPI_WANT_CountTrackMediaItems
 #define REAPERAPI_WANT_CountTracks
 #define REAPERAPI_WANT_CreateNewMIDIItemInProj
 #define REAPERAPI_WANT_DeleteEnvelopePointEx
 #define REAPERAPI_WANT_DeleteEnvelopePointRange
+#define REAPERAPI_WANT_DeleteProjectMarkerByIndex
+#define REAPERAPI_WANT_DeleteTempoTimeSigMarker
 #define REAPERAPI_WANT_DeleteTrackMediaItem
 #define REAPERAPI_WANT_EnumProjectMarkers3
 #define REAPERAPI_WANT_EnumProjects
@@ -48,6 +54,7 @@
 #define REAPERAPI_WANT_GetSetEnvelopeInfo_String
 #define REAPERAPI_WANT_GetSet_ArrangeView2
 #define REAPERAPI_WANT_GetSetMediaItemInfo_String
+#define REAPERAPI_WANT_GetSetMediaItemTakeInfo_String
 #define REAPERAPI_WANT_GetSetMediaTrackInfo_String
 #define REAPERAPI_WANT_GetSetProjectGrid
 #define REAPERAPI_WANT_GetSetTrackSendInfo
@@ -79,6 +86,7 @@
 #define REAPERAPI_WANT_MIDIEditor_GetActive
 #define REAPERAPI_WANT_MIDIEditor_GetSetting_int
 #define REAPERAPI_WANT_MIDIEditor_GetTake
+#define REAPERAPI_WANT_PCM_Source_CreateFromFile
 #define REAPERAPI_WANT_ScaleFromEnvelopeMode
 #define REAPERAPI_WANT_ScaleToEnvelopeMode
 #define REAPERAPI_WANT_SetEditCurPos2
@@ -86,8 +94,11 @@
 #define REAPERAPI_WANT_SetEnvelopeStateChunk
 #define REAPERAPI_WANT_SetMediaItemInfo_Value
 #define REAPERAPI_WANT_SetMediaItemSelected
+#define REAPERAPI_WANT_SetMediaItemTakeInfo_Value
+#define REAPERAPI_WANT_SetMediaItemTake_Source
 #define REAPERAPI_WANT_SetMediaTrackInfo_Value
 #define REAPERAPI_WANT_SetProjExtState
+#define REAPERAPI_WANT_SetTempoTimeSigMarker
 #define REAPERAPI_WANT_ShowMessageBox
 #define REAPERAPI_WANT_StuffMIDIMessage
 #define REAPERAPI_WANT_TimeMap2_QNToTime
@@ -111,6 +122,7 @@
 #define REAPERAPI_WANT_Undo_EndBlock2
 #define REAPERAPI_WANT_UpdateArrange
 #define REAPERAPI_WANT_UpdateItemInProject
+#define REAPERAPI_WANT_UpdateTimeline
 #define REAPERAPI_WANT_plugin_register
 
 #include <windows.h>

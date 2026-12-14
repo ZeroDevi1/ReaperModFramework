@@ -1204,7 +1204,10 @@ bool GenerateMapTranslatorJsfx(const ExpressionMapDef& map) {
     ofs << "slider1:0<0," << (std::max)(1, static_cast<int>(map.slots.size()) - 1) << ",1>Active Slot\n\n";
     ofs << "@init\n";
     ofs << "bank_msb = -1; bank_lsb = -1; route_ch = -1;\n";
-    ofs << "note_ch_map = 0; ks_off_q = 256; ks_q_cnt = 0;\n";
+    ofs << "note_ch_map = 0;  // 0..127: outgoing channel per MIDI pitch\n";
+    ofs << "ks_off_q = 256;   // pending keyswitch note-offs: (note, ch, countdown)\n";
+    ofs << "ks_q_cnt = 0;\n";
+    ofs << "ev_buf = 1024;    // per-block sorted MIDI queue: 5 slots (offset, prio, msg1, msg2, msg3)\n";
     ofs << "i = 0; loop(128, note_ch_map[i] = -1; i += 1;);\n\n";
     ofs << "function queue_ks(off, ch, note, vel) (\n";
     ofs << "  midisend(off, $x90 | ch, note, vel);\n";
@@ -1216,6 +1219,7 @@ bool GenerateMapTranslatorJsfx(const ExpressionMapDef& map) {
     ofs << "  );\n";
     ofs << ");\n\n";
     ofs << "@block\n";
+    ofs << "// 1. 释放之前触发的键位开关 Note-Off（零粘键）\n";
     ofs << "qi = 0;\n";
     ofs << "while (qi < ks_q_cnt) (\n";
     ofs << "  ks_off_q[qi * 3 + 2] -= 1;\n";
@@ -1227,7 +1231,46 @@ bool GenerateMapTranslatorJsfx(const ExpressionMapDef& map) {
     ofs << "    ks_off_q[qi * 3 + 2] = ks_off_q[ks_q_cnt * 3 + 2];\n";
     ofs << "  ) : (qi += 1;);\n";
     ofs << ");\n\n";
+    ofs << "// 2. 收集本音频块全部 MIDI 事件并按 (offset, priority) 稳定排序：\n";
+    ofs << "//    prio 0 = Bank/Program(CC0/CC32/PC)，prio 1 = 其他 CC，prio 2 = NoteOff，prio 3 = NoteOn\n";
+    ofs << "//    确保同拍演奏法 100% 严格早于同拍音符到达音源！\n";
+    ofs << "ev_cnt = 0;\n";
     ofs << "while (midirecv(offset, msg1, msg2, msg3)) (\n";
+    ofs << "  ev_cnt < 512 ? (\n";
+    ofs << "    st0 = msg1 & $xF0;\n";
+    ofs << "    prio = (st0 == $xC0 || (st0 == $xB0 && (msg2 == 0 || msg2 == 32))) ? 0 :\n";
+    ofs << "           (st0 == $x80 || (st0 == $x90 && msg3 == 0)) ? 2 :\n";
+    ofs << "           (st0 == $x90) ? 3 : 1;\n";
+    ofs << "    ev_buf[ev_cnt * 5 + 0] = offset;\n";
+    ofs << "    ev_buf[ev_cnt * 5 + 1] = prio;\n";
+    ofs << "    ev_buf[ev_cnt * 5 + 2] = msg1;\n";
+    ofs << "    ev_buf[ev_cnt * 5 + 3] = msg2;\n";
+    ofs << "    ev_buf[ev_cnt * 5 + 4] = msg3;\n";
+    ofs << "    ev_cnt += 1;\n";
+    ofs << "  ) : midisend(offset, msg1, msg2, msg3);\n";
+    ofs << ");\n\n";
+    ofs << "// 插入排序（保持同优先级原始顺序，典型块 1..16 事件耗时 <1us）\n";
+    ofs << "si = 1;\n";
+    ofs << "while (si < ev_cnt) (\n";
+    ofs << "  k0 = ev_buf[si * 5 + 0]; k1 = ev_buf[si * 5 + 1]; k2 = ev_buf[si * 5 + 2]; k3 = ev_buf[si * 5 + 3]; k4 = ev_buf[si * 5 + 4];\n";
+    ofs << "  sj = si - 1;\n";
+    ofs << "  while (sj >= 0 && (ev_buf[sj * 5 + 0] > k0 || (ev_buf[sj * 5 + 0] == k0 && ev_buf[sj * 5 + 1] > k1))) (\n";
+    ofs << "    ev_buf[(sj + 1) * 5 + 0] = ev_buf[sj * 5 + 0];\n";
+    ofs << "    ev_buf[(sj + 1) * 5 + 1] = ev_buf[sj * 5 + 1];\n";
+    ofs << "    ev_buf[(sj + 1) * 5 + 2] = ev_buf[sj * 5 + 2];\n";
+    ofs << "    ev_buf[(sj + 1) * 5 + 3] = ev_buf[sj * 5 + 3];\n";
+    ofs << "    ev_buf[(sj + 1) * 5 + 4] = ev_buf[sj * 5 + 4];\n";
+    ofs << "    sj -= 1;\n";
+    ofs << "  );\n";
+    ofs << "  ev_buf[(sj + 1) * 5 + 0] = k0; ev_buf[(sj + 1) * 5 + 1] = k1; ev_buf[(sj + 1) * 5 + 2] = k2; ev_buf[(sj + 1) * 5 + 3] = k3; ev_buf[(sj + 1) * 5 + 4] = k4;\n";
+    ofs << "  si += 1;\n";
+    ofs << ");\n\n";
+    ofs << "// 3. 按排序后顺序转译并发送（Keyswitch 取 max(0, offset-1)，若在 offset=0 触发则同点音符顺延 1 采样）\n";
+    ofs << "last_ks_off = -1;\n";
+    ofs << "ei = 0;\n";
+    ofs << "while (ei < ev_cnt) (\n";
+    ofs << "  offset = ev_buf[ei * 5 + 0];\n";
+    ofs << "  msg1 = ev_buf[ei * 5 + 2]; msg2 = ev_buf[ei * 5 + 3]; msg3 = ev_buf[ei * 5 + 4];\n";
     ofs << "  status = msg1 & $xF0; ch = msg1 & $x0F; consumed = 0;\n";
     ofs << "  status == $xB0 && msg2 == 0 ? (\n";
     ofs << "    bank_msb = msg3; bank_msb == " << map.bankMsb << " ? consumed = 1;\n";
@@ -1236,6 +1279,8 @@ bool GenerateMapTranslatorJsfx(const ExpressionMapDef& map) {
     ofs << "  ) : status == $xC0 ? (\n";
     ofs << "    (bank_msb == " << map.bankMsb << " && bank_lsb == " << map.bankLsb << ") || bank_msb < 0 ? (\n";
     ofs << "      prog = msg2; consumed = 1;\n";
+    ofs << "      ks_off = max(0, offset - 1);\n";
+    ofs << "      last_ks_off = ks_off;\n";
     for (size_t si = 0; si < map.slots.size(); ++si) {
         const auto& s = map.slots[si];
         ofs << "      prog == " << s.program << " ? (\n";
@@ -1245,13 +1290,13 @@ bool GenerateMapTranslatorJsfx(const ExpressionMapDef& map) {
                                               ? std::to_string(o.channel - 1)
                                               : std::string("ch");
             if (o.type == ExprOutType::KeyswitchNote) {
-                ofs << "        queue_ks(offset, " << outChExpr << ", " << o.data1 << ", " << (std::max)(1, o.data2) << ");\n";
+                ofs << "        queue_ks(ks_off, " << outChExpr << ", " << o.data1 << ", " << (std::max)(1, o.data2) << ");\n";
             } else if (o.type == ExprOutType::MidiCC) {
-                ofs << "        midisend(offset, $xB0 | " << outChExpr << ", " << o.data1 << ", " << o.data2 << ");\n";
+                ofs << "        midisend(ks_off, $xB0 | " << outChExpr << ", " << o.data1 << ", " << o.data2 << ");\n";
             } else if (o.type == ExprOutType::ChannelReroute) {
                 ofs << "        route_ch = " << std::clamp(o.data1 - 1, 0, 15) << ";\n";
             } else if (o.type == ExprOutType::ProgramChange) {
-                ofs << "        midisend(offset, $xC0 | " << outChExpr << ", " << o.data1 << ", 0);\n";
+                ofs << "        midisend(ks_off, $xC0 | " << outChExpr << ", " << o.data1 << ", 0);\n";
             }
         }
         ofs << "      );\n";
@@ -1260,13 +1305,15 @@ bool GenerateMapTranslatorJsfx(const ExpressionMapDef& map) {
     ofs << "  ) : (status == $x90 && msg3 > 0) ? (\n";
     ofs << "    out_ch = route_ch >= 0 ? route_ch : ch;\n";
     ofs << "    note_ch_map[msg2] = out_ch;\n";
-    ofs << "    midisend(offset, $x90 | out_ch, msg2, msg3); consumed = 1;\n";
+    ofs << "    n_off = (last_ks_off >= 0 && offset <= last_ks_off) ? min(samplesblock - 1, last_ks_off + 1) : offset;\n";
+    ofs << "    midisend(n_off, $x90 | out_ch, msg2, msg3); consumed = 1;\n";
     ofs << "  ) : (status == $x80 || (status == $x90 && msg3 == 0)) ? (\n";
     ofs << "    out_ch = note_ch_map[msg2] >= 0 ? note_ch_map[msg2] : (route_ch >= 0 ? route_ch : ch);\n";
     ofs << "    note_ch_map[msg2] = -1;\n";
     ofs << "    midisend(offset, status | out_ch, msg2, msg3); consumed = 1;\n";
     ofs << "  );\n";
     ofs << "  !consumed ? midisend(offset, msg1, msg2, msg3);\n";
+    ofs << "  ei += 1;\n";
     ofs << ");\n";
     ofs.flush();
     return ofs.good();
@@ -1406,12 +1453,15 @@ void InsertArticulationAtTime(MediaItem_Take* take, const ExpressionMapDef& map,
     if (slotIdx < 0 || slotIdx >= static_cast<int>(map.slots.size())) return;
 
     const auto& slot = map.slots[static_cast<size_t>(slotIdx)];
-    const double ppq = MIDI_GetPPQPosFromProjTime(take, projTime);
+    const double rawPpq = MIDI_GetPPQPosFromProjTime(take, projTime);
+    // 亚 tick 微提前（-3 ticks ≈ 1.5ms）：叠加 JSFX 同块优先级排序，
+    // 确保即便 Ample Guitar / Kontakt 等音源需要 1ms 键位切换前导，同拍首音也 100% 立即生效！
+    const double ppq = (std::max)(0.0, rawPpq - 3.0);
 
     ScopedUndoBlock undo("RMF: 插入表达映射演奏法");
     const auto existing = ReadTakeArticulations(take, map);
     for (auto it = existing.rbegin(); it != existing.rend(); ++it) {
-        if (it->group == slot.group && std::abs(it->ppq - ppq) <= 15.0) {
+        if (it->group == slot.group && std::abs(it->ppq - ppq) <= 18.0) {
             DeleteArticulationEvent(take, *it);
         }
     }
@@ -1524,6 +1574,11 @@ double GetEditorDpiScale(void* editor) noexcept {
     return 1.0;
 }
 
+int GetLaneDividerHeight(void* editor) noexcept {
+    const double dpi = GetEditorDpiScale(editor);
+    return (std::max)(9, static_cast<int>(std::lround(9.0 * dpi)));
+}
+
 int ResolveEditorRowHeight(void* editor, ExprEditorRecord* rec) noexcept {
     const double dpi = GetEditorDpiScale(editor);
     const int defH = std::clamp(static_cast<int>(std::lround(28.0 * dpi)), 24, 52);
@@ -1535,10 +1590,10 @@ int ResolveEditorRowHeight(void* editor, ExprEditorRecord* rec) noexcept {
 }
 
 std::vector<LaneRowLayout> BuildLaneRowLayouts(
-    const ExpressionMapDef& map, int laneTopY, int laneH, int summaryH,
+    const ExpressionMapDef& map, int laneTopY, int laneH, int divH, int summaryH,
     int scrollRow, int rowHeight, uint32_t collapsedMask, int* outTotalLogicalRows = nullptr) {
     std::vector<LaneRowLayout> rows;
-    const int contentTop = laneTopY + summaryH + 2;
+    const int contentTop = laneTopY + divH + summaryH;
     const int contentBot = laneTopY + laneH;
     const int clampedRowH = std::clamp(rowHeight, 22, 72);
     const int hdrH = std::clamp(clampedRowH - 6, 20, 36);
@@ -1611,14 +1666,18 @@ void RenderExpressionMapLane(
 
     ExprEditorRecord* rec = FindEditorRec(editor);
     const double dpi = GetEditorDpiScale(editor);
+    const int divH = GetLaneDividerHeight(editor);
     const int rowH = ResolveEditorRowHeight(editor, rec);
     const int sumH = std::clamp(static_cast<int>(std::lround(26.0 * dpi)), 24, 42);
     const int fontPx = std::clamp((rowH * 14) / 28, 13, 24);
     EnsureLiceFont(fontPx);
 
-    // 1. 浅灰网格背景（与浅色 Cubase / Studio One 钢琴卷帘浑然一体）
-    g_lice.fillRect(liceBmp, 0, laneTopY, viewW, laneH, LiceRgb(228, 229, 232), 1.0f, 0);
-    g_lice.fillRect(liceBmp, 0, laneTopY, viewW, 2, LiceRgb(78, 82, 88), 1.0f, 0);
+    // 1. 保留顶部 divH（~9*dpi px）给 REAPER 原生分隔条拖拽调高，绝不覆盖！
+    const int bodyTop = laneTopY + divH;
+    const int bodyH = laneH - divH;
+    if (bodyH < 20) return;
+
+    g_lice.fillRect(liceBmp, 0, bodyTop, viewW, bodyH, LiceRgb(228, 229, 232), 1.0f, 0);
 
     // 垂直小节/拍网格线
     if (TimeMap2_timeToBeats && TimeMap2_beatsToTime) {
@@ -1632,19 +1691,19 @@ void RenderExpressionMapLane(
             const double tm = TimeMap2_beatsToTime(nullptr, 0.0, &m);
             const int mx = static_cast<int>(std::lround(ProjTimeToEditorX(editor, tm)));
             if (mx >= 0 && mx < viewW) {
-                g_lice.fillRect(liceBmp, mx, laneTopY + 2, 1, laneH - 2, LiceRgb(182, 185, 190), 1.0f, 0);
+                g_lice.fillRect(liceBmp, mx, bodyTop, 1, bodyH, LiceRgb(182, 185, 190), 1.0f, 0);
             }
             for (int b = 1; b < 4; ++b) {
                 const double tb = TimeMap2_beatsToTime(nullptr, static_cast<double>(b), &m);
                 const int bx = static_cast<int>(std::lround(ProjTimeToEditorX(editor, tb)));
                 if (bx >= 0 && bx < viewW) {
-                    g_lice.fillRect(liceBmp, bx, laneTopY + 2, 1, laneH - 2, LiceRgb(208, 211, 216), 1.0f, 0);
+                    g_lice.fillRect(liceBmp, bx, bodyTop, 1, bodyH, LiceRgb(208, 211, 216), 1.0f, 0);
                 }
             }
         }
     }
 
-    const int sumY = laneTopY + 2;
+    const int sumY = bodyTop;
 
     const ExpressionMapDef* map = GetTrackBoundMap(tr);
     if (!map) {
@@ -1672,12 +1731,12 @@ void RenderExpressionMapLane(
         if (len > 0.01) itemEndSec = pos + len;
     }
 
-    // 2. 顶部「声音插槽」总览条 + 缩放控件（- / +）
+    // 2. 顶部「声音插槽」总览条 + 缩放控件（- / +），充足宽度杜绝任何省略号截断
     g_lice.fillRect(liceBmp, 0, sumY, viewW, sumH, LiceRgb(136, 140, 148), 1.0f, 0);
     const std::string hdrLabel = std::string("声音插槽 · ") + FormatShortName(map->format);
-    const int hdrPillW = std::clamp(EstimateUtf8DisplayWidthPx(hdrLabel, fontPx) + 18, 92, 175);
-    g_lice.fillRect(liceBmp, 6, sumY + 3, hdrPillW, sumH - 6, LiceRgb(72, 76, 84), 1.0f, 0);
-    DrawLiceText(liceBmp, hdrLabel, 12, sumY + 2, hdrPillW - 10, sumH - 4, LiceRgb(248, 250, 254));
+    const int hdrPillW = std::clamp(EstimateUtf8DisplayWidthPx(hdrLabel, fontPx) + 34, 120, 320);
+    g_lice.fillRect(liceBmp, 6, sumY + 3, hdrPillW, sumH - 6, LiceRgb(66, 70, 78), 1.0f, 0);
+    DrawLiceText(liceBmp, hdrLabel, 14, sumY + 2, hdrPillW - 14, sumH - 4, LiceRgb(248, 250, 254));
 
     // 右上角直接可点的缩放按钮（− / +）
     const int btnSize = (std::max)(18, sumH - 6);
@@ -1695,11 +1754,23 @@ void RenderExpressionMapLane(
     }
     if (primaryEvts.empty()) primaryEvts = events;
 
+    // 视觉上将 -3 ticks 微提前对齐回节拍线，保证与同拍音符齐平美观
+    auto visualProjTime = [&](const ActiveArticulationEvent& ev) -> double {
+        if (take && MIDI_GetProjTimeFromPPQPos) {
+            const double snappedPpq = std::round(ev.ppq / 120.0) * 120.0;
+            if (snappedPpq > ev.ppq && (snappedPpq - ev.ppq) <= 5.0) {
+                return MIDI_GetProjTimeFromPPQPos(take, snappedPpq);
+            }
+        }
+        return ev.projTime;
+    };
+
     const int sumClipRight = zoomOutX - 8;
     for (size_t i = 0; i < primaryEvts.size(); ++i) {
         const auto& ev = primaryEvts[i];
-        const double endT = (i + 1 < primaryEvts.size()) ? primaryEvts[i + 1].projTime : itemEndSec;
-        int x1 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, ev.projTime)));
+        const double startT = visualProjTime(ev);
+        const double endT = (i + 1 < primaryEvts.size()) ? visualProjTime(primaryEvts[i + 1]) : itemEndSec;
+        int x1 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, startT)));
         int x2 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, endT)));
         x1 = std::clamp(x1, hdrPillW + 12, sumClipRight);
         x2 = std::clamp(x2, x1 + 8, sumClipRight);
@@ -1727,11 +1798,11 @@ void RenderExpressionMapLane(
     const int hoverSlot = rec ? rec->hoverSlotIdx : -1;
     const uint32_t collapsedMask = rec ? rec->collapsedGroupMask : 0;
     int totalLogicalRows = 0;
-    const auto rows = BuildLaneRowLayouts(*map, laneTopY, laneH, sumH, scrollRow, rowH, collapsedMask, &totalLogicalRows);
+    const auto rows = BuildLaneRowLayouts(*map, laneTopY, laneH, divH, sumH, scrollRow, rowH, collapsedMask, &totalLogicalRows);
 
     // 淡粉红活跃区间底衬
     if (!primaryEvts.empty()) {
-        const int actX1 = std::clamp(static_cast<int>(std::lround(ProjTimeToEditorX(editor, primaryEvts.front().projTime))), 0, viewW - 8);
+        const int actX1 = std::clamp(static_cast<int>(std::lround(ProjTimeToEditorX(editor, visualProjTime(primaryEvts.front())))), 0, viewW - 8);
         const int actX2 = std::clamp(static_cast<int>(std::lround(ProjTimeToEditorX(editor, itemEndSec))), actX1, viewW - 8);
         if (actX2 > actX1) {
             g_lice.fillRect(liceBmp, actX1, sumY + sumH, actX2 - actX1, laneTopY + laneH - (sumY + sumH),
@@ -1749,7 +1820,8 @@ void RenderExpressionMapLane(
             g_lice.fillRect(liceBmp, 0, row.topY + rh - 1, viewW - 8, 1, LiceRgb(132, 136, 142), 1.0f, 0);
             char gbuf[48] = {};
             snprintf(gbuf, sizeof(gbuf), "%s  分组 %d（点击折叠）", row.collapsed ? "▶" : "▼", row.group);
-            DrawLiceText(liceBmp, gbuf, 10, row.topY, 180, rh, LiceRgb(32, 36, 42));
+            const int gw = (std::max)(280, EstimateUtf8DisplayWidthPx(gbuf, fontPx) + 32);
+            DrawLiceText(liceBmp, gbuf, 10, row.topY, gw, rh, LiceRgb(32, 36, 42));
             continue;
         }
 
@@ -1766,8 +1838,9 @@ void RenderExpressionMapLane(
         }
         for (size_t i = 0; i < grpEvts.size(); ++i) {
             if (grpEvts[i].slotIdx != row.slotIdx) continue;
-            const double endT = (i + 1 < grpEvts.size()) ? grpEvts[i + 1].projTime : itemEndSec;
-            int x1 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, grpEvts[i].projTime)));
+            const double startT = visualProjTime(grpEvts[i]);
+            const double endT = (i + 1 < grpEvts.size()) ? visualProjTime(grpEvts[i + 1]) : itemEndSec;
+            int x1 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, startT)));
             int x2 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, endT)));
             x1 = std::clamp(x1, 0, viewW - 8);
             x2 = std::clamp(x2, x1 + 10, viewW - 8);
@@ -3120,6 +3193,8 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
                            MediaItem_Take*& outTake, MediaItem*& outItem, MediaTrack*& outTr) -> bool {
         outLaneIdx = g_abi.hitTestVelLane(editor, y, &outTopY, &outH, 0);
         if (outLaneIdx < 0 || outH <= 0) return false;
+        // 关键：顶部 divH（~9*dpi px）原生通道分隔条完全放行给 REAPER，确保可像原生 CC 通道一样自由拖拽调高！
+        if (y < outTopY + GetLaneDividerHeight(editor)) return false;
         outLaneType = GetCCLaneType(editor, outLaneIdx);
         if (!GetEditorContext(editor, outTake, outItem, outTr) || !outTr) return false;
         return IsExpressionMapLane(outTr, outLaneType);
@@ -3134,9 +3209,10 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
             int newHover = -1;
             if (hitExprLane(pt.y, li, lt, topY, lh, tk, it, tr)) {
                 if (const ExpressionMapDef* map = GetTrackBoundMap(tr)) {
+                    const int divH = GetLaneDividerHeight(editor);
                     const int sumH = std::clamp(static_cast<int>(std::lround(26.0 * GetEditorDpiScale(editor))), 24, 42);
                     const int rowH = ResolveEditorRowHeight(editor, rec);
-                    const auto rows = BuildLaneRowLayouts(*map, topY, lh, sumH,
+                    const auto rows = BuildLaneRowLayouts(*map, topY, lh, divH, sumH,
                                                           rec ? rec->scrollRow : 0, rowH,
                                                           rec ? rec->collapsedGroupMask : 0);
                     for (const auto& r : rows) {
@@ -3204,9 +3280,10 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
                 return 0;
             }
 
+            const int divH = GetLaneDividerHeight(editor);
             const int sumH = std::clamp(static_cast<int>(std::lround(26.0 * GetEditorDpiScale(editor))), 24, 42);
             const int rowH = ResolveEditorRowHeight(editor, rec);
-            const auto rows = BuildLaneRowLayouts(*map, topY, lh, sumH,
+            const auto rows = BuildLaneRowLayouts(*map, topY, lh, divH, sumH,
                                                   rec ? rec->scrollRow : 0, rowH,
                                                   rec ? rec->collapsedGroupMask : 0);
             const bool bypassSnap = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -3227,7 +3304,7 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
                     return 0;
                 }
             }
-            if (pt.y >= topY && pt.y <= topY + 26) {
+            if (pt.y >= topY + divH && pt.y <= topY + divH + sumH) {
                 OpenSetupWindow();
                 return 0;
             }
@@ -3252,9 +3329,10 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
             ExprEditorRecord* rec = FindEditorRec(editor);
             if (map) {
                 evts = ReadTakeArticulations(tk, *map);
+                const int divH = GetLaneDividerHeight(editor);
                 const int sumH = std::clamp(static_cast<int>(std::lround(26.0 * GetEditorDpiScale(editor))), 24, 42);
                 const int rowH = ResolveEditorRowHeight(editor, rec);
-                const auto rows = BuildLaneRowLayouts(*map, topY, lh, sumH,
+                const auto rows = BuildLaneRowLayouts(*map, topY, lh, divH, sumH,
                                                       rec ? rec->scrollRow : 0, rowH,
                                                       rec ? rec->collapsedGroupMask : 0);
                 int rowSlot = -1;

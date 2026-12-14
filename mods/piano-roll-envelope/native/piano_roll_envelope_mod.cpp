@@ -645,12 +645,22 @@ TrackEnvelope* FindEnvelopeByNameOnTrack(MediaTrack* track, const std::string& t
 
 // ============================================================================
 // 全量 128 CC 稀疏包络桥接（双 64 滑块 JSFX：Lo=CC0..63 / Hi=CC64..127）
-// 严格遵守 JSFX 经典 64 滑块上限，确保 CC64 延音等高位 CC 100% 稳定创建包络
+// 严格遵守 JSFX 经典 64 滑块上限，并支持播放起跳追赶与停播踏板自动释放
 // ============================================================================
+constexpr bool IsSwitchPedalCc(int ccNum) noexcept {
+    return ccNum >= 64 && ccNum <= 69;
+}
+
 bool WriteSingle64CcJsfx(const std::filesystem::path& jsfxPath, int ccBase) {
+    static constexpr const char* kVersionTag = "// rmf-sparse-cc-v2";
     std::error_code ec;
     if (std::filesystem::exists(jsfxPath, ec) && std::filesystem::file_size(jsfxPath, ec) > 800) {
-        return true;
+        std::ifstream ifs(jsfxPath, std::ios::binary);
+        std::string head(256, '\0');
+        ifs.read(head.data(), static_cast<std::streamsize>(head.size()));
+        if (head.find(kVersionTag) != std::string::npos) {
+            return true;
+        }
     }
 
     std::ofstream ofs(jsfxPath, std::ios::binary | std::ios::trunc);
@@ -658,6 +668,7 @@ bool WriteSingle64CcJsfx(const std::filesystem::path& jsfxPath, int ccBase) {
 
     const char* bankTag = (ccBase == 0) ? "Lo (CC0-CC63)" : "Hi (CC64-CC127)";
     ofs << "desc:RMF Sparse CC Bridge " << bankTag << "\n";
+    ofs << kVersionTag << "\n";
     ofs << "options:no_meter\n";
     for (int k = 0; k < 64; ++k) {
         const int cc = ccBase + k;
@@ -676,6 +687,8 @@ bool WriteSingle64CcJsfx(const std::filesystem::path& jsfxPath, int ccBase) {
             case 65: suffix = " Portamento"; break;
             case 66: suffix = " Sostenuto"; break;
             case 67: suffix = " Soft Pedal"; break;
+            case 68: suffix = " Legato"; break;
+            case 69: suffix = " Hold 2"; break;
             case 71: suffix = " Resonance"; break;
             case 72: suffix = " Release"; break;
             case 73: suffix = " Attack"; break;
@@ -687,6 +700,8 @@ bool WriteSingle64CcJsfx(const std::filesystem::path& jsfxPath, int ccBase) {
         ofs << "slider" << (k + 1) << ":0<0,127,1>CC" << cc << suffix << "\n";
     }
     ofs << "\n@init\n";
+    ofs << "last_play = -1;\n";
+    ofs << "last_pos = -100;\n";
     ofs << "i = 0;\n";
     ofs << "loop(64,\n";
     ofs << "  prev[i] = -1;\n";
@@ -696,14 +711,24 @@ bool WriteSingle64CcJsfx(const std::filesystem::path& jsfxPath, int ccBase) {
     ofs << "while (midirecv(offset, msg1, msg2, msg3)) (\n";
     ofs << "  midisend(offset, msg1, msg2, msg3);\n";
     ofs << ");\n";
+    ofs << "playing = (play_state & 1);\n";
+    ofs << "seeked = (playing && (last_play != 1 || abs(play_position - last_pos) > 0.15));\n";
+    ofs << "stopped = (!playing && last_play == 1);\n";
+    ofs << "last_play = playing;\n";
+    ofs << "last_pos = play_position;\n";
     ofs << "i = 0;\n";
     ofs << "loop(64,\n";
     ofs << "  v = floor(slider(i + 1) + 0.5);\n";
     ofs << "  v = max(0, min(127, v));\n";
-    ofs << "  prev[i] < 0 ? (\n";
+    ofs << "  cc = " << ccBase << " + i;\n";
+    ofs << "  stopped && cc >= 64 && cc <= 69 && prev[i] >= 64 ? (\n";
+    ofs << "    midisend(0, $xB0, cc, 0);\n";
+    ofs << "    prev[i] = 0;\n";
+    ofs << "  ) : prev[i] < 0 ? (\n";
+    ofs << "    v > 0 ? midisend(0, $xB0, cc, v);\n";
     ofs << "    prev[i] = v;\n";
-    ofs << "  ) : (v != prev[i]) ? (\n";
-    ofs << "    midisend(0, $xB0, " << ccBase << " + i, v);\n";
+    ofs << "  ) : (v != prev[i] || (seeked && v > 0)) ? (\n";
+    ofs << "    midisend(0, $xB0, cc, v);\n";
     ofs << "    prev[i] = v;\n";
     ofs << "  );\n";
     ofs << "  i += 1;\n";
@@ -847,10 +872,20 @@ void EnsureReaControlMidiCcEnabled(MediaTrack* track, int fxIdx) {
     }
 }
 
+int EnsureFxBeforeInstrument(MediaTrack* track, int fxIdx) {
+    if (!track || fxIdx < 0 || !TrackFX_GetInstrument || !TrackFX_CopyToTrack) return fxIdx;
+    const int instIdx = TrackFX_GetInstrument(track);
+    if (instIdx >= 0 && fxIdx > instIdx) {
+        TrackFX_CopyToTrack(track, fxIdx, track, instIdx, true);
+        return instIdx;
+    }
+    return fxIdx;
+}
+
 TrackEnvelope* EnsureReaControlMidiEnvelopeForCc(MediaTrack* track, int ccNum) {
     if (!track || ccNum < 0 || ccNum > 127 || !GetFXEnvelope) return nullptr;
 
-    // 1. 优先使用双 64 滑块 JSFX 桥接（Lo: CC0..63, Hi: CC64..127），100% 避开 JSFX 64 滑块上限
+    // 1. 优先使用双 64 滑块 JSFX 桥接（Lo: CC0..63, Hi: CC64..127），并强制置顶于 VSTi 之前确保音源必然收到 CC
     const bool hiBank = (ccNum >= 64);
     const int jsParamIdx = hiBank ? (ccNum - 64) : ccNum;
     const char* relName = hiBank ? "RMF/RMF_SparseCC_Hi.jsfx" : "RMF/RMF_SparseCC_Lo.jsfx";
@@ -864,6 +899,7 @@ TrackEnvelope* EnsureReaControlMidiEnvelopeForCc(MediaTrack* track, int ccNum) {
         }
     }
     if (jsFx >= 0) {
+        jsFx = EnsureFxBeforeInstrument(track, jsFx);
         const int totalP = TrackFX_GetNumParams ? TrackFX_GetNumParams(track, jsFx) : 67;
         if (jsParamIdx >= 0 && jsParamIdx < totalP - 3) {
             TrackEnvelope* env = GetFXEnvelope(track, jsFx, jsParamIdx, true);
@@ -871,19 +907,28 @@ TrackEnvelope* EnsureReaControlMidiEnvelopeForCc(MediaTrack* track, int ccNum) {
                 EnvelopeDomain dom = GetEnvelopeDomainCached(env, true);
                 dom.minVal = 0.0;
                 dom.maxVal = 127.0;
+                if (TrackFX_GetParamEx) {
+                    double mn = 0.0, mx = 127.0, md = 64.0;
+                    TrackFX_GetParamEx(track, jsFx, jsParamIdx, &mn, &mx, &md);
+                    if (mx > mn + 1e-6) {
+                        dom.minVal = mn;
+                        dom.maxVal = mx;
+                    }
+                }
                 g_domainCache[env] = dom;
                 return env;
             }
         }
     }
 
-    // 2. 兜底回落：ReaControlMIDI
+    // 2. 兜底回落：ReaControlMIDI（同样确保位于 VSTi 之前）
     int fxIdx = FindReaControlMidiFx(track);
     if (fxIdx < 0) {
         if (!TrackFX_AddByName) return nullptr;
         fxIdx = TrackFX_AddByName(track, "ReaControlMIDI (Cockos)", false, -1000);
         if (fxIdx < 0) return nullptr;
     }
+    fxIdx = EnsureFxBeforeInstrument(track, fxIdx);
     EnsureReaControlMidiCcEnabled(track, fxIdx);
     const int paramIdx = FindReaControlMidiParamForCc(track, fxIdx, ccNum, true);
     if (paramIdx < 0) return nullptr;
@@ -897,7 +942,38 @@ TrackEnvelope* EnsureReaControlMidiEnvelopeForCc(MediaTrack* track, int ccNum) {
 // ============================================================================
 // 通道解析：判断某 (track, laneType) 是普通原生通道还是原生包络通道
 // ============================================================================
-ResolvedLaneEnv ResolveLaneEnvelope(MediaTrack* track, int laneType) {
+struct RawCcCacheEntry {
+    MediaItem_Take* take = nullptr;
+    int ccTotalCount = -1;
+    std::array<uint8_t, 128> hasCc{};
+};
+RawCcCacheEntry g_rawCcCache;
+
+bool TakeHasRawCcEvents(MediaItem_Take* take, int ccNum) noexcept {
+    if (!take || ccNum < 0 || ccNum > 127 || !MIDI_CountEvts || !MIDI_GetCC) return false;
+    int noteCnt = 0, ccCnt = 0, textCnt = 0;
+    MIDI_CountEvts(take, &noteCnt, &ccCnt, &textCnt);
+    if (ccCnt <= 0) return false;
+    if (g_rawCcCache.take != take || g_rawCcCache.ccTotalCount != ccCnt) {
+        g_rawCcCache.take = take;
+        g_rawCcCache.ccTotalCount = ccCnt;
+        g_rawCcCache.hasCc.fill(0);
+        const int cap = (std::min)(ccCnt, 20000);
+        for (int i = 0; i < cap; ++i) {
+            bool sel = false, muted = false;
+            double ppq = 0.0;
+            int chanmsg = 0, chan = 0, msg2 = 0, msg3 = 0;
+            if (MIDI_GetCC(take, i, &sel, &muted, &ppq, &chanmsg, &chan, &msg2, &msg3)) {
+                if (!muted && chanmsg == 0xB0 && msg2 >= 0 && msg2 <= 127) {
+                    g_rawCcCache.hasCc[static_cast<size_t>(msg2)] = 1;
+                }
+            }
+        }
+    }
+    return g_rawCcCache.hasCc[static_cast<size_t>(ccNum)] != 0;
+}
+
+ResolvedLaneEnv ResolveLaneEnvelope(MediaTrack* track, int laneType, MediaItem_Take* take = nullptr) {
     ResolvedLaneEnv res;
     if (!g_modEnabled || !track) return res;
 
@@ -926,10 +1002,16 @@ ResolvedLaneEnv ResolveLaneEnvelope(MediaTrack* track, int laneType) {
     // 2. 自动 CC -> 稀疏包络模式（仅作用于标准 CC0..127，绝不干扰 力度Velocity(-1) / 文本 / 记谱等通道）
     if (g_autoMapCcToEnvelope && laneType >= 0 && laneType <= 127 &&
         g_optedOutRawCcLanes.find(key) == g_optedOutRawCcLanes.end()) {
+        TrackEnvelope* existingEnv = FindExistingCcEnvelopeOnTrack(track, laneType);
+        // 若轨道尚未建立该 CC 的稀疏包络，但当前 MIDI Take 已经自带原生 MIDI CC（如外部导入的 CC64 延音踏板），
+        // 绝不画空白包络将其盖住，直接透传 REAPER 原生 CC 显示与编辑（仍可随时右键一键转稀疏包络）！
+        if (!existingEnv && take && TakeHasRawCcEvents(take, laneType)) {
+            return res;
+        }
         res.isEnvelopeLane = true;
         res.isAutoCcMode = true;
         res.ccNum = laneType;
-        res.env = FindExistingCcEnvelopeOnTrack(track, laneType);
+        res.env = existingEnv;
         res.displayName = "包络: " + FormatCcShortName(laneType);
         return res;
     }
@@ -1118,12 +1200,13 @@ std::vector<GeneratedNode> BuildToolNodes(
     EnvTool tool,
     double t0, double v0,
     double t1, double v1,
-    const std::vector<std::pair<double, double>>& pencilStroke) {
+    const std::vector<std::pair<double, double>>& pencilStroke,
+    int defaultShape = 0) {
     std::vector<GeneratedNode> nodes;
     if (tool == EnvTool::Pencil) {
         if (pencilStroke.empty()) return nodes;
         if (pencilStroke.size() == 1) {
-            nodes.push_back(GeneratedNode{pencilStroke[0].first, pencilStroke[0].second, 0, 0.0});
+            nodes.push_back(GeneratedNode{pencilStroke[0].first, pencilStroke[0].second, defaultShape, 0.0});
             return nodes;
         }
         // 原生 REAPER 单调手绘擦除：手势回撤时覆写已划过区间，杜绝锯齿往返折线
@@ -1147,7 +1230,7 @@ std::vector<GeneratedNode> BuildToolNodes(
         }
         auto simp = SimplifyCurveRdp(clean, 0.016);
         for (const auto& p : simp) {
-            nodes.push_back(GeneratedNode{p.first, p.second, 0, 0.0});
+            nodes.push_back(GeneratedNode{p.first, p.second, defaultShape, 0.0});
         }
         return nodes;
     }
@@ -1157,12 +1240,12 @@ std::vector<GeneratedNode> BuildToolNodes(
         std::swap(v0, v1);
     }
     if (t1 - t0 < 0.002) {
-        nodes.push_back(GeneratedNode{t0, v0, 0, 0.0});
+        nodes.push_back(GeneratedNode{t0, v0, defaultShape, 0.0});
         return nodes;
     }
     if (tool == EnvTool::Line) {
-        nodes.push_back(GeneratedNode{t0, v0, 0, 0.0});
-        nodes.push_back(GeneratedNode{t1, v1, 0, 0.0});
+        nodes.push_back(GeneratedNode{t0, v0, defaultShape, 0.0});
+        nodes.push_back(GeneratedNode{t1, v1, defaultShape, 0.0});
         return nodes;
     }
     if (tool == EnvTool::Parabola) {
@@ -1247,28 +1330,51 @@ void SimplifyEnvelopePoints(void* editor, TrackEnvelope* env) {
         return;
     }
 
-    std::vector<std::pair<double, double>> src;
-    src.reserve(pts.size());
-    for (const auto& p : pts) src.emplace_back(p.time, p.norm);
-    const auto simp = SimplifyCurveRdp(src, 0.015);
-    if (simp.size() >= src.size()) {
+    bool allSquare = true;
+    for (const auto& p : pts) {
+        if (p.shape != 1) {
+            allSquare = false;
+            break;
+        }
+    }
+
+    std::vector<std::pair<double, double>> simp;
+    if (allSquare) {
+        simp.reserve(pts.size());
+        for (const auto& p : pts) {
+            if (!simp.empty() && std::abs(simp.back().first - p.time) < 1e-4) {
+                simp.back().second = p.norm;
+            } else if (!simp.empty() && std::abs(simp.back().second - p.norm) < 1e-4) {
+                continue;
+            } else {
+                simp.emplace_back(p.time, p.norm);
+            }
+        }
+    } else {
+        std::vector<std::pair<double, double>> src;
+        src.reserve(pts.size());
+        for (const auto& p : pts) src.emplace_back(p.time, p.norm);
+        simp = SimplifyCurveRdp(src, 0.015);
+    }
+    if (simp.size() >= pts.size()) {
         SetToast("未检测到可合并的冗余点", editor);
         return;
     }
 
     ScopedUndoBlock undo("RMF：包络抽稀瘦身");
-    DeleteEnvelopePointRange(env, src.front().first - 0.001, src.back().first + 0.001);
+    DeleteEnvelopePointRange(env, pts.front().time - 0.001, pts.back().time + 0.001);
     bool noSort = true;
+    const int outShape = allSquare ? 1 : 0;
     for (const auto& p : simp) {
-        InsertEnvelopePoint(env, p.first, NormToRaw(dom, p.second), 0, 0.0, false, &noSort);
+        InsertEnvelopePoint(env, p.first, NormToRaw(dom, p.second), outShape, 0.0, false, &noSort);
     }
     Envelope_SortPoints(env);
     if (TrackList_AdjustWindows) TrackList_AdjustWindows(false);
     if (UpdateArrange) UpdateArrange();
 
-    const int pct = static_cast<int>(std::round(100.0 * (1.0 - static_cast<double>(simp.size()) / static_cast<double>(src.size()))));
+    const int pct = static_cast<int>(std::round(100.0 * (1.0 - static_cast<double>(simp.size()) / static_cast<double>(pts.size()))));
     char buf[128] = {};
-    sprintf_s(buf, sizeof(buf), "抽稀完成：%zu -> %zu 点（精简 %d%%）", src.size(), simp.size(), pct);
+    sprintf_s(buf, sizeof(buf), "抽稀完成：%zu -> %zu 点（精简 %d%%）", pts.size(), simp.size(), pct);
     SetToast(buf, editor);
 }
 
@@ -1314,13 +1420,38 @@ void ConvertTakeCcToSparseEnvelope(void* editor, int ccNum) {
         return;
     }
     const EnvelopeDomain dom = GetEnvelopeDomainCached(env, true);
-    std::sort(ccPts.begin(), ccPts.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    const auto sparse = SimplifyCurveRdp(ccPts, 0.015);
+    std::stable_sort(ccPts.begin(), ccPts.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    const bool isPedal = IsSwitchPedalCc(ccNum);
+    std::vector<std::pair<double, double>> sparse;
+    if (isPedal) {
+        // 踏板开关 CC64..69：合并同时间戳双点并剔除连续同值，保持方波阶跃 100% 精准
+        std::vector<std::pair<double, double>> collapsed;
+        collapsed.reserve(ccPts.size());
+        for (const auto& p : ccPts) {
+            if (!collapsed.empty() && std::abs(collapsed.back().first - p.first) < 1e-4) {
+                collapsed.back().second = p.second;
+            } else {
+                collapsed.push_back(p);
+            }
+        }
+        for (const auto& p : collapsed) {
+            if (!sparse.empty() && std::abs(sparse.back().second - p.second) < 1e-4) continue;
+            sparse.push_back(p);
+        }
+    } else {
+        sparse = SimplifyCurveRdp(ccPts, 0.015);
+    }
 
     DeleteEnvelopePointRange(env, ccPts.front().first - 0.001, ccPts.back().first + 0.001);
     bool noSort = true;
+    const int ptShape = isPedal ? 1 : 0;
+    if (isPedal && !sparse.empty() && sparse.front().second > 0.01 && sparse.front().first > 0.002 &&
+        CountEnvelopePoints && CountEnvelopePoints(env) == 0) {
+        InsertEnvelopePoint(env, (std::max)(0.0, sparse.front().first - 0.002), NormToRaw(dom, 0.0), 1, 0.0, false, &noSort);
+    }
     for (const auto& p : sparse) {
-        InsertEnvelopePoint(env, p.first, NormToRaw(dom, p.second), 0, 0.0, false, &noSort);
+        InsertEnvelopePoint(env, p.first, NormToRaw(dom, p.second), ptShape, 0.0, false, &noSort);
     }
     Envelope_SortPoints(env);
 
@@ -1662,7 +1793,8 @@ void RenderNativeEnvelopeLane(
         } else if (g_drag.tool != EnvTool::Select) {
             const auto preview = BuildToolNodes(
                 g_drag.tool, g_drag.startTime, g_drag.startNorm,
-                g_drag.curTime, g_drag.curNorm, g_drag.pencilStroke);
+                g_drag.curTime, g_drag.curNorm, g_drag.pencilStroke,
+                IsSwitchPedalCc(g_drag.laneType) ? 1 : 0);
             // 与原生包络同色系青绿实时预览（松手即 1:1 落盘，消除突兀橙线割裂感）
             const uint32_t colPrev = LiceRgb(16, 148, 92);
             if (preview.size() >= 2) {
@@ -2251,7 +2383,7 @@ bool HitTestEnvelopeLaneAtPoint(
     MediaItem* item = nullptr;
     if (!GetEditorContext(editor, take, item, outTrack) || !outTrack) return false;
 
-    outResolved = ResolveLaneEnvelope(outTrack, laneType);
+    outResolved = ResolveLaneEnvelope(outTrack, laneType, take);
     if (!outResolved.isEnvelopeLane) return false;
 
     RECT mvRc = {};
@@ -2396,7 +2528,7 @@ void CommitAndFinishDrag(HWND hwnd, void* editor, bool allowRightClickMenu) {
                 MediaItem* item = nullptr;
                 MediaTrack* tr = nullptr;
                 if (GetEditorContext(editor, take, item, tr) && tr) {
-                    const ResolvedLaneEnv res = ResolveLaneEnvelope(tr, drag.laneType);
+                    const ResolvedLaneEnv res = ResolveLaneEnvelope(tr, drag.laneType, take);
                     if (res.isEnvelopeLane) {
                         POINT sp = drag.curPt;
                         ClientToScreen(hwnd, &sp);
@@ -2538,7 +2670,8 @@ void CommitAndFinishDrag(HWND hwnd, void* editor, bool allowRightClickMenu) {
         } else {
             const auto nodes = BuildToolNodes(
                 drag.tool, drag.startTime, drag.startNorm,
-                drag.curTime, drag.curNorm, drag.pencilStroke);
+                drag.curTime, drag.curNorm, drag.pencilStroke,
+                IsSwitchPedalCc(drag.laneType) ? 1 : 0);
             if (!nodes.empty()) {
                 std::string undoDesc = std::string("RMF：") + ToolDisplayName(drag.tool) + " 绘制稀疏包络";
                 CommitGeneratedNodes(drag.env, drag.domain, nodes, undoDesc.c_str());
@@ -2794,7 +2927,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                 MediaItem* item = nullptr;
                 MediaTrack* tr = nullptr;
                 if (GetEditorContext(editor, take, item, tr)) {
-                    const ResolvedLaneEnv res = ResolveLaneEnvelope(tr, laneType);
+                    const ResolvedLaneEnv res = ResolveLaneEnvelope(tr, laneType, take);
                     if (res.isEnvelopeLane && res.env && CountEnvelopePoints && GetEnvelopePoint && DeleteEnvelopePointEx && Envelope_SortPoints) {
                         const int n = CountEnvelopePoints(res.env);
                         std::vector<int> del;
@@ -2898,7 +3031,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                 const double nv = LaneYToNorm(static_cast<double>(pt.y), innerRc);
                 ScopedUndoBlock undo("RMF：双击插入包络点");
                 bool noSort = false;
-                InsertEnvelopePoint(env, t, NormToRaw(dom, nv), 0, 0.0, true, &noSort);
+                InsertEnvelopePoint(env, t, NormToRaw(dom, nv), IsSwitchPedalCc(laneType) ? 1 : 0, 0.0, true, &noSort);
             }
             if (UpdateArrange) UpdateArrange();
             InvalidateEditorLanes(editor);
@@ -3030,7 +3163,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                             }
                         }
                         bool noSort = false;
-                        InsertEnvelopePoint(env, t, NormToRaw(dom, nv), 0, 0.0, true, &noSort);
+                        InsertEnvelopePoint(env, t, NormToRaw(dom, nv), IsSwitchPedalCc(laneType) ? 1 : 0, 0.0, true, &noSort);
                         const auto afterPts = ReadEnvelopePoints(env, dom);
                         int newIdx = HitTestEnvelopePointPx(editor, afterPts, innerRc, pt);
                         g_drag.hitPointIdx = newIdx;
@@ -3541,7 +3674,7 @@ void* __fastcall Hook_DrawAllEvents(
     const int laneCount = g_abi.getNumVelLanes ? g_abi.getNumVelLanes(editor, 0) : 0;
     for (int i = 0; i < laneCount; ++i) {
         const int laneType = GetCCLaneType(editor, i);
-        const ResolvedLaneEnv laneEnv = ResolveLaneEnvelope(track, laneType);
+        const ResolvedLaneEnv laneEnv = ResolveLaneEnvelope(track, laneType, take);
         if (!laneEnv.isEnvelopeLane) continue;
 
         int laneTopY = 0;
@@ -3569,7 +3702,7 @@ const char* __fastcall Hook_GetCCLaneDisplayName(
         MediaItem* item = nullptr;
         MediaTrack* track = nullptr;
         if (GetEditorContext(editor, take, item, track) && track) {
-            const ResolvedLaneEnv res = ResolveLaneEnvelope(track, laneType);
+            const ResolvedLaneEnv res = ResolveLaneEnvelope(track, laneType, take);
             if (res.isEnvelopeLane && !res.displayName.empty()) {
                 snprintf(outBuf, static_cast<size_t>(outBufSize), "%s", res.displayName.c_str());
                 return outBuf;
@@ -3599,7 +3732,7 @@ BOOL WINAPI Hook_TrackPopupMenu(
     MediaItem* item = nullptr;
     MediaTrack* track = nullptr;
     GetEditorContext(ctx->editor, take, item, track);
-    const ResolvedLaneEnv cur = ResolveLaneEnvelope(track, ctx->origLaneType);
+    const ResolvedLaneEnv cur = ResolveLaneEnvelope(track, ctx->origLaneType, take);
 
     g_menuActions.clear();
     UINT nextId = 50000;
@@ -3670,8 +3803,8 @@ int64_t __fastcall Hook_ShowCCLaneMenu(
                 MediaTrack* tr = nullptr;
                 if (GetEditorContext(editor, take, item, tr) && tr) {
                     const LaneKey k{GetTrackGuidStr(tr), afterType};
-                    if (afterType == -1) {
-                        // 选中 力度Velocity 时，强制解除任何覆写确保回到原生力度显示
+                    if (afterType < 0 || afterType > 127) {
+                        // 选中 力度Velocity(-1) / 弯音(128) / 表达映射(131) / 文本(132) / 14-bit CC 等非标准 CC 通道时，解除任何残留显式包络覆写
                         if (g_explicitBindings.erase(k) > 0) SaveProjectBindings();
                     }
                 }

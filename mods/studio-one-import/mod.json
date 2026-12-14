@@ -1,0 +1,13 @@
+{
+  "id": "studio-one-import",
+  "name": "Studio One 工程导入 (.song)",
+  "version": "1.0.0",
+  "priority": 32,
+  "enabled": true,
+  "description": "原生无依赖解析 Studio One / Fender Studio Pro .song 工程（ZIP + XML + UBJSON .musicx），完整导入速度/拍号变化、五度圈和弦轨（无缝联动 RMF 和弦轨）、标记与超标记编排区间、歌词轨（独立歌词轨 + MIDI 歌词元数据）、MIDI 音符与延音/CC 包络、文件夹层级与音频轨道。",
+  "native": {
+    "sources": [
+      "native/studio_one_import_mod.cpp"
+    ]
+  }
+}
