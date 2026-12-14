@@ -269,8 +269,11 @@ MediaTrack* FindChordTrack(ReaProject* proj = nullptr) {
             return tr;
         }
         buf[0] = '\0';
-        if (GetSetMediaTrackInfo_String(tr, "P_NAME", buf, false) && std::string(buf) == "RMF Chord Track") {
-            return tr;
+        if (GetSetMediaTrackInfo_String(tr, "P_NAME", buf, false)) {
+            const std::string name(buf);
+            if (name == "RMF Chord Track" || name == "和弦轨 (RMF Chord Track)") {
+                return tr;
+            }
         }
     }
     return nullptr;
@@ -2033,8 +2036,55 @@ public:
             }
         });
 
-        openWbToken_ = EventBus::Subscribe("chord_track.open_workbench", [](const EventPayload&) {
-            ReaperBridge::PostUiTask([]() { ShowChordWorkbench(); });
+        refreshToken_ = EventBus::Subscribe("chord_track.refresh", [](const EventPayload& ev) {
+            const std::string firstChord = ev.GetString("first_chord");
+            ReaperBridge::PostUiTask([firstChord]() {
+                g_cachedChordTrack = nullptr;
+                g_lastTrackLookupTick = 0;
+                g_lastBroadcastSig.clear();
+                g_lastPolledPos = -9999.0;
+                g_cachedChordTrack = FindChordTrack(nullptr);
+
+                std::string targetSym = firstChord;
+                if (targetSym.empty() && g_cachedChordTrack && CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value) {
+                    const int n = CountTrackMediaItems(g_cachedChordTrack);
+                    double bestPos = 1e18;
+                    MediaItem* firstItem = nullptr;
+                    for (int i = 0; i < n; ++i) {
+                        MediaItem* it = GetTrackMediaItem(g_cachedChordTrack, i);
+                        if (!it) continue;
+                        const double p = GetMediaItemInfo_Value(it, "D_POSITION");
+                        if (p < bestPos) {
+                            bestPos = p;
+                            firstItem = it;
+                        }
+                    }
+                    theory::ChordSpec spec;
+                    if (firstItem && ReadChordFromItem(firstItem, spec)) {
+                        targetSym = spec.FormatLabel(false);
+                    }
+                }
+                if (!targetSym.empty()) {
+                    SelectReferenceChord(targetSym, false);
+                }
+                g_lastPollTick = 0;
+                PollActiveChordAndBroadcast();
+            });
+        });
+
+        openWbToken_ = EventBus::Subscribe("chord_track.open_workbench", [](const EventPayload& ev) {
+            const std::string firstChord = ev.GetString("first_chord");
+            ReaperBridge::PostUiTask([firstChord]() {
+                g_cachedChordTrack = nullptr;
+                g_lastTrackLookupTick = 0;
+                g_lastBroadcastSig.clear();
+                g_lastPolledPos = -9999.0;
+                g_cachedChordTrack = FindChordTrack(nullptr);
+                if (!firstChord.empty()) {
+                    SelectReferenceChord(firstChord, false);
+                }
+                ShowChordWorkbench();
+            });
         });
 
         dialogToken_ = Win32DialogObserver::Subscribe([](const WindowEvent& ev) {
@@ -2103,6 +2153,10 @@ public:
             EventBus::Unsubscribe(scaleSyncToken_);
             scaleSyncToken_ = 0;
         }
+        if (refreshToken_) {
+            EventBus::Unsubscribe(refreshToken_);
+            refreshToken_ = 0;
+        }
         if (openWbToken_) {
             EventBus::Unsubscribe(openWbToken_);
             openWbToken_ = 0;
@@ -2125,6 +2179,7 @@ private:
     uint64_t timerToken_ = 0;
     Win32DialogObserver::Token dialogToken_ = 0;
     EventBus::Token scaleSyncToken_ = 0;
+    EventBus::Token refreshToken_ = 0;
     EventBus::Token openWbToken_ = 0;
 };
 

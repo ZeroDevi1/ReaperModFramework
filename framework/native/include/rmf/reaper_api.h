@@ -16,6 +16,7 @@
 #define REAPERAPI_WANT_CountTrackMediaItems
 #define REAPERAPI_WANT_CountTracks
 #define REAPERAPI_WANT_CreateNewMIDIItemInProj
+#define REAPERAPI_WANT_CreateTrackSend
 #define REAPERAPI_WANT_DeleteEnvelopePointEx
 #define REAPERAPI_WANT_DeleteEnvelopePointRange
 #define REAPERAPI_WANT_DeleteProjectMarkerByIndex
@@ -99,6 +100,7 @@
 #define REAPERAPI_WANT_SetMediaTrackInfo_Value
 #define REAPERAPI_WANT_SetProjExtState
 #define REAPERAPI_WANT_SetTempoTimeSigMarker
+#define REAPERAPI_WANT_SetTrackSendInfo_Value
 #define REAPERAPI_WANT_ShowMessageBox
 #define REAPERAPI_WANT_StuffMIDIMessage
 #define REAPERAPI_WANT_TimeMap2_QNToTime
@@ -115,7 +117,10 @@
 #define REAPERAPI_WANT_TrackFX_GetNumParams
 #define REAPERAPI_WANT_TrackFX_GetParamEx
 #define REAPERAPI_WANT_TrackFX_GetParamName
+#define REAPERAPI_WANT_TrackFX_SetEnabled
+#define REAPERAPI_WANT_TrackFX_SetNamedConfigParm
 #define REAPERAPI_WANT_TrackFX_SetParamNormalized
+#define REAPERAPI_WANT_TrackFX_SetPreset
 #define REAPERAPI_WANT_TrackFX_Show
 #define REAPERAPI_WANT_TrackList_AdjustWindows
 #define REAPERAPI_WANT_Undo_BeginBlock2
