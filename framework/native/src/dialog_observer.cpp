@@ -39,6 +39,9 @@ BOOL CALLBACK FindListViewChildProc(HWND child, LPARAM lParam) {
 
 bool IsInterestingDialogOrTableWindow(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return false;
+    // 主窗口本身永不视为表格弹窗，避免启动期对主界面数百个子控件执行 O(N^2) 递归扫描
+    if (hwnd == ReaperBridge::MainHwnd()) return false;
+
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid != g_targetPid) return false;
@@ -50,7 +53,22 @@ bool IsInterestingDialogOrTableWindow(HWND hwnd) {
     if (_wcsicmp(cls, L"#32770") == 0) {
         return true;
     }
-    // REAPER 可停靠/工具窗口（如 Track Manager、Project Bay、Actions 等）或含 SysListView32 的子容器
+
+    // 过滤普通子控件与工具栏/视图，避免启动画面与主窗口初始化期间产生海量无效 EnumChildWindows
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_CHILD) != 0) {
+        return false;
+    }
+    if (_wcsicmp(cls, L"Button") == 0 || _wcsicmp(cls, L"Static") == 0 ||
+        _wcsicmp(cls, L"Edit") == 0 || _wcsicmp(cls, L"ScrollBar") == 0 ||
+        _wcsicmp(cls, L"ComboBox") == 0 || _wcsicmp(cls, L"ToolbarWindow32") == 0 ||
+        _wcsicmp(cls, L"msctls_statusbar32") == 0 || _wcsicmp(cls, L"tooltips_class32") == 0 ||
+        _wcsicmp(cls, L"REAPERmidiview") == 0 || _wcsicmp(cls, L"REAPERpianoview") == 0 ||
+        _wcsicmp(cls, L"REAPERTrackListWindow") == 0 || _wcsicmp(cls, L"REAPERTimeDisplay") == 0) {
+        return false;
+    }
+
+    // 顶层 REAPER 可停靠/工具窗口（如 Track Manager、Project Bay、Actions 等）仅检查是否含 SysListView32
     bool hasListView = false;
     EnumChildWindows(hwnd, FindListViewChildProc, reinterpret_cast<LPARAM>(&hasListView));
     return hasListView;
@@ -60,7 +78,20 @@ void DispatchEvent(HWND hwnd, WindowEventKind kind) {
     if (!g_running.load(std::memory_order_acquire) || !hwnd) {
         return;
     }
+    if (kind == WindowEventKind::Destroyed) {
+        // 销毁事件仅针对顶层窗口或 #32770 弹窗派发，跳过普通子控件以降低热路径锁争用
+        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if ((style & WS_CHILD) != 0) {
+            wchar_t cls[32] = {};
+            if (GetClassNameW(hwnd, cls, 32) <= 0 || _wcsicmp(cls, L"#32770") != 0) {
+                return;
+            }
+        }
+    }
     bool isDlg = (kind == WindowEventKind::Destroyed) ? true : IsInterestingDialogOrTableWindow(hwnd);
+    if (!isDlg && kind != WindowEventKind::Destroyed) {
+        return;
+    }
     WindowEvent evt{hwnd, kind, isDlg};
 
     std::vector<Win32DialogObserver::Callback> callbacks;

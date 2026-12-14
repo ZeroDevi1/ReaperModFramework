@@ -3222,10 +3222,11 @@ void LoadMidiToolbarMetricsOnce() {
 
 int EstimateMidiToolbarContentWidth(int tbHeight) noexcept {
     LoadMidiToolbarMetricsOnce();
-    const double h = static_cast<double>(std::clamp(tbHeight, 22, 76));
-    const double btnW = h * 0.855;
-    const double sepW = h * 0.425;
-    return static_cast<int>(std::lround(g_midiTbBtnCount * btnW + g_midiTbSepCount * sepW)) + 16;
+    const double h = static_cast<double>(std::clamp(tbHeight, 22, 84));
+    // REAPER 图标按钮按正方形渲染（宽≈高），保留左右余量确保 100%~200% DPI 末尾按钮永不被裁切
+    const double btnW = h * 1.01;
+    const double sepW = h * 0.46;
+    return static_cast<int>(std::lround(g_midiTbBtnCount * btnW + g_midiTbSepCount * sepW)) + 32;
 }
 
 HWND FindDockedTopToolbarChild(HWND edHwnd, HWND mv, HWND pv) noexcept {

@@ -15,6 +15,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include <shlobj.h>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -40,9 +41,42 @@ constexpr uint32_t LiceRgb(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) noe
            static_cast<uint32_t>(b);
 }
 
+// 动态加载 uxtheme!SetWindowTheme 实现 Windows 11 原生深色控件（列表/表头/下拉框/按钮/滚动条）
+using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
+void ApplyNativeDarkTheme(HWND h, const wchar_t* themeName = L"DarkMode_Explorer") noexcept {
+    if (!h) return;
+    static SetWindowThemeFn fn = []() -> SetWindowThemeFn {
+        HMODULE m = LoadLibraryW(L"uxtheme.dll");
+        return m ? reinterpret_cast<SetWindowThemeFn>(GetProcAddress(m, "SetWindowTheme")) : nullptr;
+    }();
+    if (fn) {
+        fn(h, themeName, nullptr);
+    }
+}
+
+double GetWindowDpiScale(HWND hwnd) noexcept {
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    static GetDpiForWindowFn fn = []() -> GetDpiForWindowFn {
+        HMODULE m = GetModuleHandleW(L"user32.dll");
+        return m ? reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(m, "GetDpiForWindow")) : nullptr;
+    }();
+    if (fn && hwnd) {
+        const UINT dpi = fn(hwnd);
+        if (dpi >= 96 && dpi <= 384) return static_cast<double>(dpi) / 96.0;
+    }
+    return 1.0;
+}
+
 // ============================================================================
-// 表达映射数据模型（兼容 Cubase .expressionmap 与 Reaticulate .reabank）
+// 表达映射数据模型（明确区分 Cubase .expressionmap 与 Reaticulate .reabank）
 // ============================================================================
+enum class MapSourceFormat : int {
+    BuiltIn = 0,
+    CubaseExpressionMap = 1,
+    ReaticulateReabank = 2,
+    Custom = 3,
+};
+
 enum class ExprOutType : int {
     KeyswitchNote = 0,  // 音符开键位开关 (Note On + 短脉冲 Note Off)
     MidiCC = 1,         // CC 控制器值
@@ -52,7 +86,7 @@ enum class ExprOutType : int {
 
 struct ExprOutputEvent {
     ExprOutType type = ExprOutType::KeyswitchNote;
-    int data1 = 36;  // Note (0..127) / CC (0..127) / Target Channel (1..16) / PC (0..127)
+    int data1 = 24;  // Note (0..127) / CC (0..127) / Target Channel (1..16) / PC (0..127)
     int data2 = 120; // Velocity (1..127) / CC Value (0..127)
     int channel = 0; // 0 = 跟随输入通道, 1..16 = 指定输出通道
 };
@@ -69,9 +103,11 @@ struct ArticulationSlot {
 struct ExpressionMapDef {
     std::string id;
     std::string name;
+    std::string category = "内置精选"; // 厂商/分类（Reabank //! g="..." 或 Cubase 文件夹名）
+    MapSourceFormat format = MapSourceFormat::BuiltIn;
     bool builtIn = false;
-    int bankMsb = 64; // Reaticulate / MIDI 标准自定义库 MSB (0..127)
-    int bankLsb = 0;  // 自定义库 LSB (0..127)
+    int bankMsb = 64;
+    int bankLsb = 0;
     std::vector<ArticulationSlot> slots;
 };
 
@@ -169,15 +205,20 @@ struct ExprEditorRecord {
     HWND pianoViewHwnd = nullptr;
     bool subclassed = false;
     int scrollRow = 0;
+    int rowHeight = 0; // 0 = 首次按 REAPER DPI 自动初始化（100%=28px, 150%=42px），支持 22..72px 自由缩放
     int hoverSlotIdx = -1;
+    uint32_t collapsedGroupMask = 0; // bit (group-1) = 1 表示折叠该分组
+    RECT zoomOutRc{};
+    RECT zoomInRc{};
 };
 
 struct LaneRowLayout {
     bool isGroupHeader = false;
+    bool collapsed = false;
     int group = 1;
     int slotIdx = -1;
     int topY = 0;
-    int height = 20;
+    int height = 28;
 };
 
 struct NativeMenuCtx {
@@ -198,13 +239,10 @@ struct MenuCmdAction {
         UnbindLaneAsExpr,
         ImportCubase,
         ImportReabank,
-        InsertSlotAtCursor,
-        DeleteEventAtCursor,
+        ImportFolder,
     };
     Kind kind = Kind::None;
     std::string strArg;
-    int intArg = -1;
-    double dblArg = 0.0;
 };
 
 // ============================================================================
@@ -229,9 +267,9 @@ bool g_modEnabled = true;
 int g_detectedBankProgLaneType = kDefaultBankProgLaneType;
 
 std::vector<ExpressionMapDef> g_maps;
-std::map<std::string, std::string> g_trackToMapId; // trackGuid -> mapId
-std::set<LaneKey> g_explicitExprLanes;             // 手动指定为表达映射的非 Bank/Program 通道
-std::set<LaneKey> g_optedOutExprLanes;             // 显式切回原生 Bank/Program 显示的通道
+std::map<std::string, std::string> g_trackToMapId;
+std::set<LaneKey> g_explicitExprLanes;
+std::set<LaneKey> g_optedOutExprLanes;
 
 std::array<ExprEditorRecord, kExprEditorRingSize> g_editors = {};
 size_t g_editorNext = 0;
@@ -244,44 +282,131 @@ ULONGLONG g_lastTickMs = 0;
 thread_local NativeMenuCtx* g_tlsMenuCtx = nullptr;
 std::unordered_map<UINT, MenuCmdAction> g_menuActions;
 
-// Setup 窗口状态
-HWND g_setupHwnd = nullptr;
-HWND g_renameEditHwnd = nullptr;
-bool g_setupClassRegistered = false;
-int g_selMapIdx = 0;
-int g_selSlotIdx = 0;
-int g_slotScrollY = 0;
-int g_mapScrollY = 0;
-int g_pianoBaseOctave = 2; // 2 -> MIDI 24..47 (C0..B1 in Cubase C3=60 notation)
-std::string g_setupStatusMsg;
-
-struct UiHitBtn {
-    RECT rc{};
-    int id = 0;
-    int arg = 0;
-};
-std::vector<UiHitBtn> g_uiHits;
-int g_hoverHitId = 0;
-int g_hoverHitArg = -1;
-
-// Cubase 调色板（柔和饱和、高辨识度）
 constexpr std::array<uint32_t, 12> kPalette = {
-    0x5AA8DCu, // 天蓝
-    0x59BA9Du, // 翡翠青
-    0x78C957u, // 嫩叶绿
-    0xB662D6u, // 兰花紫
-    0x4EC2C7u, // 湖水青
-    0xE0567Eu, // 莓果红
-    0xE69A45u, // 琥珀橙
-    0xD9C44Cu, // 暖麦黄
-    0x708CE8u, // 钴蓝
-    0xD96D55u, // 珊瑚红
-    0x8EA3B5u, // 钢蓝灰
-    0xC474B5u, // 玫瑰紫
+    0x5AA8DCu, 0x59BA9Du, 0x78C957u, 0xB662D6u,
+    0x4EC2C7u, 0xE0567Eu, 0xE69A45u, 0xD9C44Cu,
+    0x708CE8u, 0xD96D55u, 0x8EA3B5u, 0xC474B5u,
 };
 
 // ============================================================================
-// 基础工具函数
+// 原生 Win32 表达映射管理器控件句柄与状态
+// ============================================================================
+enum CtrlId : int {
+    IDC_LBL_TRACK = 1001,
+    IDC_BTN_BIND = 1002,
+    IDC_BTN_IMP_CUBASE = 1003,
+    IDC_BTN_IMP_REABANK = 1004,
+    IDC_BTN_IMP_FOLDER = 1005,
+    IDC_BTN_AUDITION = 1006,
+
+    IDC_EDIT_SEARCH = 1101,
+    IDC_CMB_FORMAT = 1102,
+    IDC_CMB_CATEGORY = 1103,
+    IDC_LV_MAPS = 1104,
+    IDC_BTN_MAP_NEW = 1105,
+    IDC_BTN_MAP_DUP = 1106,
+    IDC_BTN_MAP_DEL = 1107,
+
+    IDC_LV_SLOTS = 1201,
+    IDC_BTN_SLOT_ADD = 1202,
+    IDC_BTN_SLOT_UP = 1203,
+    IDC_BTN_SLOT_DOWN = 1204,
+    IDC_BTN_SLOT_DEL = 1205,
+    IDC_BTN_SLOT_COLOR = 1206,
+    IDC_BTN_OCT_DOWN = 1207,
+    IDC_BTN_OCT_UP = 1208,
+    IDC_PIANO_CTRL = 1209,
+
+    IDC_EDIT_SLOT_NAME = 1301,
+    IDC_CMB_SLOT_GROUP = 1302,
+    IDC_CMB_SLOT_MODE = 1303,
+    IDC_CMB_OUT_TYPE = 1304,
+    IDC_CMB_DATA1 = 1305,
+    IDC_EDIT_DATA2 = 1306,
+    IDC_BTN_D2_64 = 1307,
+    IDC_BTN_D2_100 = 1308,
+    IDC_BTN_D2_120 = 1309,
+    IDC_BTN_D2_127 = 1310,
+    IDC_CMB_OUT_CH = 1311,
+    IDC_BTN_APPLY_SYNC = 1312,
+
+    IDC_LBL_STATUS = 1401,
+};
+
+struct NativeManagerUi {
+    HWND hwnd = nullptr;
+    bool classRegistered = false;
+    bool pianoClassRegistered = false;
+    bool updatingControls = false;
+
+    HFONT fontNorm = nullptr;
+    HFONT fontBold = nullptr;
+    HBRUSH brDialog = nullptr;
+    HBRUSH brEdit = nullptr;
+
+    // 控件句柄
+    HWND lblTrack = nullptr;
+    HWND btnBind = nullptr;
+    HWND btnImpCubase = nullptr;
+    HWND btnImpReabank = nullptr;
+    HWND btnImpFolder = nullptr;
+    HWND btnAudition = nullptr;
+
+    HWND grpLeft = nullptr;
+    HWND editSearch = nullptr;
+    HWND cmbFormat = nullptr;
+    HWND cmbCategory = nullptr;
+    HWND lvMaps = nullptr;
+    HWND btnMapNew = nullptr;
+    HWND btnMapDup = nullptr;
+    HWND btnMapDel = nullptr;
+
+    HWND grpMid = nullptr;
+    HWND lvSlots = nullptr;
+    HWND btnSlotAdd = nullptr;
+    HWND btnSlotUp = nullptr;
+    HWND btnSlotDown = nullptr;
+    HWND btnSlotDel = nullptr;
+    HWND btnSlotColor = nullptr;
+    HWND btnOctDown = nullptr;
+    HWND btnOctUp = nullptr;
+    HWND pianoCtrl = nullptr;
+
+    HWND grpRight = nullptr;
+    HWND lblSlotName = nullptr;
+    HWND editSlotName = nullptr;
+    HWND lblSlotGroup = nullptr;
+    HWND cmbSlotGroup = nullptr;
+    HWND lblSlotMode = nullptr;
+    HWND cmbSlotMode = nullptr;
+    HWND lblOutType = nullptr;
+    HWND cmbOutType = nullptr;
+    HWND lblData1 = nullptr;
+    HWND cmbData1 = nullptr;
+    HWND lblData2 = nullptr;
+    HWND editData2 = nullptr;
+    HWND btnD2_64 = nullptr;
+    HWND btnD2_100 = nullptr;
+    HWND btnD2_120 = nullptr;
+    HWND btnD2_127 = nullptr;
+    HWND lblOutCh = nullptr;
+    HWND cmbOutCh = nullptr;
+    HWND btnApplySync = nullptr;
+
+    HWND lblStatus = nullptr;
+    RECT leftPanelRc{};
+    RECT midPanelRc{};
+    RECT rightPanelRc{};
+
+    std::vector<int> filteredMapIndices;
+    int selectedMapIdx = 0;
+    int selectedSlotIdx = 0;
+    int pianoBaseOctave = 2; // C0..B1
+    std::string statusText;
+} g_ui;
+
+// ============================================================================
+// 基础辅助工具
 // ============================================================================
 std::wstring Utf8ToWide(const std::string& utf8) {
     if (utf8.empty()) return {};
@@ -307,6 +432,13 @@ std::string Trim(std::string s) {
     return s;
 }
 
+std::string ToLowerAscii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
 std::string SanitizeId(const std::string& s) {
     std::string out;
     out.reserve(s.size());
@@ -319,6 +451,16 @@ std::string SanitizeId(const std::string& s) {
     return out;
 }
 
+const char* FormatShortName(MapSourceFormat fmt) noexcept {
+    switch (fmt) {
+        case MapSourceFormat::CubaseExpressionMap: return "Cubase Map";
+        case MapSourceFormat::ReaticulateReabank: return "Reabank";
+        case MapSourceFormat::Custom: return "自定义";
+        case MapSourceFormat::BuiltIn:
+        default: return "内置预设";
+    }
+}
+
 std::string MidiNoteToCubaseName(int note) {
     static constexpr const char* kNames[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
     note = std::clamp(note, 0, 127);
@@ -327,6 +469,27 @@ std::string MidiNoteToCubaseName(int note) {
     char buf[16] = {};
     snprintf(buf, sizeof(buf), "%s%d", kNames[pc], oct);
     return buf;
+}
+
+int EstimateUtf8DisplayWidthPx(const std::string& s, int fontPx) noexcept {
+    int px = 0;
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            px += (fontPx * 6) / 10 + 1;
+            ++i;
+        } else if ((c & 0xE0) == 0xC0) {
+            px += fontPx;
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            px += fontPx + 1; // 汉字等宽
+            i += 3;
+        } else {
+            px += fontPx + 2;
+            i += 4;
+        }
+    }
+    return px;
 }
 
 COLORREF RgbToColorRef(uint32_t rgb) noexcept {
@@ -370,10 +533,30 @@ MediaTrack* GetActiveTargetTrack() noexcept {
     if (GetSelectedTrack) {
         if (MediaTrack* tr = GetSelectedTrack(nullptr, 0)) return tr;
     }
-    if (GetLastTouchedTrack) {
-        return GetLastTouchedTrack();
-    }
+    if (GetLastTouchedTrack) return GetLastTouchedTrack();
     return nullptr;
+}
+
+HICON ResolveReaperAppIcon(bool smallIcon) noexcept {
+    HWND mainHwnd = ReaperBridge::MainHwnd();
+    if (mainHwnd && IsWindow(mainHwnd)) {
+        if (auto ic = reinterpret_cast<HICON>(SendMessageW(mainHwnd, WM_GETICON, smallIcon ? ICON_SMALL : ICON_BIG, 0))) {
+            return ic;
+        }
+        if (auto ic = reinterpret_cast<HICON>(GetClassLongPtrW(mainHwnd, smallIcon ? GCLP_HICONSM : GCLP_HICON))) {
+            return ic;
+        }
+    }
+    if (HMODULE exeMod = GetModuleHandleW(nullptr)) {
+        const int cx = GetSystemMetrics(smallIcon ? SM_CXSMICON : SM_CXICON);
+        const int cy = GetSystemMetrics(smallIcon ? SM_CYSMICON : SM_CYICON);
+        for (WORD id : {static_cast<WORD>(101), static_cast<WORD>(100), static_cast<WORD>(1)}) {
+            if (auto ic = static_cast<HICON>(LoadImageW(exeMod, MAKEINTRESOURCEW(id), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR))) {
+                return ic;
+            }
+        }
+    }
+    return LoadIconW(nullptr, IDI_APPLICATION);
 }
 
 ExpressionMapDef* FindMapById(const std::string& id) noexcept {
@@ -394,7 +577,7 @@ ExpressionMapDef* GetTrackBoundMap(MediaTrack* tr) noexcept {
 
 void EnsureLiceFont(int px) noexcept {
     if (!g_lice.TextReady()) return;
-    px = std::clamp(px, 10, 22);
+    px = std::clamp(px, 12, 26);
     if (g_liceFont && g_liceFontPx == px) return;
     if (g_liceFont) {
         g_lice.destroyFont(g_liceFont);
@@ -406,7 +589,8 @@ void EnsureLiceFont(int px) noexcept {
     if (!hf) return;
     g_liceFont = g_lice.createFont();
     if (g_liceFont) {
-        g_lice.setFromHFont(g_liceFont, hf, 1); // LICE_FONT_FLAG_OWNS_HFONT
+        // 关键：LICE_FONT_FLAG_OWNS_HFONT = 512（1 为 LICE_FONT_FLAG_VERTICAL，切勿传 1！）
+        g_lice.setFromHFont(g_liceFont, hf, 512);
         g_liceFontPx = px;
     } else {
         DeleteObject(hf);
@@ -421,8 +605,36 @@ void ReleaseLiceFont() noexcept {
     g_liceFontPx = 0;
 }
 
+std::string FormatSlotTriggerSummary(const ArticulationSlot& slot) {
+    if (slot.outputs.empty()) return "---";
+    const auto& o = slot.outputs.front();
+    std::string s;
+    if (o.type == ExprOutType::KeyswitchNote) {
+        s = "音符开 " + MidiNoteToCubaseName(o.data1) + " · 力度 " + std::to_string(o.data2);
+    } else if (o.type == ExprOutType::MidiCC) {
+        s = "CC" + std::to_string(o.data1) + " = " + std::to_string(o.data2);
+    } else if (o.type == ExprOutType::ChannelReroute) {
+        s = "通道路由 CH " + std::to_string(std::clamp(o.data1, 1, 16));
+    } else {
+        s = "Program Change " + std::to_string(o.data1);
+    }
+    if (o.channel >= 1 && o.channel <= 16) {
+        s += " [CH " + std::to_string(o.channel) + "]";
+    }
+    return s;
+}
+
+std::string FormatSlotShortHint(const ArticulationSlot& slot) {
+    if (slot.outputs.empty()) return {};
+    const auto& o = slot.outputs.front();
+    if (o.type == ExprOutType::KeyswitchNote) return MidiNoteToCubaseName(o.data1);
+    if (o.type == ExprOutType::MidiCC) return "CC" + std::to_string(o.data1);
+    if (o.type == ExprOutType::ChannelReroute) return "CH" + std::to_string(std::clamp(o.data1, 1, 16));
+    return "PC" + std::to_string(o.data1);
+}
+
 // ============================================================================
-// 内置高实用度预设库（含 Ample Guitar / 管弦乐弦乐 / 独奏弦乐 / 铜管木管）
+// 内置高实用度预设库
 // ============================================================================
 ArticulationSlot MakeKsSlot(const char* name, int group, uint32_t color, int program, int note, int vel = 120) {
     ArticulationSlot s;
@@ -437,39 +649,40 @@ ArticulationSlot MakeKsSlot(const char* name, int group, uint32_t color, int pro
 void InitBuiltInPresets() {
     g_maps.clear();
 
-    // 1. Ample Guitar SC/LP/PF（直接对应 Cubase 示例图）
     {
         ExpressionMapDef m;
         m.id = "builtin_ample_guitar";
         m.name = "Ample Guitar SC/LP/PF";
+        m.category = "吉他 / Ample Sound";
+        m.format = MapSourceFormat::BuiltIn;
         m.builtIn = true;
         m.bankMsb = 64;
         m.bankLsb = 1;
         m.slots = {
-            MakeKsSlot("长音", 1, 0x5AA8DCu, 0, 24, 120),             // C0
-            MakeKsSlot("泛音", 1, 0x5AA8DCu, 1, 25, 120),             // C#0
-            MakeKsSlot("闷音", 1, 0x59BA9Du, 2, 26, 120),             // D0
-            MakeKsSlot("无头/尾滑音", 1, 0x4EC2C7u, 3, 27, 120),      // D#0
-            MakeKsSlot("滑音", 1, 0x5AA8DCu, 4, 28, 120),             // E0
-            MakeKsSlot("击勾", 1, 0x5AA8DCu, 5, 29, 120),             // F0
-            MakeKsSlot("上滑音", 1, 0x5AA8DCu, 6, 30, 120),           // F#0
-            MakeKsSlot("滑弦噪音", 2, 0x78C957u, 7, 31, 110),         // G0
-            MakeKsSlot("拍弦声", 2, 0x78C957u, 8, 32, 110),           // G#0
-            MakeKsSlot("手掌制音", 2, 0x78C957u, 9, 33, 120),         // A0
-            MakeKsSlot("扫弦噪音-切音扫", 2, 0xB662D6u, 10, 34, 115), // A#0
-            MakeKsSlot("扫弦噪音-低品下扫", 2, 0x78C957u, 11, 35, 115),// B0
-            MakeKsSlot("扫弦噪音-高品上扫", 2, 0x4EC2C7u, 12, 36, 115),// C1
-            MakeKsSlot("指弹模式", 3, 0xE0567Eu, 13, 38, 120),        // D1
-            MakeKsSlot("扫弦模式", 3, 0xE69A45u, 14, 40, 120),        // E1
+            MakeKsSlot("长音", 1, 0x5AA8DCu, 0, 24, 120),
+            MakeKsSlot("泛音", 1, 0x5AA8DCu, 1, 25, 120),
+            MakeKsSlot("闷音", 1, 0x59BA9Du, 2, 26, 120),
+            MakeKsSlot("无头/尾滑音", 1, 0x4EC2C7u, 3, 27, 120),
+            MakeKsSlot("滑音", 1, 0x5AA8DCu, 4, 28, 120),
+            MakeKsSlot("击勾", 1, 0x5AA8DCu, 5, 29, 120),
+            MakeKsSlot("上滑音", 1, 0x5AA8DCu, 6, 30, 120),
+            MakeKsSlot("滑弦噪音", 2, 0x78C957u, 7, 31, 110),
+            MakeKsSlot("拍弦声", 2, 0x78C957u, 8, 32, 110),
+            MakeKsSlot("手掌制音", 2, 0x78C957u, 9, 33, 120),
+            MakeKsSlot("扫弦噪音-切音扫", 2, 0xB662D6u, 10, 34, 115),
+            MakeKsSlot("扫弦噪音-低品下扫", 2, 0x78C957u, 11, 35, 115),
+            MakeKsSlot("扫弦噪音-高品上扫", 2, 0x4EC2C7u, 12, 36, 115),
+            MakeKsSlot("指弹模式", 3, 0xE0567Eu, 13, 38, 120),
+            MakeKsSlot("扫弦模式", 3, 0xE69A45u, 14, 40, 120),
         };
         g_maps.push_back(std::move(m));
     }
-
-    // 2. 通用管弦乐弦乐
     {
         ExpressionMapDef m;
         m.id = "builtin_orch_strings";
         m.name = "通用管弦乐弦乐 (Strings)";
+        m.category = "管弦乐 / 弦乐";
+        m.format = MapSourceFormat::BuiltIn;
         m.builtIn = true;
         m.bankMsb = 64;
         m.bankLsb = 2;
@@ -487,12 +700,12 @@ void InitBuiltInPresets() {
         };
         g_maps.push_back(std::move(m));
     }
-
-    // 3. 独奏小提琴 / 大提琴
     {
         ExpressionMapDef m;
         m.id = "builtin_solo_strings";
         m.name = "独奏弦乐 (Solo Violin / Cello)";
+        m.category = "管弦乐 / 弦乐";
+        m.format = MapSourceFormat::BuiltIn;
         m.builtIn = true;
         m.bankMsb = 64;
         m.bankLsb = 3;
@@ -507,12 +720,12 @@ void InitBuiltInPresets() {
         };
         g_maps.push_back(std::move(m));
     }
-
-    // 4. 管弦铜管 / 木管
     {
         ExpressionMapDef m;
         m.id = "builtin_brass_winds";
         m.name = "管弦铜管/木管 (Brass & Winds)";
+        m.category = "管弦乐 / 铜管木管";
+        m.format = MapSourceFormat::BuiltIn;
         m.builtIn = true;
         m.bankMsb = 64;
         m.bankLsb = 4;
@@ -530,34 +743,12 @@ void InitBuiltInPresets() {
 }
 
 // ============================================================================
-// 持久化：自定义/导入映射保存到 %APPDATA%\REAPER\RMF_ExpressionMaps.txt
-// 轨道绑定保存到工程 ExtState (RMF_EXPR_MAP)
+// 持久化（保留 format 与 category，兼容 v1/v2 格式）
 // ============================================================================
 std::filesystem::path GetCustomMapsPath() {
     const char* resPath = GetResourcePath ? GetResourcePath() : nullptr;
     if (!resPath || !*resPath) return {};
     return std::filesystem::path(Utf8ToWide(resPath)) / L"RMF_ExpressionMaps.txt";
-}
-
-void SaveCustomMaps() {
-    const auto path = GetCustomMapsPath();
-    if (path.empty()) return;
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) return;
-    ofs << "# RMF Expression Maps v1\n";
-    for (const auto& m : g_maps) {
-        if (m.builtIn) continue;
-        ofs << "MAP|" << m.id << "|" << m.name << "|" << m.bankMsb << "|" << m.bankLsb << "\n";
-        for (const auto& s : m.slots) {
-            ofs << "SLOT|" << s.name << "|" << s.group << "|" << (s.isAttribute ? 1 : 0)
-                << "|" << std::hex << s.colorRgb << std::dec << "|" << s.program;
-            for (const auto& o : s.outputs) {
-                ofs << "|OUT:" << static_cast<int>(o.type) << "," << o.data1 << "," << o.data2 << "," << o.channel;
-            }
-            ofs << "\n";
-        }
-        ofs << "ENDMAP\n";
-    }
 }
 
 std::vector<std::string> SplitChar(const std::string& s, char sep) {
@@ -575,6 +766,28 @@ std::vector<std::string> SplitChar(const std::string& s, char sep) {
     return res;
 }
 
+void SaveCustomMaps() {
+    const auto path = GetCustomMapsPath();
+    if (path.empty()) return;
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return;
+    ofs << "# RMF Expression Maps v2\n";
+    for (const auto& m : g_maps) {
+        if (m.builtIn) continue;
+        ofs << "MAP2|" << m.id << "|" << m.name << "|" << m.bankMsb << "|" << m.bankLsb
+            << "|" << static_cast<int>(m.format) << "|" << m.category << "\n";
+        for (const auto& s : m.slots) {
+            ofs << "SLOT|" << s.name << "|" << s.group << "|" << (s.isAttribute ? 1 : 0)
+                << "|" << std::hex << s.colorRgb << std::dec << "|" << s.program;
+            for (const auto& o : s.outputs) {
+                ofs << "|OUT:" << static_cast<int>(o.type) << "," << o.data1 << "," << o.data2 << "," << o.channel;
+            }
+            ofs << "\n";
+        }
+        ofs << "ENDMAP\n";
+    }
+}
+
 void LoadCustomMaps() {
     const auto path = GetCustomMapsPath();
     if (path.empty() || !std::filesystem::exists(path)) return;
@@ -586,7 +799,7 @@ void LoadCustomMaps() {
     while (std::getline(ifs, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line.empty() || line[0] == '#') continue;
-        if (line.rfind("MAP|", 0) == 0) {
+        if (line.rfind("MAP2|", 0) == 0 || line.rfind("MAP|", 0) == 0) {
             auto parts = SplitChar(line, '|');
             if (parts.size() >= 5) {
                 cur = {};
@@ -595,6 +808,16 @@ void LoadCustomMaps() {
                 cur.builtIn = false;
                 cur.bankMsb = std::clamp(std::atoi(parts[3].c_str()), 0, 127);
                 cur.bankLsb = std::clamp(std::atoi(parts[4].c_str()), 0, 127);
+                if (parts.size() >= 7) {
+                    cur.format = static_cast<MapSourceFormat>(std::clamp(std::atoi(parts[5].c_str()), 0, 3));
+                    cur.category = parts[6].empty() ? "未分类" : parts[6];
+                } else {
+                    if (cur.id.rfind("cubase_", 0) == 0) cur.format = MapSourceFormat::CubaseExpressionMap;
+                    else if (cur.id.rfind("reabank_", 0) == 0) cur.format = MapSourceFormat::ReaticulateReabank;
+                    else cur.format = MapSourceFormat::Custom;
+                    cur.category = (cur.format == MapSourceFormat::CubaseExpressionMap) ? "Cubase 导入" :
+                                   (cur.format == MapSourceFormat::ReaticulateReabank ? "Reabank 导入" : "自定义");
+                }
                 inMap = true;
             }
         } else if (inMap && line.rfind("SLOT|", 0) == 0) {
@@ -700,12 +923,15 @@ bool ImportCubaseExpressionMapFile(const std::wstring& filePath, ExpressionMapDe
     std::string xml((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     if (xml.empty()) return false;
 
+    const std::filesystem::path fp(filePath);
     outMap = {};
     outMap.builtIn = false;
+    outMap.format = MapSourceFormat::CubaseExpressionMap;
+    outMap.category = fp.has_parent_path() ? WideToUtf8(fp.parent_path().filename().wstring()) : "Cubase 表达映射";
+    if (outMap.category.empty()) outMap.category = "Cubase 表达映射";
     outMap.bankMsb = 64;
     outMap.bankLsb = static_cast<int>(10 + (g_maps.size() % 110));
 
-    // 提取顶层映射名称
     const size_t slotsPos = xml.find("name=\"slots\"");
     const std::string head = (slotsPos != std::string::npos) ? xml.substr(0, slotsPos) : xml.substr(0, (std::min)(xml.size(), size_t(2048)));
     size_t nameTag = head.find("<string name=\"name\"");
@@ -716,11 +942,10 @@ bool ImportCubaseExpressionMapFile(const std::wstring& filePath, ExpressionMapDe
         }
     }
     if (outMap.name.empty()) {
-        outMap.name = WideToUtf8(std::filesystem::path(filePath).stem().wstring());
+        outMap.name = WideToUtf8(fp.stem().wstring());
     }
-    outMap.id = "cubase_" + SanitizeId(outMap.name) + "_" + std::to_string(GetTickCount64() % 10000);
+    outMap.id = "cubase_" + SanitizeId(outMap.name) + "_" + std::to_string((GetTickCount64() + g_maps.size()) % 100000);
 
-    // 逐个解析 <obj class="PSoundSlot" ...> ... </obj>
     size_t searchPos = 0;
     int prog = 0;
     while (prog < 128) {
@@ -736,7 +961,6 @@ bool ImportCubaseExpressionMapFile(const std::wstring& filePath, ExpressionMapDe
         slot.program = prog;
         slot.colorRgb = kPalette[static_cast<size_t>(prog) % kPalette.size()];
 
-        // 优先取 USlotVisuals 里的 name 或 description，否则取 slot 自己的 name
         auto findXmlStringVal = [&](const std::string& field) -> std::string {
             const std::string needle = "<string name=\"" + field + "\"";
             const size_t p = block.find(needle);
@@ -765,7 +989,6 @@ bool ImportCubaseExpressionMapFile(const std::wstring& filePath, ExpressionMapDe
         const int colorIdx = findXmlIntVal(block, "color", prog);
         slot.colorRgb = kPalette[static_cast<size_t>(std::abs(colorIdx)) % kPalette.size()];
 
-        // 解析输出事件 POutputEvent (status=144 NoteOn, 176 CC, 192 PC)
         size_t evPos = 0;
         while (true) {
             const size_t pEv = block.find("class=\"POutputEvent\"", evPos);
@@ -796,7 +1019,6 @@ bool ImportCubaseExpressionMapFile(const std::wstring& filePath, ExpressionMapDe
             slot.outputs.push_back(oe);
         }
 
-        // 检查是否有通道修改器 (POutputMapping channel)
         const int chMod = findXmlIntVal(block, "channel", -1);
         if (chMod >= 0 && chMod <= 15 && slot.outputs.empty()) {
             slot.outputs.push_back(ExprOutputEvent{ExprOutType::ChannelReroute, chMod + 1, 0, 0});
@@ -813,14 +1035,27 @@ bool ImportCubaseExpressionMapFile(const std::wstring& filePath, ExpressionMapDe
 }
 
 // ============================================================================
-// 导入器 2：Reaticulate .reabank (Bank MSB LSB + //! o=note:.../cc:.../@ch)
+// 导入器 2：Reaticulate .reabank（提取 //! g="Vendor/Library" 分类与全部 Bank）
 // ============================================================================
+std::string ExtractQuotedMeta(const std::string& meta, const std::string& key) {
+    const std::string needle = key + "=\"";
+    const size_t p = meta.find(needle);
+    if (p == std::string::npos) return {};
+    const size_t s = p + needle.size();
+    const size_t e = meta.find('"', s);
+    if (e == std::string::npos) return {};
+    return meta.substr(s, e - s);
+}
+
 bool ImportReaticulateReabankFile(const std::wstring& filePath, std::vector<ExpressionMapDef>& outMaps) {
     std::ifstream ifs(filePath);
     if (!ifs.is_open()) return false;
 
+    const std::string fileStem = WideToUtf8(std::filesystem::path(filePath).stem().wstring());
     ExpressionMapDef cur;
     bool hasBank = false;
+    std::string pendingBankCategory = fileStem.empty() ? "Reaticulate 库" : fileStem;
+    std::string pendingBankName;
     int pendingGroup = 1;
     uint32_t pendingColor = kPalette[0];
     std::vector<ExprOutputEvent> pendingOutputs;
@@ -840,17 +1075,24 @@ bool ImportReaticulateReabankFile(const std::wstring& filePath, std::vector<Expr
 
         if (line.rfind("//!", 0) == 0) {
             const std::string meta = Trim(line.substr(3));
-            // 提取 g=1..4
+            // 库级元数据：//! g="Vendor/Library" n="Bank Name"
+            const std::string gQuoted = ExtractQuotedMeta(meta, "g");
+            if (!gQuoted.empty()) {
+                pendingBankCategory = gQuoted;
+            }
+            const std::string nQuoted = ExtractQuotedMeta(meta, "n");
+            if (!nQuoted.empty()) {
+                pendingBankName = nQuoted;
+            }
+            // 插槽级元数据：g=1..4
             const size_t gp = meta.find("g=");
             if (gp != std::string::npos && gp + 2 < meta.size() && std::isdigit(static_cast<unsigned char>(meta[gp + 2]))) {
                 pendingGroup = std::clamp(meta[gp + 2] - '0', 1, 4);
             }
-            // 提取 c=#rrggbb 或名称色
             const size_t cp = meta.find("c=#");
             if (cp != std::string::npos && cp + 9 <= meta.size()) {
                 pendingColor = static_cast<uint32_t>(std::strtoul(meta.substr(cp + 3, 6).c_str(), nullptr, 16));
             }
-            // 提取 o=... 输出事件列表 (如 o=note:24,120/cc:32,5/@2)
             const size_t op = meta.find("o=");
             if (op != std::string::npos) {
                 pendingOutputs.clear();
@@ -894,13 +1136,17 @@ bool ImportReaticulateReabankFile(const std::wstring& filePath, std::vector<Expr
             std::string bankName;
             std::getline(iss, bankName);
             bankName = Trim(bankName);
-            if (bankName.empty()) bankName = "Reaticulate Bank " + std::to_string(msb) + "/" + std::to_string(lsb);
+            if (!pendingBankName.empty()) bankName = pendingBankName;
+            if (bankName.empty()) bankName = "Reabank " + std::to_string(msb) + "/" + std::to_string(lsb);
             cur.name = bankName;
-            cur.id = "reabank_" + SanitizeId(bankName) + "_" + std::to_string(msb) + "_" + std::to_string(lsb);
+            cur.category = pendingBankCategory.empty() ? "Reaticulate 库" : pendingBankCategory;
+            cur.format = MapSourceFormat::ReaticulateReabank;
+            cur.id = "reabank_" + SanitizeId(cur.category + "_" + bankName) + "_" + std::to_string(msb) + "_" + std::to_string(lsb);
             cur.builtIn = false;
             cur.bankMsb = std::clamp(msb, 0, 127);
             cur.bankLsb = std::clamp(lsb, 0, 127);
             hasBank = true;
+            pendingBankName.clear();
             pendingGroup = 1;
             pendingOutputs.clear();
             continue;
@@ -935,7 +1181,7 @@ bool ImportReaticulateReabankFile(const std::wstring& filePath, std::vector<Expr
 }
 
 // ============================================================================
-// 零延迟样本级实时转译 JSFX 自动生成与轨道前置部署（位于音源之前）
+// 零延迟样本级实时转译 JSFX 自动生成与轨道前置部署
 // ============================================================================
 std::string JsfxFileNameForMap(const ExpressionMapDef& map) {
     return "RMF_ExprMap_" + SanitizeId(map.id) + ".jsfx";
@@ -957,14 +1203,9 @@ bool GenerateMapTranslatorJsfx(const ExpressionMapDef& map) {
     ofs << "desc:RMF Expression Map - " << map.name << "\n";
     ofs << "slider1:0<0," << (std::max)(1, static_cast<int>(map.slots.size()) - 1) << ",1>Active Slot\n\n";
     ofs << "@init\n";
-    ofs << "bank_msb = -1;\n";
-    ofs << "bank_lsb = -1;\n";
-    ofs << "route_ch = -1;\n";
-    ofs << "note_ch_map = 0; // 128 entries: active outgoing channel per MIDI pitch\n";
-    ofs << "ks_off_q = 256;  // ring of pending keyswitch note-offs: (note, ch, countdown)\n";
-    ofs << "ks_q_cnt = 0;\n";
+    ofs << "bank_msb = -1; bank_lsb = -1; route_ch = -1;\n";
+    ofs << "note_ch_map = 0; ks_off_q = 256; ks_q_cnt = 0;\n";
     ofs << "i = 0; loop(128, note_ch_map[i] = -1; i += 1;);\n\n";
-
     ofs << "function queue_ks(off, ch, note, vel) (\n";
     ofs << "  midisend(off, $x90 | ch, note, vel);\n";
     ofs << "  ks_q_cnt < 32 ? (\n";
@@ -974,9 +1215,7 @@ bool GenerateMapTranslatorJsfx(const ExpressionMapDef& map) {
     ofs << "    ks_q_cnt += 1;\n";
     ofs << "  );\n";
     ofs << ");\n\n";
-
     ofs << "@block\n";
-    ofs << "// 释放上一缓冲周期的键位开关 Note-Off，确保 Kontakt/Ample/Spitfire 稳定触发且永不粘键\n";
     ofs << "qi = 0;\n";
     ofs << "while (qi < ks_q_cnt) (\n";
     ofs << "  ks_off_q[qi * 3 + 2] -= 1;\n";
@@ -988,21 +1227,15 @@ bool GenerateMapTranslatorJsfx(const ExpressionMapDef& map) {
     ofs << "    ks_off_q[qi * 3 + 2] = ks_off_q[ks_q_cnt * 3 + 2];\n";
     ofs << "  ) : (qi += 1;);\n";
     ofs << ");\n\n";
-
     ofs << "while (midirecv(offset, msg1, msg2, msg3)) (\n";
-    ofs << "  status = msg1 & $xF0;\n";
-    ofs << "  ch = msg1 & $x0F;\n";
-    ofs << "  consumed = 0;\n\n";
+    ofs << "  status = msg1 & $xF0; ch = msg1 & $x0F; consumed = 0;\n";
     ofs << "  status == $xB0 && msg2 == 0 ? (\n";
-    ofs << "    bank_msb = msg3;\n";
-    ofs << "    bank_msb == " << map.bankMsb << " ? consumed = 1;\n";
+    ofs << "    bank_msb = msg3; bank_msb == " << map.bankMsb << " ? consumed = 1;\n";
     ofs << "  ) : status == $xB0 && msg2 == 32 ? (\n";
-    ofs << "    bank_lsb = msg3;\n";
-    ofs << "    bank_msb == " << map.bankMsb << " && bank_lsb == " << map.bankLsb << " ? consumed = 1;\n";
+    ofs << "    bank_lsb = msg3; bank_msb == " << map.bankMsb << " && bank_lsb == " << map.bankLsb << " ? consumed = 1;\n";
     ofs << "  ) : status == $xC0 ? (\n";
     ofs << "    (bank_msb == " << map.bankMsb << " && bank_lsb == " << map.bankLsb << ") || bank_msb < 0 ? (\n";
-    ofs << "      prog = msg2;\n";
-    ofs << "      consumed = 1;\n";
+    ofs << "      prog = msg2; consumed = 1;\n";
     for (size_t si = 0; si < map.slots.size(); ++si) {
         const auto& s = map.slots[si];
         ofs << "      prog == " << s.program << " ? (\n";
@@ -1027,14 +1260,12 @@ bool GenerateMapTranslatorJsfx(const ExpressionMapDef& map) {
     ofs << "  ) : (status == $x90 && msg3 > 0) ? (\n";
     ofs << "    out_ch = route_ch >= 0 ? route_ch : ch;\n";
     ofs << "    note_ch_map[msg2] = out_ch;\n";
-    ofs << "    midisend(offset, $x90 | out_ch, msg2, msg3);\n";
-    ofs << "    consumed = 1;\n";
+    ofs << "    midisend(offset, $x90 | out_ch, msg2, msg3); consumed = 1;\n";
     ofs << "  ) : (status == $x80 || (status == $x90 && msg3 == 0)) ? (\n";
     ofs << "    out_ch = note_ch_map[msg2] >= 0 ? note_ch_map[msg2] : (route_ch >= 0 ? route_ch : ch);\n";
     ofs << "    note_ch_map[msg2] = -1;\n";
-    ofs << "    midisend(offset, status | out_ch, msg2, msg3);\n";
-    ofs << "    consumed = 1;\n";
-    ofs << "  );\n\n";
+    ofs << "    midisend(offset, status | out_ch, msg2, msg3); consumed = 1;\n";
+    ofs << "  );\n";
     ofs << "  !consumed ? midisend(offset, msg1, msg2, msg3);\n";
     ofs << ");\n";
     ofs.flush();
@@ -1044,7 +1275,6 @@ bool GenerateMapTranslatorJsfx(const ExpressionMapDef& map) {
 void SyncTrackTranslatorJsfx(MediaTrack* tr, const ExpressionMapDef* map) {
     if (!tr || !TrackFX_GetCount || !TrackFX_GetFXName) return;
 
-    // 清理旧的 RMF Expression Map JSFX
     if (TrackFX_Delete) {
         const int cnt = TrackFX_GetCount(tr);
         for (int i = cnt - 1; i >= 0; --i) {
@@ -1064,7 +1294,6 @@ void SyncTrackTranslatorJsfx(MediaTrack* tr, const ExpressionMapDef* map) {
     const std::string fxQuery = "JS:RMF/" + JsfxFileNameForMap(*map);
     const int addedIdx = TrackFX_AddByName(tr, fxQuery.c_str(), false, -1);
     if (addedIdx > 0 && TrackFX_CopyToTrack) {
-        // 移动到 FX 链最顶端（slot 0），确保永远在 VSTi 音源之前截获并转译
         TrackFX_CopyToTrack(tr, addedIdx, tr, 0, true);
     }
 }
@@ -1085,7 +1314,7 @@ void AuditionArticulationSlot(const ArticulationSlot& slot) {
 }
 
 // ============================================================================
-// MIDI Take 演奏法事件读写（标准 Bank/Program Select：CC0 + CC32 + PC）
+// MIDI Take 演奏法事件读写
 // ============================================================================
 std::vector<ActiveArticulationEvent> ReadTakeArticulations(MediaItem_Take* take, const ExpressionMapDef& map) {
     std::vector<ActiveArticulationEvent> out;
@@ -1095,7 +1324,6 @@ std::vector<ActiveArticulationEvent> ReadTakeArticulations(MediaItem_Take* take,
     MIDI_CountEvts(take, &noteCnt, &ccCnt, &textCnt);
     if (ccCnt <= 0) return out;
 
-    // 扫描 CC0 / CC32 / PC (0xC0)
     struct RawEvt {
         int idx;
         double ppq;
@@ -1132,7 +1360,6 @@ std::vector<ActiveArticulationEvent> ReadTakeArticulations(MediaItem_Take* take,
         } else if (ev.chanmsg == 0xC0) {
             const bool bankMatch = (curMsb < 0) || (curMsb == map.bankMsb && (curLsb < 0 || curLsb == map.bankLsb));
             if (!bankMatch) continue;
-
             int matchedSlot = -1;
             for (size_t si = 0; si < map.slots.size(); ++si) {
                 if (map.slots[si].program == ev.msg2) {
@@ -1170,9 +1397,7 @@ void DeleteArticulationEvent(MediaItem_Take* take, const ActiveArticulationEvent
     if (ae.ccIndexMsb >= 0) indices.push_back(ae.ccIndexMsb);
     std::sort(indices.rbegin(), indices.rend());
     indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
-    for (int idx : indices) {
-        MIDI_DeleteCC(take, idx);
-    }
+    for (int idx : indices) MIDI_DeleteCC(take, idx);
     if (MIDI_Sort) MIDI_Sort(take);
 }
 
@@ -1184,8 +1409,6 @@ void InsertArticulationAtTime(MediaItem_Take* take, const ExpressionMapDef& map,
     const double ppq = MIDI_GetPPQPosFromProjTime(take, projTime);
 
     ScopedUndoBlock undo("RMF: 插入表达映射演奏法");
-
-    // 同一时间点、同一互斥组的旧演奏法先移除，避免重叠打架
     const auto existing = ReadTakeArticulations(take, map);
     for (auto it = existing.rbegin(); it != existing.rend(); ++it) {
         if (it->group == slot.group && std::abs(it->ppq - ppq) <= 15.0) {
@@ -1258,11 +1481,11 @@ double EditorXToProjTime(void* editor, double pxX) noexcept {
 
 double SnapTimeToGrid(double projTime, bool bypassSnap) noexcept {
     if (bypassSnap || !TimeMap2_timeToQN || !TimeMap2_QNToTime) return (std::max)(0.0, projTime);
-    double gridDiv = 0.25; // 默认 1/16 音符
+    double gridDiv = 0.25;
     if (GetSetProjectGrid) {
         double d = 0.0;
         GetSetProjectGrid(nullptr, false, &d, nullptr, nullptr);
-        if (d > 1e-4 && d <= 4.0) gridDiv = d * 4.0; // GetSetProjectGrid 返回全音符比例 -> 转拍数 QN
+        if (d > 1e-4 && d <= 4.0) gridDiv = d * 4.0;
     }
     const double qn = TimeMap2_timeToQN(nullptr, projTime);
     const double snapped = std::round(qn / gridDiv) * gridDiv;
@@ -1292,17 +1515,34 @@ ExprEditorRecord* FindEditorRec(void* editor) noexcept {
 }
 
 // ============================================================================
-// 泳道行布局（按互斥分组 1..4 展开，对应 Cubase 图4）
+// 泳道行布局（支持 Ctrl+滚轮 缩放行高 20..48px、分组折叠与滚动条测算）
 // ============================================================================
+double GetEditorDpiScale(void* editor) noexcept {
+    if (!editor || !g_abi.valid || g_abi.dpiScaleOff <= 0) return 1.0;
+    const int raw = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(editor) + g_abi.dpiScaleOff);
+    if (raw >= 128 && raw <= 1024) return static_cast<double>(raw) / 256.0;
+    return 1.0;
+}
+
+int ResolveEditorRowHeight(void* editor, ExprEditorRecord* rec) noexcept {
+    const double dpi = GetEditorDpiScale(editor);
+    const int defH = std::clamp(static_cast<int>(std::lround(28.0 * dpi)), 24, 52);
+    if (rec) {
+        if (rec->rowHeight <= 0) rec->rowHeight = defH;
+        return std::clamp(rec->rowHeight, 22, 72);
+    }
+    return defH;
+}
+
 std::vector<LaneRowLayout> BuildLaneRowLayouts(
-    const ExpressionMapDef& map, int laneTopY, int laneH, int scrollRow) {
+    const ExpressionMapDef& map, int laneTopY, int laneH, int summaryH,
+    int scrollRow, int rowHeight, uint32_t collapsedMask, int* outTotalLogicalRows = nullptr) {
     std::vector<LaneRowLayout> rows;
-    const int summaryH = 22;
     const int contentTop = laneTopY + summaryH + 2;
     const int contentBot = laneTopY + laneH;
-    if (contentBot <= contentTop + 12) return rows;
+    const int clampedRowH = std::clamp(rowHeight, 22, 72);
+    const int hdrH = std::clamp(clampedRowH - 6, 20, 36);
 
-    // 构建扁平行列表（分组头 + 插槽行）
     std::vector<LaneRowLayout> logical;
     for (int grp = 1; grp <= 4; ++grp) {
         std::vector<int> grpSlots;
@@ -1310,20 +1550,27 @@ std::vector<LaneRowLayout> BuildLaneRowLayouts(
             if (map.slots[i].group == grp) grpSlots.push_back(static_cast<int>(i));
         }
         if (grpSlots.empty()) continue;
+        const bool isCollapsed = ((collapsedMask >> (grp - 1)) & 1u) != 0;
         LaneRowLayout hdr;
         hdr.isGroupHeader = true;
+        hdr.collapsed = isCollapsed;
         hdr.group = grp;
-        hdr.height = 18;
+        hdr.height = hdrH;
         logical.push_back(hdr);
-        for (int si : grpSlots) {
-            LaneRowLayout r;
-            r.isGroupHeader = false;
-            r.group = grp;
-            r.slotIdx = si;
-            r.height = 22;
-            logical.push_back(r);
+        if (!isCollapsed) {
+            for (int si : grpSlots) {
+                LaneRowLayout r;
+                r.isGroupHeader = false;
+                r.group = grp;
+                r.slotIdx = si;
+                r.height = clampedRowH;
+                logical.push_back(r);
+            }
         }
     }
+
+    if (outTotalLogicalRows) *outTotalLogicalRows = static_cast<int>(logical.size());
+    if (contentBot <= contentTop + 12) return rows;
 
     const int maxStart = (std::max)(0, static_cast<int>(logical.size()) - 1);
     const int startIdx = std::clamp(scrollRow, 0, maxStart);
@@ -1339,9 +1586,10 @@ std::vector<LaneRowLayout> BuildLaneRowLayouts(
 }
 
 // ============================================================================
-// 原生 LICE 渲染：Cubase 风格同级表达映射通道（直接绘于 midiview 位图）
+// 原生 LICE 渲染：高可读性、支持垂直缩放的 Cubase 风格同级表达映射通道
 // ============================================================================
-void DrawLiceText(void* bm, const std::string& text, int x, int y, int w, int h, uint32_t color, UINT flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS) noexcept {
+void DrawLiceText(void* bm, const std::string& text, int x, int y, int w, int h, uint32_t color,
+                  UINT flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS) noexcept {
     if (!g_lice.TextReady() || !g_liceFont || text.empty() || w <= 2 || h <= 2) return;
     g_lice.setTextColor(g_liceFont, color);
     RECT rc{x, y, x + w, y + h};
@@ -1361,13 +1609,18 @@ void RenderExpressionMapLane(
     MediaItem_Take* take, MediaItem* item, MediaTrack* tr) {
     if (!g_lice.Ready() || laneH < 24 || viewW < 40) return;
 
-    EnsureLiceFont(12);
+    ExprEditorRecord* rec = FindEditorRec(editor);
+    const double dpi = GetEditorDpiScale(editor);
+    const int rowH = ResolveEditorRowHeight(editor, rec);
+    const int sumH = std::clamp(static_cast<int>(std::lround(26.0 * dpi)), 24, 42);
+    const int fontPx = std::clamp((rowH * 14) / 28, 13, 24);
+    EnsureLiceFont(fontPx);
 
     // 1. 浅灰网格背景（与浅色 Cubase / Studio One 钢琴卷帘浑然一体）
-    g_lice.fillRect(liceBmp, 0, laneTopY, viewW, laneH, LiceRgb(226, 226, 228), 1.0f, 0);
-    g_lice.fillRect(liceBmp, 0, laneTopY, viewW, 2, LiceRgb(82, 84, 88), 1.0f, 0);
+    g_lice.fillRect(liceBmp, 0, laneTopY, viewW, laneH, LiceRgb(228, 229, 232), 1.0f, 0);
+    g_lice.fillRect(liceBmp, 0, laneTopY, viewW, 2, LiceRgb(78, 82, 88), 1.0f, 0);
 
-    // 垂直节拍/小节网格线
+    // 垂直小节/拍网格线
     if (TimeMap2_timeToBeats && TimeMap2_beatsToTime) {
         const double tLeft = (std::max)(0.0, EditorXToProjTime(editor, 0.0));
         const double tRight = EditorXToProjTime(editor, static_cast<double>(viewW));
@@ -1379,32 +1632,34 @@ void RenderExpressionMapLane(
             const double tm = TimeMap2_beatsToTime(nullptr, 0.0, &m);
             const int mx = static_cast<int>(std::lround(ProjTimeToEditorX(editor, tm)));
             if (mx >= 0 && mx < viewW) {
-                g_lice.fillRect(liceBmp, mx, laneTopY + 2, 1, laneH - 2, LiceRgb(184, 186, 190), 1.0f, 0);
+                g_lice.fillRect(liceBmp, mx, laneTopY + 2, 1, laneH - 2, LiceRgb(182, 185, 190), 1.0f, 0);
             }
             for (int b = 1; b < 4; ++b) {
                 const double tb = TimeMap2_beatsToTime(nullptr, static_cast<double>(b), &m);
                 const int bx = static_cast<int>(std::lround(ProjTimeToEditorX(editor, tb)));
                 if (bx >= 0 && bx < viewW) {
-                    g_lice.fillRect(liceBmp, bx, laneTopY + 2, 1, laneH - 2, LiceRgb(208, 210, 214), 1.0f, 0);
+                    g_lice.fillRect(liceBmp, bx, laneTopY + 2, 1, laneH - 2, LiceRgb(208, 211, 216), 1.0f, 0);
                 }
             }
         }
     }
 
+    const int sumY = laneTopY + 2;
+
     const ExpressionMapDef* map = GetTrackBoundMap(tr);
     if (!map) {
-        // 未绑定映射时显示清爽原生引导条，点击即可直接绑定或导入
-        g_lice.fillRect(liceBmp, 0, laneTopY + 2, viewW, 22, LiceRgb(152, 154, 158), 1.0f, 0);
-        DrawLiceText(liceBmp, "声音插槽（未绑定表达映射）", 8, laneTopY + 2, 220, 22, LiceRgb(245, 245, 248));
+        g_lice.fillRect(liceBmp, 0, sumY, viewW, sumH, LiceRgb(142, 146, 152), 1.0f, 0);
+        DrawLiceText(liceBmp, "声音插槽（当前轨道未绑定表达映射）", 10, sumY, static_cast<int>(std::lround(360.0 * dpi)), sumH, LiceRgb(248, 249, 252));
 
-        const int bw = (std::min)(viewW - 24, 520);
+        const int bw = (std::min)(viewW - 32, static_cast<int>(std::lround(760.0 * dpi)));
+        const int bh = static_cast<int>(std::lround(34.0 * dpi));
         const int bx = (viewW - bw) / 2;
-        const int by = laneTopY + (std::max)(30, (laneH - 28) / 2);
-        g_lice.fillRect(liceBmp, bx, by, bw, 28, LiceRgb(58, 60, 66), 0.92f, 0);
-        DrawLiceRectOutline(liceBmp, bx, by, bw, 28, LiceRgb(112, 168, 232), 0.9f);
+        const int by = laneTopY + (std::max)(sumH + 12, (laneH - bh) / 2);
+        g_lice.fillRect(liceBmp, bx, by, bw, bh, LiceRgb(50, 54, 60), 0.94f, 0);
+        DrawLiceRectOutline(liceBmp, bx, by, bw, bh, LiceRgb(92, 158, 232), 0.95f);
         DrawLiceText(liceBmp,
-                     "点击此处为当前轨道绑定表达映射（Ample Guitar / 管弦乐）或导入 .expressionmap / .reabank",
-                     bx + 10, by, bw - 20, 28, LiceRgb(240, 244, 250),
+                     "点击此处打开表达映射管理器，为轨道绑定预设或导入 Cubase .expressionmap / Reaticulate .reabank",
+                     bx + 12, by, bw - 24, bh, LiceRgb(242, 246, 252),
                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         return;
     }
@@ -1417,74 +1672,94 @@ void RenderExpressionMapLane(
         if (len > 0.01) itemEndSec = pos + len;
     }
 
-    // 2. 顶部「声音插槽」总览条（对应 Cubase 图4 顶部的蓝色『滑音』条带）
-    const int sumY = laneTopY + 2;
-    const int sumH = 20;
-    g_lice.fillRect(liceBmp, 0, sumY, viewW, sumH, LiceRgb(146, 148, 152), 1.0f, 0);
-    g_lice.fillRect(liceBmp, 6, sumY + 2, 64, sumH - 4, LiceRgb(112, 114, 118), 1.0f, 0);
-    DrawLiceText(liceBmp, "声音插槽", 10, sumY + 2, 58, sumH - 4, LiceRgb(245, 246, 248));
+    // 2. 顶部「声音插槽」总览条 + 缩放控件（- / +）
+    g_lice.fillRect(liceBmp, 0, sumY, viewW, sumH, LiceRgb(136, 140, 148), 1.0f, 0);
+    const std::string hdrLabel = std::string("声音插槽 · ") + FormatShortName(map->format);
+    const int hdrPillW = std::clamp(EstimateUtf8DisplayWidthPx(hdrLabel, fontPx) + 18, 92, 175);
+    g_lice.fillRect(liceBmp, 6, sumY + 3, hdrPillW, sumH - 6, LiceRgb(72, 76, 84), 1.0f, 0);
+    DrawLiceText(liceBmp, hdrLabel, 12, sumY + 2, hdrPillW - 10, sumH - 4, LiceRgb(248, 250, 254));
 
-    // 计算总览条区间（以分组 1 为主，否则全部事件）
+    // 右上角直接可点的缩放按钮（− / +）
+    const int btnSize = (std::max)(18, sumH - 6);
+    const int btnY = sumY + (sumH - btnSize) / 2;
+    const int zoomInX = viewW - btnSize - 10;
+    const int zoomOutX = zoomInX - btnSize - 6;
+    if (rec) {
+        rec->zoomOutRc = RECT{zoomOutX, btnY, zoomOutX + btnSize, btnY + btnSize};
+        rec->zoomInRc = RECT{zoomInX, btnY, zoomInX + btnSize, btnY + btnSize};
+    }
+
     std::vector<ActiveArticulationEvent> primaryEvts;
     for (const auto& ev : events) {
         if (ev.group == 1) primaryEvts.push_back(ev);
     }
     if (primaryEvts.empty()) primaryEvts = events;
 
+    const int sumClipRight = zoomOutX - 8;
     for (size_t i = 0; i < primaryEvts.size(); ++i) {
         const auto& ev = primaryEvts[i];
         const double endT = (i + 1 < primaryEvts.size()) ? primaryEvts[i + 1].projTime : itemEndSec;
         int x1 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, ev.projTime)));
         int x2 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, endT)));
-        x1 = std::clamp(x1, 74, viewW);
-        x2 = std::clamp(x2, x1 + 6, viewW);
-        if (x2 <= 74 || x1 >= viewW) continue;
+        x1 = std::clamp(x1, hdrPillW + 12, sumClipRight);
+        x2 = std::clamp(x2, x1 + 8, sumClipRight);
+        if (x2 <= hdrPillW + 12 || x1 >= sumClipRight) continue;
 
         const auto& slot = map->slots[static_cast<size_t>(ev.slotIdx)];
-        g_lice.fillRect(liceBmp, x1, sumY + 2, x2 - x1 - 1, sumH - 4, RgbToLice(slot.colorRgb), 0.94f, 0);
-        DrawLiceRectOutline(liceBmp, x1, sumY + 2, x2 - x1 - 1, sumH - 4, LiceRgb(36, 46, 56), 0.85f);
-        if (x2 - x1 > 22) {
-            DrawLiceText(liceBmp, slot.name, x1 + 5, sumY + 2, x2 - x1 - 10, sumH - 4, LiceRgb(24, 30, 38));
+        g_lice.fillRect(liceBmp, x1, sumY + 3, x2 - x1 - 1, sumH - 6, RgbToLice(slot.colorRgb), 0.96f, 0);
+        DrawLiceRectOutline(liceBmp, x1, sumY + 3, x2 - x1 - 1, sumH - 6, LiceRgb(32, 42, 52), 0.90f);
+        if (x2 - x1 > 24) {
+            DrawLiceText(liceBmp, slot.name, x1 + 6, sumY + 2, x2 - x1 - 12, sumH - 4, LiceRgb(20, 26, 32));
         }
     }
 
-    // 3. 分组泳道（分组 1 / 分组 2 / 分组 3 ...）
-    ExprEditorRecord* rec = FindEditorRec(editor);
+    // 绘制右上角 − / + 行高缩放按钮
+    g_lice.fillRect(liceBmp, zoomOutX, btnY, btnSize, btnSize, LiceRgb(66, 70, 78), 0.95f, 0);
+    DrawLiceRectOutline(liceBmp, zoomOutX, btnY, btnSize, btnSize, LiceRgb(186, 192, 200), 0.7f);
+    DrawLiceText(liceBmp, "-", zoomOutX, btnY - 1, btnSize, btnSize, LiceRgb(248, 250, 252), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    g_lice.fillRect(liceBmp, zoomInX, btnY, btnSize, btnSize, LiceRgb(66, 70, 78), 0.95f, 0);
+    DrawLiceRectOutline(liceBmp, zoomInX, btnY, btnSize, btnSize, LiceRgb(186, 192, 200), 0.7f);
+    DrawLiceText(liceBmp, "+", zoomInX, btnY - 1, btnSize, btnSize, LiceRgb(248, 250, 252), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    // 3. 分组泳道（支持行高缩放与分组折叠）
     const int scrollRow = rec ? rec->scrollRow : 0;
     const int hoverSlot = rec ? rec->hoverSlotIdx : -1;
-    const auto rows = BuildLaneRowLayouts(*map, laneTopY, laneH, scrollRow);
+    const uint32_t collapsedMask = rec ? rec->collapsedGroupMask : 0;
+    int totalLogicalRows = 0;
+    const auto rows = BuildLaneRowLayouts(*map, laneTopY, laneH, sumH, scrollRow, rowH, collapsedMask, &totalLogicalRows);
 
-    // 淡粉红活跃区间竖直底衬（对应 Cubase 图4 中激活演奏法覆盖区域的柔和底色）
+    // 淡粉红活跃区间底衬
     if (!primaryEvts.empty()) {
-        const int actX1 = std::clamp(static_cast<int>(std::lround(ProjTimeToEditorX(editor, primaryEvts.front().projTime))), 0, viewW);
-        const int actX2 = std::clamp(static_cast<int>(std::lround(ProjTimeToEditorX(editor, itemEndSec))), actX1, viewW);
+        const int actX1 = std::clamp(static_cast<int>(std::lround(ProjTimeToEditorX(editor, primaryEvts.front().projTime))), 0, viewW - 8);
+        const int actX2 = std::clamp(static_cast<int>(std::lround(ProjTimeToEditorX(editor, itemEndSec))), actX1, viewW - 8);
         if (actX2 > actX1) {
             g_lice.fillRect(liceBmp, actX1, sumY + sumH, actX2 - actX1, laneTopY + laneH - (sumY + sumH),
-                            LiceRgb(210, 145, 152), 0.14f, 0);
+                            LiceRgb(210, 145, 152), 0.13f, 0);
         }
     }
 
     for (const auto& row : rows) {
         if (row.topY >= laneTopY + laneH) break;
         const int rh = (std::min)(row.height, laneTopY + laneH - row.topY);
-        if (rh <= 2) continue;
+        if (rh <= 4) continue;
 
         if (row.isGroupHeader) {
-            g_lice.fillRect(liceBmp, 0, row.topY, viewW, rh, LiceRgb(170, 172, 176), 1.0f, 0);
-            g_lice.fillRect(liceBmp, 0, row.topY + rh - 1, viewW, 1, LiceRgb(136, 138, 142), 1.0f, 0);
-            char gbuf[32] = {};
-            snprintf(gbuf, sizeof(gbuf), "▼  分组 %d", row.group);
-            DrawLiceText(liceBmp, gbuf, 8, row.topY, 120, rh, LiceRgb(248, 248, 250));
+            g_lice.fillRect(liceBmp, 0, row.topY, viewW - 8, rh, LiceRgb(168, 172, 178), 1.0f, 0);
+            g_lice.fillRect(liceBmp, 0, row.topY + rh - 1, viewW - 8, 1, LiceRgb(132, 136, 142), 1.0f, 0);
+            char gbuf[48] = {};
+            snprintf(gbuf, sizeof(gbuf), "%s  分组 %d（点击折叠）", row.collapsed ? "▶" : "▼", row.group);
+            DrawLiceText(liceBmp, gbuf, 10, row.topY, 180, rh, LiceRgb(32, 36, 42));
             continue;
         }
 
         const auto& slot = map->slots[static_cast<size_t>(row.slotIdx)];
         if (row.slotIdx == hoverSlot) {
-            g_lice.fillRect(liceBmp, 0, row.topY, viewW, rh, LiceRgb(105, 165, 225), 0.14f, 0);
+            g_lice.fillRect(liceBmp, 0, row.topY, viewW - 8, rh, LiceRgb(82, 148, 224), 0.14f, 0);
         }
-        g_lice.fillRect(liceBmp, 0, row.topY + rh - 1, viewW, 1, LiceRgb(204, 206, 210), 1.0f, 0);
+        g_lice.fillRect(liceBmp, 0, row.topY + rh - 1, viewW - 8, 1, LiceRgb(202, 205, 210), 1.0f, 0);
 
-        // 筛选同互斥组事件以确定每个持续块的起止范围
+        // 绘制持续演奏法块
         std::vector<ActiveArticulationEvent> grpEvts;
         for (const auto& ev : events) {
             if (ev.group == row.group) grpEvts.push_back(ev);
@@ -1494,31 +1769,42 @@ void RenderExpressionMapLane(
             const double endT = (i + 1 < grpEvts.size()) ? grpEvts[i + 1].projTime : itemEndSec;
             int x1 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, grpEvts[i].projTime)));
             int x2 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, endT)));
-            x1 = std::clamp(x1, 0, viewW);
-            x2 = std::clamp(x2, x1 + 8, viewW);
-            if (x2 <= 0 || x1 >= viewW) continue;
+            x1 = std::clamp(x1, 0, viewW - 8);
+            x2 = std::clamp(x2, x1 + 10, viewW - 8);
+            if (x2 <= 0 || x1 >= viewW - 8) continue;
 
-            // 绘制 Cubase 柔和青绿/插槽色持续块（带深色 1px 轮廓与清晰名称）
-            g_lice.fillRect(liceBmp, x1, row.topY + 2, x2 - x1 - 1, rh - 4, RgbToLice(slot.colorRgb), 0.72f, 0);
-            g_lice.fillRect(liceBmp, x1, row.topY + 2, 3, rh - 4, RgbToLice(slot.colorRgb), 1.0f, 0);
-            DrawLiceRectOutline(liceBmp, x1, row.topY + 2, x2 - x1 - 1, rh - 4, LiceRgb(48, 56, 62), 0.92f);
-            if (x2 - x1 > 24) {
-                DrawLiceText(liceBmp, slot.name, x1 + 6, row.topY + 2, x2 - x1 - 10, rh - 4, LiceRgb(24, 30, 34));
+            g_lice.fillRect(liceBmp, x1, row.topY + 2, x2 - x1 - 1, rh - 4, RgbToLice(slot.colorRgb), 0.76f, 0);
+            g_lice.fillRect(liceBmp, x1, row.topY + 2, 4, rh - 4, RgbToLice(slot.colorRgb), 1.0f, 0);
+            DrawLiceRectOutline(liceBmp, x1, row.topY + 2, x2 - x1 - 1, rh - 4, LiceRgb(42, 52, 60), 0.92f);
+            if (x2 - x1 > 26) {
+                DrawLiceText(liceBmp, slot.name, x1 + 8, row.topY + 2, x2 - x1 - 12, rh - 4, LiceRgb(20, 26, 32));
             }
         }
 
-        // 左侧浮动 Cubase 风格深灰演奏法徽章（如『长音 ▸』『闷音 ▸』『滑音 ▸』）
-        const int pillW = std::clamp(static_cast<int>(slot.name.size()) * 6 + 22, 52, 118);
-        g_lice.fillRect(liceBmp, 6, row.topY + 3, pillW, rh - 6, LiceRgb(120, 122, 128), 0.92f, 0);
-        g_lice.fillRect(liceBmp, 6, row.topY + 3, 3, rh - 6, RgbToLice(slot.colorRgb), 1.0f, 0);
-        DrawLiceText(liceBmp, slot.name, 12, row.topY + 3, pillW - 16, rh - 6, LiceRgb(248, 249, 252));
+        // 左侧高可读性水平徽章（含完整名称 + 键位提示，零截断！）
+        const std::string hint = FormatSlotShortHint(slot);
+        const std::string pillText = hint.empty() ? slot.name : (slot.name + "  " + hint);
+        const int pillW = std::clamp(EstimateUtf8DisplayWidthPx(pillText, fontPx) + 26, 84, 300);
+        const int pillH = (std::max)(18, rh - 6);
+        const int pillY = row.topY + (rh - pillH) / 2;
+        g_lice.fillRect(liceBmp, 6, pillY, pillW, pillH, LiceRgb(60, 64, 72), 0.94f, 0);
+        g_lice.fillRect(liceBmp, 6, pillY, 4, pillH, RgbToLice(slot.colorRgb), 1.0f, 0);
+        DrawLiceRectOutline(liceBmp, 6, pillY, pillW, pillH, LiceRgb(40, 44, 50), 0.78f);
+        DrawLiceText(liceBmp, pillText, 14, pillY, pillW - 12, pillH, LiceRgb(248, 250, 254));
     }
 
-    // 右上角轻量操作提示
-    DrawLiceText(liceBmp, "左键点击插入 · 右键删除/切换 · 滚轮翻页", viewW - 250, sumY + 2, 244, sumH - 4,
-                 LiceRgb(236, 238, 242), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    // 右侧细滚动条指示器（直观提示滚轮可翻页 + Ctrl+滚轮缩放）
+    const int contentTop = sumY + sumH;
+    const int contentH = (std::max)(1, laneTopY + laneH - contentTop);
+    if (totalLogicalRows > static_cast<int>(rows.size()) && totalLogicalRows > 0) {
+        g_lice.fillRect(liceBmp, viewW - 7, contentTop, 7, contentH, LiceRgb(198, 200, 205), 0.9f, 0);
+        const int thumbH = (std::max)(18, (contentH * static_cast<int>(rows.size())) / totalLogicalRows);
+        const int maxScroll = (std::max)(1, totalLogicalRows - static_cast<int>(rows.size()));
+        const int thumbY = contentTop + ((contentH - thumbH) * std::clamp(scrollRow, 0, maxScroll)) / maxScroll;
+        g_lice.fillRect(liceBmp, viewW - 6, thumbY, 5, thumbH, LiceRgb(96, 102, 112), 0.95f, 0);
+    }
 
-    // 4. 统一单条 3px 播放线（GetPlayPosition2Ex，与钢琴卷帘完全同步零双线）
+    // 4. 统一单条 3px 播放线
     if (GetPlayStateEx && GetPlayPosition2Ex && (GetPlayStateEx(nullptr) & 1) != 0) {
         const int px = static_cast<int>(std::lround(ProjTimeToEditorX(editor, GetPlayPosition2Ex(nullptr))));
         if (px >= 0 && px < viewW) {
@@ -1528,895 +1814,1120 @@ void RenderExpressionMapLane(
 }
 
 // ============================================================================
-// 原生 REAPER 炭灰 3 栏「表达映射设置」工作台（对应 Cubase 图3）
+// 原生 Win32 表达映射管理器（100% Native REAPER 控件 + 双格式分离 + 海量检索）
 // ============================================================================
-enum SetupHitId : int {
-    HIT_NONE = 0,
-    HIT_BIND_TRACK = 1,
-    HIT_IMPORT_CUBASE = 2,
-    HIT_IMPORT_REABANK = 3,
-    HIT_AUDITION_SLOT = 4,
-    HIT_MAP_ROW = 10,
-    HIT_MAP_NEW = 11,
-    HIT_MAP_DUP = 12,
-    HIT_MAP_DEL = 13,
-    HIT_SLOT_ROW = 20,
-    HIT_SLOT_COLOR = 21,
-    HIT_SLOT_ADD = 22,
-    HIT_SLOT_UP = 23,
-    HIT_SLOT_DOWN = 24,
-    HIT_SLOT_DEL = 25,
-    HIT_PIANO_KEY = 30,
-    HIT_PIANO_OCT_DOWN = 31,
-    HIT_PIANO_OCT_UP = 32,
-    HIT_SLOT_RENAME = 40,
-    HIT_SLOT_GROUP = 41,
-    HIT_SLOT_MODE = 42,
-    HIT_OUT_TYPE = 43,
-    HIT_D1_DELTA = 44,
-    HIT_D2_DELTA = 45,
-    HIT_D2_PRESET = 46,
-    HIT_CH_DELTA = 47,
-    HIT_APPLY_SYNC = 48,
-};
-
 void OpenSetupWindow();
 void TriggerImportDialog(bool isCubase);
+void TriggerBatchFolderImport();
+void RefreshManagerAll();
+void RefreshSlotsList();
+void RefreshInspectorControls();
 
-void CommitInlineRename() {
-    if (!g_renameEditHwnd || !IsWindow(g_renameEditHwnd)) return;
-    wchar_t wbuf[128] = {};
-    GetWindowTextW(g_renameEditHwnd, wbuf, 128);
-    std::string newName = Trim(WideToUtf8(wbuf));
-    DestroyWindow(g_renameEditHwnd);
-    g_renameEditHwnd = nullptr;
-    if (!newName.empty() && g_selMapIdx >= 0 && g_selMapIdx < static_cast<int>(g_maps.size())) {
-        auto& m = g_maps[static_cast<size_t>(g_selMapIdx)];
-        if (g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(m.slots.size())) {
-            m.slots[static_cast<size_t>(g_selSlotIdx)].name = newName;
-            if (!m.builtIn) SaveCustomMaps();
-            InvalidateAllEditors();
-            if (g_setupHwnd) InvalidateRect(g_setupHwnd, nullptr, FALSE);
+ExpressionMapDef* CurrentSelectedMap() noexcept {
+    if (g_maps.empty()) return nullptr;
+    g_ui.selectedMapIdx = std::clamp(g_ui.selectedMapIdx, 0, static_cast<int>(g_maps.size()) - 1);
+    return &g_maps[static_cast<size_t>(g_ui.selectedMapIdx)];
+}
+
+ArticulationSlot* CurrentSelectedSlot() noexcept {
+    ExpressionMapDef* m = CurrentSelectedMap();
+    if (!m || m->slots.empty()) return nullptr;
+    g_ui.selectedSlotIdx = std::clamp(g_ui.selectedSlotIdx, 0, static_cast<int>(m->slots.size()) - 1);
+    return &m->slots[static_cast<size_t>(g_ui.selectedSlotIdx)];
+}
+
+void UpdateStatusText(const std::string& msg) {
+    g_ui.statusText = msg;
+    if (g_ui.lblStatus && IsWindow(g_ui.lblStatus)) {
+        const std::wstring w = Utf8ToWide(msg);
+        SetWindowTextW(g_ui.lblStatus, w.c_str());
+    }
+}
+
+void PopulateCategoryFilter() {
+    if (!g_ui.cmbCategory) return;
+    const int curSel = static_cast<int>(SendMessageW(g_ui.cmbCategory, CB_GETCURSEL, 0, 0));
+    std::wstring prevText;
+    if (curSel > 0) {
+        wchar_t buf[256] = {};
+        SendMessageW(g_ui.cmbCategory, CB_GETLBTEXT, static_cast<WPARAM>(curSel), reinterpret_cast<LPARAM>(buf));
+        prevText = buf;
+    }
+
+    std::set<std::string> cats;
+    for (const auto& m : g_maps) {
+        if (!m.category.empty()) cats.insert(m.category);
+    }
+
+    SendMessageW(g_ui.cmbCategory, CB_RESETCONTENT, 0, 0);
+    SendMessageW(g_ui.cmbCategory, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"全部分类 / 厂商"));
+    int restoreIdx = 0;
+    int idx = 1;
+    for (const auto& c : cats) {
+        const std::wstring wc = Utf8ToWide(c);
+        SendMessageW(g_ui.cmbCategory, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wc.c_str()));
+        if (!prevText.empty() && wc == prevText) restoreIdx = idx;
+        ++idx;
+    }
+    SendMessageW(g_ui.cmbCategory, CB_SETCURSEL, static_cast<WPARAM>(restoreIdx), 0);
+}
+
+void RefreshMapsList() {
+    if (!g_ui.lvMaps) return;
+    g_ui.updatingControls = true;
+
+    wchar_t qBuf[256] = {};
+    if (g_ui.editSearch) GetWindowTextW(g_ui.editSearch, qBuf, 256);
+    const std::string query = ToLowerAscii(Trim(WideToUtf8(qBuf)));
+
+    const int fmtSel = g_ui.cmbFormat ? static_cast<int>(SendMessageW(g_ui.cmbFormat, CB_GETCURSEL, 0, 0)) : 0;
+    std::string catFilter;
+    if (g_ui.cmbCategory) {
+        const int cs = static_cast<int>(SendMessageW(g_ui.cmbCategory, CB_GETCURSEL, 0, 0));
+        if (cs > 0) {
+            wchar_t cb[256] = {};
+            SendMessageW(g_ui.cmbCategory, CB_GETLBTEXT, static_cast<WPARAM>(cs), reinterpret_cast<LPARAM>(cb));
+            catFilter = WideToUtf8(cb);
         }
-    }
-}
-
-void BeginInlineRename(RECT rc, const std::string& curName) {
-    CommitInlineRename();
-    if (!g_setupHwnd) return;
-    const std::wstring w = Utf8ToWide(curName);
-    g_renameEditHwnd = CreateWindowExW(
-        0, L"EDIT", w.c_str(),
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_BORDER,
-        rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
-        g_setupHwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(9001)), GetModuleHandleW(nullptr), nullptr);
-    if (g_renameEditHwnd) {
-        HFONT hf = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-        SendMessageW(g_renameEditHwnd, WM_SETFONT, reinterpret_cast<WPARAM>(hf), TRUE);
-        SetFocus(g_renameEditHwnd);
-        SendMessageW(g_renameEditHwnd, EM_SETSEL, 0, -1);
-    }
-}
-
-void DrawCharcoalBtn(HDC dc, RECT rc, const std::wstring& label, int hitId, int arg, bool active = false, bool primary = false) {
-    g_uiHits.push_back(UiHitBtn{rc, hitId, arg});
-    const bool hover = (g_hoverHitId == hitId && g_hoverHitArg == arg);
-    COLORREF bg = RGB(52, 52, 54);
-    COLORREF bd = RGB(74, 74, 78);
-    COLORREF fg = RGB(224, 224, 228);
-    if (primary) {
-        bg = hover ? RGB(66, 146, 232) : RGB(52, 130, 214);
-        bd = RGB(96, 174, 250);
-        fg = RGB(250, 252, 255);
-    } else if (active) {
-        bg = RGB(54, 108, 166);
-        bd = RGB(92, 164, 240);
-        fg = RGB(250, 252, 255);
-    } else if (hover) {
-        bg = RGB(66, 66, 70);
-        bd = RGB(104, 104, 110);
-    }
-    HBRUSH br = CreateSolidBrush(bg);
-    FillRect(dc, &rc, br);
-    DeleteObject(br);
-    HPEN pen = CreatePen(PS_SOLID, 1, bd);
-    HGDIOBJ oldPen = SelectObject(dc, pen);
-    HGDIOBJ oldBr = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
-    SelectObject(dc, oldBr);
-    SelectObject(dc, oldPen);
-    DeleteObject(pen);
-    SetTextColor(dc, fg);
-    DrawTextW(dc, label.c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-}
-
-void PaintSetupWindow(HWND hwnd) {
-    PAINTSTRUCT ps{};
-    HDC rawDc = BeginPaint(hwnd, &ps);
-    RECT client{};
-    GetClientRect(hwnd, &client);
-    const int W = client.right;
-    const int H = client.bottom;
-    if (W <= 40 || H <= 40) {
-        EndPaint(hwnd, &ps);
-        return;
-    }
-
-    HDC dc = CreateCompatibleDC(rawDc);
-    HBITMAP bmp = CreateCompatibleBitmap(rawDc, W, H);
-    HGDIOBJ oldBmp = SelectObject(dc, bmp);
-
-    g_uiHits.clear();
-    SetBkMode(dc, TRANSPARENT);
-
-    HFONT fNorm = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    HFONT fBold = CreateFontW(-13, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    HFONT fSmall = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    HGDIOBJ oldFont = SelectObject(dc, fNorm);
-
-    // 中性 REAPER 原生炭灰底色
-    HBRUSH bgCanvas = CreateSolidBrush(RGB(40, 40, 42));
-    FillRect(dc, &client, bgCanvas);
-    DeleteObject(bgCanvas);
-
-    if (g_maps.empty()) InitBuiltInPresets();
-    g_selMapIdx = std::clamp(g_selMapIdx, 0, static_cast<int>(g_maps.size()) - 1);
-    auto& selMap = g_maps[static_cast<size_t>(g_selMapIdx)];
-    if (!selMap.slots.empty()) {
-        g_selSlotIdx = std::clamp(g_selSlotIdx, 0, static_cast<int>(selMap.slots.size()) - 1);
-    } else {
-        g_selSlotIdx = -1;
     }
 
     MediaTrack* curTr = GetActiveTargetTrack();
     const ExpressionMapDef* boundMap = GetTrackBoundMap(curTr);
-    const bool isBoundToSel = (boundMap && boundMap->id == selMap.id);
 
-    // ------------------------------------------------------------------------
-    // 顶部控制栏 (44px)
-    // ------------------------------------------------------------------------
-    RECT topBar{0, 0, W, 44};
-    HBRUSH brTop = CreateSolidBrush(RGB(34, 34, 36));
-    FillRect(dc, &topBar, brTop);
-    DeleteObject(brTop);
-    HBRUSH brDiv = CreateSolidBrush(RGB(62, 62, 66));
-    RECT topLine{0, 43, W, 44};
-    FillRect(dc, &topLine, brDiv);
+    g_ui.filteredMapIndices.clear();
+    ListView_DeleteAllItems(g_ui.lvMaps);
 
-    SelectObject(dc, fBold);
-    SetTextColor(dc, RGB(230, 232, 236));
-    const std::wstring trTitle = L"当前轨道：" + Utf8ToWide(GetTrackDisplayName(curTr)) +
-                                 (boundMap ? (L"  [已绑定：" + Utf8ToWide(boundMap->name) + L"]") : L"  [未绑定表达映射]");
-    RECT trRc{14, 8, (std::max)(260, W - 490), 36};
-    DrawTextW(dc, trTitle.c_str(), -1, &trRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    SelectObject(dc, fNorm);
-    DrawCharcoalBtn(dc, RECT{W - 480, 9, W - 360, 35}, isBoundToSel ? L"✓ 已绑定当前轨" : L"绑定到当前轨",
-                    HIT_BIND_TRACK, 0, isBoundToSel, !isBoundToSel);
-    DrawCharcoalBtn(dc, RECT{W - 352, 9, W - 216, 35}, L"导入 .expressionmap", HIT_IMPORT_CUBASE, 0);
-    DrawCharcoalBtn(dc, RECT{W - 208, 9, W - 88, 35}, L"导入 .reabank", HIT_IMPORT_REABANK, 0);
-    DrawCharcoalBtn(dc, RECT{W - 80, 9, W - 12, 35}, L"试听", HIT_AUDITION_SLOT, 0);
-
-    // 三栏布局参数
-    const int pad = 10;
-    const int colTop = 54;
-    const int colBot = H - 28;
-    const int leftW = 220;
-    const int rightW = 280;
-    const int midX = pad + leftW + pad;
-    const int rightX = W - pad - rightW;
-    const int midW = (std::max)(240, rightX - pad - midX);
-
-    auto drawPanelBox = [&](RECT rc, const std::wstring& title) {
-        HBRUSH pBr = CreateSolidBrush(RGB(32, 32, 34));
-        FillRect(dc, &rc, pBr);
-        DeleteObject(pBr);
-        HPEN pen = CreatePen(PS_SOLID, 1, RGB(60, 60, 64));
-        HGDIOBJ op = SelectObject(dc, pen);
-        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
-        SelectObject(dc, ob);
-        SelectObject(dc, op);
-        DeleteObject(pen);
-
-        RECT hdr{rc.left + 1, rc.top + 1, rc.right - 1, rc.top + 28};
-        HBRUSH hBr = CreateSolidBrush(RGB(44, 44, 48));
-        FillRect(dc, &hdr, hBr);
-        DeleteObject(hBr);
-        SelectObject(dc, fBold);
-        SetTextColor(dc, RGB(214, 216, 220));
-        RECT tr{hdr.left + 10, hdr.top, hdr.right - 8, hdr.bottom};
-        DrawTextW(dc, title.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(dc, fNorm);
-    };
-
-    // ------------------------------------------------------------------------
-    // 左栏：表达映射库
-    // ------------------------------------------------------------------------
-    RECT leftRc{pad, colTop, pad + leftW, colBot};
-    drawPanelBox(leftRc, L"表达映射库");
-    {
-        int y = leftRc.top + 34;
-        const int listBot = leftRc.bottom - 38;
-        for (size_t i = 0; i < g_maps.size(); ++i) {
-            if (y + 26 > listBot) break;
-            RECT rowRc{leftRc.left + 6, y, leftRc.right - 6, y + 25};
-            g_uiHits.push_back(UiHitBtn{rowRc, HIT_MAP_ROW, static_cast<int>(i)});
-            const bool sel = (static_cast<int>(i) == g_selMapIdx);
-            const bool bound = (boundMap && boundMap->id == g_maps[i].id);
-            const bool hov = (g_hoverHitId == HIT_MAP_ROW && g_hoverHitArg == static_cast<int>(i));
-            if (sel || hov) {
-                HBRUSH rb = CreateSolidBrush(sel ? RGB(54, 108, 166) : RGB(48, 48, 52));
-                FillRect(dc, &rowRc, rb);
-                DeleteObject(rb);
-            }
-            SetTextColor(dc, sel ? RGB(252, 253, 255) : RGB(216, 218, 222));
-            std::wstring nm = (bound ? L"★ " : L"   ") + Utf8ToWide(g_maps[i].name);
-            RECT txtRc{rowRc.left + 6, rowRc.top, rowRc.right - 6, rowRc.bottom};
-            DrawTextW(dc, nm.c_str(), -1, &txtRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            y += 27;
+    int rowToSelect = -1;
+    for (int i = 0; i < static_cast<int>(g_maps.size()); ++i) {
+        const auto& m = g_maps[static_cast<size_t>(i)];
+        // 格式筛选：0=全部, 1=Cubase, 2=Reabank, 3=内置, 4=自定义
+        if (fmtSel == 1 && m.format != MapSourceFormat::CubaseExpressionMap) continue;
+        if (fmtSel == 2 && m.format != MapSourceFormat::ReaticulateReabank) continue;
+        if (fmtSel == 3 && m.format != MapSourceFormat::BuiltIn) continue;
+        if (fmtSel == 4 && m.format != MapSourceFormat::Custom) continue;
+        if (!catFilter.empty() && m.category != catFilter) continue;
+        if (!query.empty()) {
+            const std::string hay = ToLowerAscii(m.name + " " + m.category + " " + FormatShortName(m.format));
+            if (hay.find(query) == std::string::npos) continue;
         }
-        const int by = leftRc.bottom - 32;
-        DrawCharcoalBtn(dc, RECT{leftRc.left + 6, by, leftRc.left + 72, by + 26}, L"+ 新建", HIT_MAP_NEW, 0);
-        DrawCharcoalBtn(dc, RECT{leftRc.left + 76, by, leftRc.left + 142, by + 26}, L"复制", HIT_MAP_DUP, 0);
-        DrawCharcoalBtn(dc, RECT{leftRc.left + 146, by, leftRc.right - 6, by + 26}, L"删除", HIT_MAP_DEL, 0);
+
+        const int row = static_cast<int>(g_ui.filteredMapIndices.size());
+        g_ui.filteredMapIndices.push_back(i);
+        if (i == g_ui.selectedMapIdx) rowToSelect = row;
+
+        const bool isBound = (boundMap && boundMap->id == m.id);
+        std::wstring wName = (isBound ? L"★ " : L"") + Utf8ToWide(m.name);
+        std::wstring wFmt = Utf8ToWide(FormatShortName(m.format));
+        std::wstring wCat = Utf8ToWide(m.category);
+        std::wstring wCnt = std::to_wstring(m.slots.size());
+
+        LVITEMW lvi{};
+        lvi.mask = LVIF_TEXT;
+        lvi.iItem = row;
+        lvi.pszText = wName.data();
+        ListView_InsertItem(g_ui.lvMaps, &lvi);
+        ListView_SetItemText(g_ui.lvMaps, row, 1, wFmt.data());
+        ListView_SetItemText(g_ui.lvMaps, row, 2, wCat.data());
+        ListView_SetItemText(g_ui.lvMaps, row, 3, wCnt.data());
     }
 
-    // ------------------------------------------------------------------------
-    // 中栏：声音插槽列表 + 底部 2 八度交互迷你键位钢琴（对应 Cubase 图3）
-    // ------------------------------------------------------------------------
-    RECT midRc{midX, colTop, midX + midW, colBot};
-    drawPanelBox(midRc, L"声音插槽（Sound Slots）");
-    {
-        const int pianoH = 74;
-        const int actionBarH = 34;
-        const int listTop = midRc.top + 52;
-        const int listBot = midRc.bottom - pianoH - actionBarH - 8;
+    if (rowToSelect < 0 && !g_ui.filteredMapIndices.empty()) {
+        rowToSelect = 0;
+        g_ui.selectedMapIdx = g_ui.filteredMapIndices[0];
+    }
+    if (rowToSelect >= 0) {
+        ListView_SetItemState(g_ui.lvMaps, rowToSelect, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(g_ui.lvMaps, rowToSelect, FALSE);
+    }
 
-        // 列标题
-        RECT thRc{midRc.left + 1, midRc.top + 28, midRc.right - 1, midRc.top + 50};
-        HBRUSH thBr = CreateSolidBrush(RGB(38, 38, 41));
-        FillRect(dc, &thRc, thBr);
-        DeleteObject(thBr);
-        SelectObject(dc, fSmall);
-        SetTextColor(dc, RGB(156, 160, 168));
-        RECT c1{thRc.left + 26, thRc.top, thRc.left + 170, thRc.bottom};
-        RECT c2{thRc.left + 174, thRc.top, thRc.left + 236, thRc.bottom};
-        RECT c3{thRc.left + 240, thRc.top, thRc.right - 8, thRc.bottom};
-        DrawTextW(dc, L"名称", -1, &c1, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextW(dc, L"互斥组", -1, &c2, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawTextW(dc, L"输出触发", -1, &c3, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(dc, fNorm);
-
-        const int rowH = 25;
-        const int visibleRows = (std::max)(1, (listBot - listTop) / rowH);
-        const int maxScroll = (std::max)(0, static_cast<int>(selMap.slots.size()) - visibleRows);
-        g_slotScrollY = std::clamp(g_slotScrollY, 0, maxScroll);
-
-        int y = listTop;
-        for (int i = g_slotScrollY; i < static_cast<int>(selMap.slots.size()) && y + rowH <= listBot; ++i) {
-            const auto& slot = selMap.slots[static_cast<size_t>(i)];
-            RECT rowRc{midRc.left + 4, y, midRc.right - 4, y + rowH - 1};
-            g_uiHits.push_back(UiHitBtn{rowRc, HIT_SLOT_ROW, i});
-            const bool sel = (i == g_selSlotIdx);
-            const bool hov = (g_hoverHitId == HIT_SLOT_ROW && g_hoverHitArg == i);
-            HBRUSH rb = CreateSolidBrush(sel ? RGB(52, 86, 126) : (hov ? RGB(46, 46, 50) : ((i % 2 == 0) ? RGB(35, 35, 37) : RGB(31, 31, 33))));
-            FillRect(dc, &rowRc, rb);
-            DeleteObject(rb);
-
-            // 颜色条（点击可切换颜色）
-            RECT swRc{rowRc.left + 4, rowRc.top + 3, rowRc.left + 14, rowRc.bottom - 3};
-            g_uiHits.push_back(UiHitBtn{swRc, HIT_SLOT_COLOR, i});
-            HBRUSH swBr = CreateSolidBrush(RgbToColorRef(slot.colorRgb));
-            FillRect(dc, &swRc, swBr);
-            DeleteObject(swBr);
-
-            SetTextColor(dc, sel ? RGB(252, 253, 255) : RGB(220, 222, 226));
-            RECT nRc{rowRc.left + 22, rowRc.top, rowRc.left + 166, rowRc.bottom};
-            const std::wstring wName = Utf8ToWide(slot.name);
-            DrawTextW(dc, wName.c_str(), -1, &nRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-            RECT gRc{rowRc.left + 170, rowRc.top, rowRc.left + 230, rowRc.bottom};
-            wchar_t gbuf[16] = {};
-            swprintf_s(gbuf, L"组 %d", slot.group);
-            SetTextColor(dc, RGB(172, 180, 192));
-            DrawTextW(dc, gbuf, -1, &gRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            // 输出触发摘要
-            std::string trigStr = "---";
-            if (!slot.outputs.empty()) {
-                const auto& o = slot.outputs.front();
-                if (o.type == ExprOutType::KeyswitchNote) {
-                    trigStr = "音符开 " + MidiNoteToCubaseName(o.data1) + " · 力度 " + std::to_string(o.data2);
-                } else if (o.type == ExprOutType::MidiCC) {
-                    trigStr = "CC" + std::to_string(o.data1) + " = " + std::to_string(o.data2);
-                } else if (o.type == ExprOutType::ChannelReroute) {
-                    trigStr = "通道路由 CH " + std::to_string(o.data1);
-                } else {
-                    trigStr = "PC " + std::to_string(o.data1);
-                }
-            }
-            RECT tRc{rowRc.left + 236, rowRc.top, rowRc.right - 6, rowRc.bottom};
-            SetTextColor(dc, sel ? RGB(214, 232, 252) : RGB(180, 184, 192));
-            const std::wstring wTrig = Utf8ToWide(trigStr);
-            DrawTextW(dc, wTrig.c_str(), -1, &tRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            y += rowH;
+    // 更新顶部当前轨道状态
+    if (g_ui.lblTrack) {
+        std::string hdr = "当前轨道：" + GetTrackDisplayName(curTr) + "   |   ";
+        if (boundMap) {
+            hdr += "已绑定：" + boundMap->name + " [" + FormatShortName(boundMap->format) + "]";
+        } else {
+            hdr += "未绑定表达映射（双击左侧列表或点击右侧按钮即可绑定）";
         }
+        SetWindowTextW(g_ui.lblTrack, Utf8ToWide(hdr).c_str());
+    }
 
-        // 操作按钮条
-        const int abY = listBot + 6;
-        DrawCharcoalBtn(dc, RECT{midRc.left + 8, abY, midRc.left + 84, abY + 26}, L"+ 添加插槽", HIT_SLOT_ADD, 0);
-        DrawCharcoalBtn(dc, RECT{midRc.left + 90, abY, midRc.left + 144, abY + 26}, L"上移", HIT_SLOT_UP, 0);
-        DrawCharcoalBtn(dc, RECT{midRc.left + 150, abY, midRc.left + 204, abY + 26}, L"下移", HIT_SLOT_DOWN, 0);
-        DrawCharcoalBtn(dc, RECT{midRc.left + 210, abY, midRc.left + 264, abY + 26}, L"删除", HIT_SLOT_DEL, 0);
-        DrawCharcoalBtn(dc, RECT{midRc.right - 66, abY, midRc.right - 38, abY + 26}, L"<", HIT_PIANO_OCT_DOWN, 0);
-        DrawCharcoalBtn(dc, RECT{midRc.right - 34, abY, midRc.right - 6, abY + 26}, L">", HIT_PIANO_OCT_UP, 0);
+    if (g_ui.statusText.empty()) {
+        UpdateStatusText("映射库共 " + std::to_string(g_maps.size()) + " 套 · 当前筛选显示 " +
+                         std::to_string(g_ui.filteredMapIndices.size()) + " 套 | 钢琴卷帘泳道支持 Ctrl+滚轮 垂直放大行高");
+    }
 
-        // 底部 2 八度交互式迷你键位钢琴（点击白/黑键直接为当前插槽指定 Keyswitch！）
-        int activeKsNote = -1;
-        if (g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(selMap.slots.size())) {
-            const auto& s = selMap.slots[static_cast<size_t>(g_selSlotIdx)];
-            if (!s.outputs.empty() && s.outputs.front().type == ExprOutType::KeyswitchNote) {
-                activeKsNote = s.outputs.front().data1;
-            }
+    g_ui.updatingControls = false;
+}
+
+void RefreshSlotsList() {
+    if (!g_ui.lvSlots) return;
+    g_ui.updatingControls = true;
+    ListView_DeleteAllItems(g_ui.lvSlots);
+
+    ExpressionMapDef* m = CurrentSelectedMap();
+    if (m) {
+        for (int i = 0; i < static_cast<int>(m->slots.size()); ++i) {
+            const auto& s = m->slots[static_cast<size_t>(i)];
+            std::wstring wName = L"   " + Utf8ToWide(s.name); // 左侧留 12px 给 NM_CUSTOMDRAW 颜色条
+            std::wstring wGrp = L"组 " + std::to_wstring(s.group);
+            std::wstring wMode = s.isAttribute ? L"属性" : L"方向";
+            std::wstring wTrig = Utf8ToWide(FormatSlotTriggerSummary(s));
+
+            LVITEMW lvi{};
+            lvi.mask = LVIF_TEXT;
+            lvi.iItem = i;
+            lvi.pszText = wName.data();
+            ListView_InsertItem(g_ui.lvSlots, &lvi);
+            ListView_SetItemText(g_ui.lvSlots, i, 1, wGrp.data());
+            ListView_SetItemText(g_ui.lvSlots, i, 2, wMode.data());
+            ListView_SetItemText(g_ui.lvSlots, i, 3, wTrig.data());
         }
-        const int baseNote = std::clamp(g_pianoBaseOctave * 12, 0, 104);
-        const int kbLeft = midRc.left + 8;
-        const int kbTop = abY + 32;
-        const int kbW = midW - 16;
-        const int kbH = pianoH - 6;
-        const int whiteCount = 14;
-        const double whiteW = static_cast<double>(kbW) / whiteCount;
-
-        static constexpr int kWhiteOffsets[7] = {0, 2, 4, 5, 7, 9, 11};
-        static constexpr int kBlackAfterWhite[7] = {1, 3, -1, 6, 8, 10, -1};
-
-        // 先绘制白键
-        for (int wi = 0; wi < whiteCount; ++wi) {
-            const int octOff = (wi / 7) * 12;
-            const int note = baseNote + octOff + kWhiteOffsets[wi % 7];
-            if (note > 127) continue;
-            const int x1 = kbLeft + static_cast<int>(std::lround(wi * whiteW));
-            const int x2 = kbLeft + static_cast<int>(std::lround((wi + 1) * whiteW));
-            RECT kr{x1, kbTop, x2 - 1, kbTop + kbH};
-            const bool isAct = (note == activeKsNote);
-            HBRUSH kb = CreateSolidBrush(isAct ? RGB(74, 158, 255) : RGB(224, 224, 228));
-            FillRect(dc, &kr, kb);
-            DeleteObject(kb);
-            g_uiHits.push_back(UiHitBtn{kr, HIT_PIANO_KEY, note});
-
-            if (wi % 7 == 0) {
-                SelectObject(dc, fSmall);
-                SetTextColor(dc, isAct ? RGB(255, 255, 255) : RGB(56, 58, 64));
-                const std::wstring wC = Utf8ToWide(MidiNoteToCubaseName(note));
-                RECT lb{kr.left + 2, kr.bottom - 16, kr.right - 1, kr.bottom - 2};
-                DrawTextW(dc, wC.c_str(), -1, &lb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            }
+        if (!m->slots.empty()) {
+            g_ui.selectedSlotIdx = std::clamp(g_ui.selectedSlotIdx, 0, static_cast<int>(m->slots.size()) - 1);
+            ListView_SetItemState(g_ui.lvSlots, g_ui.selectedSlotIdx, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_EnsureVisible(g_ui.lvSlots, g_ui.selectedSlotIdx, FALSE);
         }
-        // 后绘制黑键（命中检测时倒序遍历，黑键自然优先！）
-        for (int wi = 0; wi < whiteCount; ++wi) {
-            const int blk = kBlackAfterWhite[wi % 7];
+    }
+    g_ui.updatingControls = false;
+    if (g_ui.pianoCtrl) InvalidateRect(g_ui.pianoCtrl, nullptr, FALSE);
+}
+
+void RepopulateData1Combo(ExprOutType type, int currentVal) {
+    if (!g_ui.cmbData1) return;
+    SendMessageW(g_ui.cmbData1, CB_RESETCONTENT, 0, 0);
+    if (type == ExprOutType::KeyswitchNote) {
+        for (int n = 0; n < 128; ++n) {
+            const std::wstring item = Utf8ToWide(MidiNoteToCubaseName(n) + "  (" + std::to_string(n) + ")");
+            SendMessageW(g_ui.cmbData1, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
+        }
+        SendMessageW(g_ui.cmbData1, CB_SETCURSEL, static_cast<WPARAM>(std::clamp(currentVal, 0, 127)), 0);
+        SetWindowTextW(g_ui.lblData1, L"数据 1 · 键位音符（可直点左侧钢琴）：");
+    } else if (type == ExprOutType::MidiCC) {
+        for (int c = 0; c < 128; ++c) {
+            const std::wstring item = L"CC " + std::to_wstring(c);
+            SendMessageW(g_ui.cmbData1, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
+        }
+        SendMessageW(g_ui.cmbData1, CB_SETCURSEL, static_cast<WPARAM>(std::clamp(currentVal, 0, 127)), 0);
+        SetWindowTextW(g_ui.lblData1, L"数据 1 · CC 控制器编号 (0..127)：");
+    } else if (type == ExprOutType::ChannelReroute) {
+        for (int ch = 1; ch <= 16; ++ch) {
+            const std::wstring item = L"目标通道 CH " + std::to_wstring(ch);
+            SendMessageW(g_ui.cmbData1, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
+        }
+        SendMessageW(g_ui.cmbData1, CB_SETCURSEL, static_cast<WPARAM>(std::clamp(currentVal - 1, 0, 15)), 0);
+        SetWindowTextW(g_ui.lblData1, L"目标 MIDI 通道 (1..16)：");
+    } else {
+        for (int pc = 0; pc < 128; ++pc) {
+            const std::wstring item = L"Program " + std::to_wstring(pc);
+            SendMessageW(g_ui.cmbData1, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
+        }
+        SendMessageW(g_ui.cmbData1, CB_SETCURSEL, static_cast<WPARAM>(std::clamp(currentVal, 0, 127)), 0);
+        SetWindowTextW(g_ui.lblData1, L"Program Change 编号 (0..127)：");
+    }
+}
+
+void RefreshInspectorControls() {
+    g_ui.updatingControls = true;
+    ArticulationSlot* s = CurrentSelectedSlot();
+    const bool hasSlot = (s != nullptr);
+
+    EnableWindow(g_ui.editSlotName, hasSlot);
+    EnableWindow(g_ui.cmbSlotGroup, hasSlot);
+    EnableWindow(g_ui.cmbSlotMode, hasSlot);
+    EnableWindow(g_ui.cmbOutType, hasSlot);
+    EnableWindow(g_ui.cmbData1, hasSlot);
+    EnableWindow(g_ui.editData2, hasSlot);
+    EnableWindow(g_ui.cmbOutCh, hasSlot);
+
+    if (s) {
+        if (s->outputs.empty()) s->outputs.push_back(ExprOutputEvent{});
+        const auto& ev = s->outputs.front();
+        SetWindowTextW(g_ui.editSlotName, Utf8ToWide(s->name).c_str());
+        SendMessageW(g_ui.cmbSlotGroup, CB_SETCURSEL, static_cast<WPARAM>(std::clamp(s->group - 1, 0, 3)), 0);
+        SendMessageW(g_ui.cmbSlotMode, CB_SETCURSEL, static_cast<WPARAM>(s->isAttribute ? 1 : 0), 0);
+        SendMessageW(g_ui.cmbOutType, CB_SETCURSEL, static_cast<WPARAM>(static_cast<int>(ev.type)), 0);
+        RepopulateData1Combo(ev.type, ev.data1);
+        SetWindowTextW(g_ui.editData2, std::to_wstring(ev.data2).c_str());
+        const bool needData2 = (ev.type == ExprOutType::KeyswitchNote || ev.type == ExprOutType::MidiCC);
+        EnableWindow(g_ui.editData2, needData2);
+        EnableWindow(g_ui.btnD2_64, needData2);
+        EnableWindow(g_ui.btnD2_100, needData2);
+        EnableWindow(g_ui.btnD2_120, needData2);
+        EnableWindow(g_ui.btnD2_127, needData2);
+        SendMessageW(g_ui.cmbOutCh, CB_SETCURSEL, static_cast<WPARAM>(std::clamp(ev.channel, 0, 16)), 0);
+    }
+    g_ui.updatingControls = false;
+    if (g_ui.pianoCtrl) InvalidateRect(g_ui.pianoCtrl, nullptr, FALSE);
+}
+
+void RefreshManagerAll() {
+    PopulateCategoryFilter();
+    RefreshMapsList();
+    RefreshSlotsList();
+    RefreshInspectorControls();
+}
+
+void BindSelectedMapToCurrentTrack() {
+    ExpressionMapDef* m = CurrentSelectedMap();
+    MediaTrack* tr = GetActiveTargetTrack();
+    if (!m || !tr) {
+        UpdateStatusText("请先在 REAPER 中选中一条乐器轨道");
+        return;
+    }
+    const std::string guid = GetTrackGuidStr(tr);
+    if (guid.empty()) return;
+    g_trackToMapId[guid] = m->id;
+    SaveProjectBindings();
+    SyncTrackTranslatorJsfx(tr, m);
+    InvalidateAllEditors();
+    UpdateStatusText("已绑定「" + m->name + "」[" + FormatShortName(m->format) + "] 到轨道「" +
+                     GetTrackDisplayName(tr) + "」并前置同步零延迟 JSFX 转译器");
+    RefreshMapsList();
+}
+
+// ============================================================================
+// 底部 2 八度交互键位迷你钢琴控件
+// ============================================================================
+LRESULT CALLBACK PianoCtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    static constexpr int kWhiteOff[7] = {0, 2, 4, 5, 7, 9, 11};
+    static constexpr int kBlackAfter[7] = {1, 3, -1, 6, 8, 10, -1};
+
+    auto hitTestNote = [&](POINT pt) -> int {
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        const int W = rc.right;
+        const int H = rc.bottom;
+        if (W < 40 || H < 20) return -1;
+        const int baseNote = std::clamp(g_ui.pianoBaseOctave * 12, 0, 104);
+        const double whiteW = static_cast<double>(W) / 14.0;
+        // 先测黑键
+        for (int wi = 0; wi < 14; ++wi) {
+            const int blk = kBlackAfter[wi % 7];
             if (blk < 0) continue;
             const int note = baseNote + (wi / 7) * 12 + blk;
             if (note > 127) continue;
-            const int cx = kbLeft + static_cast<int>(std::lround((wi + 1) * whiteW));
+            const int cx = static_cast<int>(std::lround((wi + 1) * whiteW));
             const int bw = (std::max)(8, static_cast<int>(std::lround(whiteW * 0.62)));
-            RECT kr{cx - bw / 2, kbTop, cx + bw / 2, kbTop + static_cast<int>(kbH * 0.60)};
-            const bool isAct = (note == activeKsNote);
-            HBRUSH kb = CreateSolidBrush(isAct ? RGB(74, 158, 255) : RGB(28, 28, 32));
-            FillRect(dc, &kr, kb);
-            DeleteObject(kb);
-            g_uiHits.push_back(UiHitBtn{kr, HIT_PIANO_KEY, note});
+            RECT kr{cx - bw / 2, 0, cx + bw / 2, static_cast<int>(H * 0.60)};
+            if (PtInRect(&kr, pt)) return note;
         }
-        SelectObject(dc, fNorm);
-    }
-
-    // ------------------------------------------------------------------------
-    // 右栏：输出映射详情（对应 Cubase 图3 右栏）
-    // ------------------------------------------------------------------------
-    RECT rightRc{rightX, colTop, rightX + rightW, colBot};
-    drawPanelBox(rightRc, L"输出映射（Output Mapping）");
-    if (g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(selMap.slots.size())) {
-        auto& slot = selMap.slots[static_cast<size_t>(g_selSlotIdx)];
-        if (slot.outputs.empty()) {
-            slot.outputs.push_back(ExprOutputEvent{ExprOutType::KeyswitchNote, 24, 120, 0});
-        }
-        auto& ev = slot.outputs.front();
-
-        int y = rightRc.top + 38;
-        const int lx = rightRc.left + 12;
-        const int rw = rightW - 24;
-
-        auto drawSectionLbl = [&](const std::wstring& s) {
-            SelectObject(dc, fSmall);
-            SetTextColor(dc, RGB(154, 158, 168));
-            RECT lr{lx, y, lx + rw, y + 16};
-            DrawTextW(dc, s.c_str(), -1, &lr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            y += 18;
-            SelectObject(dc, fNorm);
-        };
-
-        // 1. 插槽名称（点击可内联编辑）
-        drawSectionLbl(L"插槽名称（点击重命名）");
-        DrawCharcoalBtn(dc, RECT{lx, y, lx + rw, y + 26}, Utf8ToWide(slot.name), HIT_SLOT_RENAME, g_selSlotIdx);
-        y += 36;
-
-        // 2. 互斥分组 1..4
-        drawSectionLbl(L"互斥分组（同组演奏法自动互斥）");
-        const int gw = (rw - 12) / 4;
-        for (int g = 1; g <= 4; ++g) {
-            wchar_t gb[12] = {};
-            swprintf_s(gb, L"组 %d", g);
-            DrawCharcoalBtn(dc, RECT{lx + (g - 1) * (gw + 4), y, lx + (g - 1) * (gw + 4) + gw, y + 25},
-                            gb, HIT_SLOT_GROUP, g, slot.group == g);
-        }
-        y += 35;
-
-        // 3. 方向 vs 属性
-        drawSectionLbl(L"触发类型");
-        const int mw = (rw - 6) / 2;
-        DrawCharcoalBtn(dc, RECT{lx, y, lx + mw, y + 25}, L"方向 (持续生效)", HIT_SLOT_MODE, 0, !slot.isAttribute);
-        DrawCharcoalBtn(dc, RECT{lx + mw + 6, y, lx + rw, y + 25}, L"属性 (单音附着)", HIT_SLOT_MODE, 1, slot.isAttribute);
-        y += 35;
-
-        // 4. 输出事件类型
-        drawSectionLbl(L"输出消息状态（Status）");
-        DrawCharcoalBtn(dc, RECT{lx, y, lx + mw, y + 25}, L"音符开 Keyswitch", HIT_OUT_TYPE, 0, ev.type == ExprOutType::KeyswitchNote);
-        DrawCharcoalBtn(dc, RECT{lx + mw + 6, y, lx + rw, y + 25}, L"CC 控制器", HIT_OUT_TYPE, 1, ev.type == ExprOutType::MidiCC);
-        y += 29;
-        DrawCharcoalBtn(dc, RECT{lx, y, lx + mw, y + 25}, L"通道路由 (CH)", HIT_OUT_TYPE, 2, ev.type == ExprOutType::ChannelReroute);
-        DrawCharcoalBtn(dc, RECT{lx + mw + 6, y, lx + rw, y + 25}, L"Program Change", HIT_OUT_TYPE, 3, ev.type == ExprOutType::ProgramChange);
-        y += 36;
-
-        // 5. 数据 1（音符 / CC 号 / 通道 / PC）
-        if (ev.type == ExprOutType::KeyswitchNote) {
-            drawSectionLbl(L"数据 1 · 键位音符（亦可在下方钢琴直点）");
-            DrawCharcoalBtn(dc, RECT{lx, y, lx + 38, y + 26}, L"-12", HIT_D1_DELTA, -12);
-            DrawCharcoalBtn(dc, RECT{lx + 42, y, lx + 74, y + 26}, L"-1", HIT_D1_DELTA, -1);
-            RECT vr{lx + 78, y, lx + rw - 78, y + 26};
-            HBRUSH vBr = CreateSolidBrush(RGB(26, 26, 28));
-            FillRect(dc, &vr, vBr);
-            DeleteObject(vBr);
-            SetTextColor(dc, RGB(126, 196, 255));
-            const std::wstring vTxt = Utf8ToWide(MidiNoteToCubaseName(ev.data1) + " (" + std::to_string(ev.data1) + ")");
-            DrawTextW(dc, vTxt.c_str(), -1, &vr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            DrawCharcoalBtn(dc, RECT{lx + rw - 74, y, lx + rw - 42, y + 26}, L"+1", HIT_D1_DELTA, +1);
-            DrawCharcoalBtn(dc, RECT{lx + rw - 38, y, lx + rw, y + 26}, L"+12", HIT_D1_DELTA, +12);
-        } else if (ev.type == ExprOutType::MidiCC) {
-            drawSectionLbl(L"数据 1 · CC 控制器编号 (0..127)");
-            DrawCharcoalBtn(dc, RECT{lx, y, lx + 38, y + 26}, L"-10", HIT_D1_DELTA, -10);
-            DrawCharcoalBtn(dc, RECT{lx + 42, y, lx + 74, y + 26}, L"-1", HIT_D1_DELTA, -1);
-            RECT vr{lx + 78, y, lx + rw - 78, y + 26};
-            HBRUSH vBr = CreateSolidBrush(RGB(26, 26, 28));
-            FillRect(dc, &vr, vBr);
-            DeleteObject(vBr);
-            SetTextColor(dc, RGB(126, 196, 255));
-            const std::wstring vTxt = L"CC " + std::to_wstring(ev.data1);
-            DrawTextW(dc, vTxt.c_str(), -1, &vr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            DrawCharcoalBtn(dc, RECT{lx + rw - 74, y, lx + rw - 42, y + 26}, L"+1", HIT_D1_DELTA, +1);
-            DrawCharcoalBtn(dc, RECT{lx + rw - 38, y, lx + rw, y + 26}, L"+10", HIT_D1_DELTA, +10);
-        } else if (ev.type == ExprOutType::ChannelReroute) {
-            drawSectionLbl(L"目标 MIDI 通道 (1..16)");
-            DrawCharcoalBtn(dc, RECT{lx, y, lx + 56, y + 26}, L"-1", HIT_D1_DELTA, -1);
-            RECT vr{lx + 62, y, lx + rw - 62, y + 26};
-            HBRUSH vBr = CreateSolidBrush(RGB(26, 26, 28));
-            FillRect(dc, &vr, vBr);
-            DeleteObject(vBr);
-            SetTextColor(dc, RGB(126, 196, 255));
-            const std::wstring vTxt = L"CH " + std::to_wstring(std::clamp(ev.data1, 1, 16));
-            DrawTextW(dc, vTxt.c_str(), -1, &vr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            DrawCharcoalBtn(dc, RECT{lx + rw - 56, y, lx + rw, y + 26}, L"+1", HIT_D1_DELTA, +1);
-        } else {
-            drawSectionLbl(L"Program Change 编号 (0..127)");
-            DrawCharcoalBtn(dc, RECT{lx, y, lx + 56, y + 26}, L"-1", HIT_D1_DELTA, -1);
-            RECT vr{lx + 62, y, lx + rw - 62, y + 26};
-            HBRUSH vBr = CreateSolidBrush(RGB(26, 26, 28));
-            FillRect(dc, &vr, vBr);
-            DeleteObject(vBr);
-            SetTextColor(dc, RGB(126, 196, 255));
-            const std::wstring vTxt = L"PC " + std::to_wstring(ev.data1);
-            DrawTextW(dc, vTxt.c_str(), -1, &vr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            DrawCharcoalBtn(dc, RECT{lx + rw - 56, y, lx + rw, y + 26}, L"+1", HIT_D1_DELTA, +1);
-        }
-        y += 36;
-
-        // 6. 数据 2（力度 / CC 值）
-        if (ev.type == ExprOutType::KeyswitchNote || ev.type == ExprOutType::MidiCC) {
-            drawSectionLbl(ev.type == ExprOutType::KeyswitchNote ? L"数据 2 · 键位触发力度 (Velocity)" : L"数据 2 · CC 控制器值 (0..127)");
-            DrawCharcoalBtn(dc, RECT{lx, y, lx + 38, y + 26}, L"-10", HIT_D2_DELTA, -10);
-            DrawCharcoalBtn(dc, RECT{lx + 42, y, lx + 74, y + 26}, L"-1", HIT_D2_DELTA, -1);
-            RECT vr{lx + 78, y, lx + rw - 78, y + 26};
-            HBRUSH vBr = CreateSolidBrush(RGB(26, 26, 28));
-            FillRect(dc, &vr, vBr);
-            DeleteObject(vBr);
-            SetTextColor(dc, RGB(230, 232, 236));
-            const std::wstring vTxt = std::to_wstring(ev.data2);
-            DrawTextW(dc, vTxt.c_str(), -1, &vr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            DrawCharcoalBtn(dc, RECT{lx + rw - 74, y, lx + rw - 42, y + 26}, L"+1", HIT_D2_DELTA, +1);
-            DrawCharcoalBtn(dc, RECT{lx + rw - 38, y, lx + rw, y + 26}, L"+10", HIT_D2_DELTA, +10);
-            y += 30;
-            const int pw = (rw - 12) / 4;
-            static constexpr int kPresets[4] = {64, 100, 120, 127};
-            for (int p = 0; p < 4; ++p) {
-                DrawCharcoalBtn(dc, RECT{lx + p * (pw + 4), y, lx + p * (pw + 4) + pw, y + 22},
-                                std::to_wstring(kPresets[p]), HIT_D2_PRESET, kPresets[p], ev.data2 == kPresets[p]);
-            }
-            y += 32;
-        }
-
-        // 7. 输出通道
-        drawSectionLbl(L"输出通道（0 = 跟随输入通道）");
-        DrawCharcoalBtn(dc, RECT{lx, y, lx + 56, y + 25}, L"-1", HIT_CH_DELTA, -1);
-        RECT chVr{lx + 62, y, lx + rw - 62, y + 25};
-        HBRUSH cBr = CreateSolidBrush(RGB(26, 26, 28));
-        FillRect(dc, &chVr, cBr);
-        DeleteObject(cBr);
-        SetTextColor(dc, RGB(220, 224, 230));
-        const std::wstring chTxt = (ev.channel == 0) ? L"跟随轨道通道" : (L"CH " + std::to_wstring(ev.channel));
-        DrawTextW(dc, chTxt.c_str(), -1, &chVr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        DrawCharcoalBtn(dc, RECT{lx + rw - 56, y, lx + rw, y + 25}, L"+1", HIT_CH_DELTA, +1);
-
-        // 底部主同步按钮
-        DrawCharcoalBtn(dc, RECT{lx, rightRc.bottom - 38, lx + rw, rightRc.bottom - 10},
-                        L"✓ 应用并同步当前轨 JSFX 转译器", HIT_APPLY_SYNC, 0, false, true);
-    }
-
-    // 底部状态栏
-    SelectObject(dc, fSmall);
-    SetTextColor(dc, RGB(154, 158, 166));
-    const std::wstring status = g_setupStatusMsg.empty()
-                                    ? L"提示：在钢琴卷帘点击左下角 + 添加通道 → 选择「库/音色选择」或「表达映射」，即可原生绘制演奏法。"
-                                    : Utf8ToWide(g_setupStatusMsg);
-    RECT stRc{12, H - 22, W - 12, H - 4};
-    DrawTextW(dc, status.c_str(), -1, &stRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-    DeleteObject(brDiv);
-    SelectObject(dc, oldFont);
-    DeleteObject(fNorm);
-    DeleteObject(fBold);
-    DeleteObject(fSmall);
-
-    BitBlt(rawDc, 0, 0, W, H, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(dc);
-    EndPaint(hwnd, &ps);
-}
-
-void HandleSetupClick(HWND hwnd, POINT pt) {
-    CommitInlineRename();
-    // 倒序命中检测，确保黑键与色块优先于底层行
-    const UiHitBtn* hit = nullptr;
-    for (auto it = g_uiHits.rbegin(); it != g_uiHits.rend(); ++it) {
-        if (PtInRect(&it->rc, pt)) {
-            hit = &(*it);
-            break;
-        }
-    }
-    if (!hit) return;
-
-    if (g_maps.empty()) InitBuiltInPresets();
-    g_selMapIdx = std::clamp(g_selMapIdx, 0, static_cast<int>(g_maps.size()) - 1);
-    auto& selMap = g_maps[static_cast<size_t>(g_selMapIdx)];
-
-    auto ensureEditableCopy = [&]() -> ExpressionMapDef& {
-        if (!selMap.builtIn) return selMap;
-        // 编辑内置预设时自动另存一份自定义副本，或直接允许内存中生效并持久化
-        return g_maps[static_cast<size_t>(g_selMapIdx)];
+        // 再测白键
+        const int wi = std::clamp(static_cast<int>(pt.x / whiteW), 0, 13);
+        const int note = baseNote + (wi / 7) * 12 + kWhiteOff[wi % 7];
+        return (note <= 127) ? note : -1;
     };
 
-    switch (hit->id) {
-        case HIT_BIND_TRACK: {
-            if (MediaTrack* tr = GetActiveTargetTrack()) {
-                const std::string guid = GetTrackGuidStr(tr);
-                if (!guid.empty()) {
-                    g_trackToMapId[guid] = selMap.id;
-                    SaveProjectBindings();
-                    SyncTrackTranslatorJsfx(tr, &selMap);
-                    InvalidateAllEditors();
-                    g_setupStatusMsg = "已将「" + selMap.name + "」绑定到轨道「" + GetTrackDisplayName(tr) + "」并前置部署零延迟 JSFX 转译器";
-                }
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_LBUTTONDOWN) {
+        POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+        const int note = hitTestNote(pt);
+        if (note >= 0) {
+            if (ArticulationSlot* s = CurrentSelectedSlot()) {
+                if (s->outputs.empty()) s->outputs.push_back(ExprOutputEvent{});
+                s->outputs.front().type = ExprOutType::KeyswitchNote;
+                s->outputs.front().data1 = note;
+                if (s->outputs.front().data2 <= 0) s->outputs.front().data2 = 120;
+                AuditionArticulationSlot(*s);
+                if (ExpressionMapDef* m = CurrentSelectedMap(); m && !m->builtIn) SaveCustomMaps();
+                UpdateStatusText("已为插槽「" + s->name + "」设定键位开关：" + MidiNoteToCubaseName(note));
+                RefreshSlotsList();
+                RefreshInspectorControls();
+                InvalidateAllEditors();
+            }
+        }
+        return 0;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC raw = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        const int W = rc.right, H = rc.bottom;
+        HDC dc = CreateCompatibleDC(raw);
+        HBITMAP bmp = CreateCompatibleBitmap(raw, W, H);
+        HGDIOBJ ob = SelectObject(dc, bmp);
+
+        HBRUSH bg = CreateSolidBrush(RGB(34, 34, 36));
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+
+        int activeKs = -1;
+        if (const ArticulationSlot* s = CurrentSelectedSlot()) {
+            if (!s->outputs.empty() && s->outputs.front().type == ExprOutType::KeyswitchNote) {
+                activeKs = s->outputs.front().data1;
+            }
+        }
+
+        const int baseNote = std::clamp(g_ui.pianoBaseOctave * 12, 0, 104);
+        const double whiteW = static_cast<double>(W) / 14.0;
+        SetBkMode(dc, TRANSPARENT);
+        HFONT fSmall = CreateFontW(-11, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+        HGDIOBJ of = SelectObject(dc, fSmall);
+
+        for (int wi = 0; wi < 14; ++wi) {
+            const int note = baseNote + (wi / 7) * 12 + kWhiteOff[wi % 7];
+            const int x1 = static_cast<int>(std::lround(wi * whiteW));
+            const int x2 = static_cast<int>(std::lround((wi + 1) * whiteW));
+            RECT kr{x1, 0, x2 - 1, H};
+            const bool act = (note == activeKs);
+            HBRUSH br = CreateSolidBrush(act ? RGB(66, 148, 238) : RGB(226, 228, 232));
+            FillRect(dc, &kr, br);
+            DeleteObject(br);
+            if (wi % 7 == 0 && note <= 127) {
+                SetTextColor(dc, act ? RGB(255, 255, 255) : RGB(52, 56, 62));
+                RECT lb{kr.left, H - 17, kr.right, H - 2};
+                const std::wstring wC = Utf8ToWide(MidiNoteToCubaseName(note));
+                DrawTextW(dc, wC.c_str(), -1, &lb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+        }
+        for (int wi = 0; wi < 14; ++wi) {
+            const int blk = kBlackAfter[wi % 7];
+            if (blk < 0) continue;
+            const int note = baseNote + (wi / 7) * 12 + blk;
+            const int cx = static_cast<int>(std::lround((wi + 1) * whiteW));
+            const int bw = (std::max)(8, static_cast<int>(std::lround(whiteW * 0.62)));
+            RECT kr{cx - bw / 2, 0, cx + bw / 2, static_cast<int>(H * 0.60)};
+            const bool act = (note == activeKs);
+            HBRUSH br = CreateSolidBrush(act ? RGB(66, 148, 238) : RGB(28, 30, 34));
+            FillRect(dc, &kr, br);
+            DeleteObject(br);
+        }
+
+        SelectObject(dc, of);
+        DeleteObject(fSmall);
+        BitBlt(raw, 0, 0, W, H, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, ob);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ============================================================================
+// 响应式布局（支持自由缩放至任意窗口尺寸与高 DPI）
+// ============================================================================
+void LayoutSetupControls(int W, int H) {
+    if (!g_ui.hwnd || W < 400 || H < 300) return;
+
+    const double dpi = GetWindowDpiScale(g_ui.hwnd);
+    auto sc = [&](int v) noexcept -> int { return static_cast<int>(std::lround(v * dpi)); };
+
+    const int pad = sc(10);
+    const int topH = sc(38);
+    const int statusH = sc(22);
+
+    // 顶部栏（按 DPI 自适应宽度，文字绝不裁切）
+    const int btnH = sc(28);
+    const int btnY = sc(6);
+    const int wAud = sc(60);
+    const int wFld = sc(122);
+    const int wRea = sc(120);
+    const int wCub = sc(136);
+    const int wBind = sc(112);
+    const int gap = sc(6);
+    int rx = W - pad;
+    MoveWindow(g_ui.btnAudition, rx - wAud, btnY, wAud, btnH, TRUE); rx -= (wAud + gap);
+    MoveWindow(g_ui.btnImpFolder, rx - wFld, btnY, wFld, btnH, TRUE); rx -= (wFld + gap);
+    MoveWindow(g_ui.btnImpReabank, rx - wRea, btnY, wRea, btnH, TRUE); rx -= (wRea + gap);
+    MoveWindow(g_ui.btnImpCubase, rx - wCub, btnY, wCub, btnH, TRUE); rx -= (wCub + gap);
+    MoveWindow(g_ui.btnBind, rx - wBind, btnY, wBind, btnH, TRUE); rx -= (wBind + sc(10));
+    MoveWindow(g_ui.lblTrack, pad, btnY + sc(4), (std::max)(sc(120), rx - pad), sc(20), TRUE);
+
+    // 三栏分配（支持任意放大，无白色 GroupBox 遮挡）
+    const int bodyTop = topH + sc(6);
+    const int bodyBot = H - statusH - sc(6);
+    const int rightW = std::clamp(W / 4, sc(270), sc(360));
+    const int leftW = std::clamp((W * 33) / 100, sc(290), sc(480));
+    const int midX = pad + leftW + pad;
+    const int rightX = W - pad - rightW;
+    const int midW = (std::max)(sc(260), rightX - pad - midX);
+
+    g_ui.leftPanelRc = RECT{pad, bodyTop, pad + leftW, bodyBot};
+    g_ui.midPanelRc = RECT{midX, bodyTop, midX + midW, bodyBot};
+    g_ui.rightPanelRc = RECT{rightX, bodyTop, rightX + rightW, bodyBot};
+
+    const int hdrH = sc(24);
+    const int ctrlH = sc(26);
+    const int innerPad = sc(8);
+
+    // 左栏：映射库
+    MoveWindow(g_ui.grpLeft, pad + innerPad, bodyTop + sc(4), leftW - innerPad * 2, hdrH, TRUE);
+    const int lx = pad + innerPad;
+    const int lw = leftW - innerPad * 2;
+    MoveWindow(g_ui.editSearch, lx, bodyTop + hdrH + sc(6), lw, ctrlH, TRUE);
+    const int halfW = (lw - gap) / 2;
+    MoveWindow(g_ui.cmbFormat, lx, bodyTop + hdrH + ctrlH + sc(12), halfW, sc(240), TRUE);
+    MoveWindow(g_ui.cmbCategory, lx + halfW + gap, bodyTop + hdrH + ctrlH + sc(12), lw - halfW - gap, sc(280), TRUE);
+
+    const int lvMapTop = bodyTop + hdrH + ctrlH * 2 + sc(20);
+    const int lBtnH = sc(26);
+    const int lBtnY = bodyBot - lBtnH - sc(8);
+    MoveWindow(g_ui.lvMaps, lx, lvMapTop, lw, (std::max)(sc(80), lBtnY - lvMapTop - sc(6)), TRUE);
+    const int lvMapAvail = (std::max)(sc(200), lw - sc(18));
+    const int cFmtW = (lvMapAvail * 22) / 100;
+    const int cCatW = (lvMapAvail * 27) / 100;
+    const int cCntW = (lvMapAvail * 11) / 100;
+    const int cNameW = (std::max)(sc(70), lvMapAvail - cFmtW - cCatW - cCntW);
+    ListView_SetColumnWidth(g_ui.lvMaps, 0, cNameW);
+    ListView_SetColumnWidth(g_ui.lvMaps, 1, cFmtW);
+    ListView_SetColumnWidth(g_ui.lvMaps, 2, cCatW);
+    ListView_SetColumnWidth(g_ui.lvMaps, 3, cCntW);
+
+    const int lBtnW = (lw - gap * 2) / 3;
+    MoveWindow(g_ui.btnMapNew, lx, lBtnY, lBtnW, lBtnH, TRUE);
+    MoveWindow(g_ui.btnMapDup, lx + lBtnW + gap, lBtnY, lBtnW, lBtnH, TRUE);
+    MoveWindow(g_ui.btnMapDel, lx + (lBtnW + gap) * 2, lBtnY, lw - (lBtnW + gap) * 2, lBtnH, TRUE);
+
+    // 中栏：声音插槽 ListView + 操作栏 + 2 八度键位钢琴
+    MoveWindow(g_ui.grpMid, midX + innerPad, bodyTop + sc(4), midW - innerPad * 2, hdrH, TRUE);
+    const int mx = midX + innerPad;
+    const int mw = midW - innerPad * 2;
+    const int pianoH = sc(72);
+    const int slotBtnY = bodyBot - pianoH - lBtnH - sc(14);
+    const int lvSlotTop = bodyTop + hdrH + sc(6);
+    MoveWindow(g_ui.lvSlots, mx, lvSlotTop, mw, (std::max)(sc(90), slotBtnY - lvSlotTop - sc(6)), TRUE);
+    const int lvSlotAvail = (std::max)(sc(200), mw - sc(22));
+    const int sNameW = (lvSlotAvail * 36) / 100;
+    const int sGrpW = sc(56);
+    const int sModeW = sc(52);
+    ListView_SetColumnWidth(g_ui.lvSlots, 0, sNameW);
+    ListView_SetColumnWidth(g_ui.lvSlots, 1, sGrpW);
+    ListView_SetColumnWidth(g_ui.lvSlots, 2, sModeW);
+    ListView_SetColumnWidth(g_ui.lvSlots, 3, (std::max)(sc(100), lvSlotAvail - sNameW - sGrpW - sModeW));
+
+    int bx = mx;
+    MoveWindow(g_ui.btnSlotAdd, bx, slotBtnY, sc(68), lBtnH, TRUE); bx += sc(72);
+    MoveWindow(g_ui.btnSlotUp, bx, slotBtnY, sc(46), lBtnH, TRUE); bx += sc(50);
+    MoveWindow(g_ui.btnSlotDown, bx, slotBtnY, sc(46), lBtnH, TRUE); bx += sc(50);
+    MoveWindow(g_ui.btnSlotDel, bx, slotBtnY, sc(46), lBtnH, TRUE); bx += sc(50);
+    MoveWindow(g_ui.btnSlotColor, bx, slotBtnY, sc(48), lBtnH, TRUE);
+    MoveWindow(g_ui.btnOctDown, mx + mw - sc(60), slotBtnY, sc(28), lBtnH, TRUE);
+    MoveWindow(g_ui.btnOctUp, mx + mw - sc(28), slotBtnY, sc(28), lBtnH, TRUE);
+    MoveWindow(g_ui.pianoCtrl, mx, bodyBot - pianoH - sc(8), mw, pianoH, TRUE);
+
+    // 右栏：原生输出映射详情
+    MoveWindow(g_ui.grpRight, rightX + innerPad, bodyTop + sc(4), rightW - innerPad * 2, hdrH, TRUE);
+    const int ix = rightX + sc(10);
+    const int iw = rightW - sc(20);
+    const int lblH = sc(18);
+    const int rowGap = sc(8);
+    int iy = bodyTop + hdrH + sc(8);
+
+    MoveWindow(g_ui.lblSlotName, ix, iy, iw, lblH, TRUE); iy += lblH + sc(2);
+    MoveWindow(g_ui.editSlotName, ix, iy, iw, ctrlH, TRUE); iy += ctrlH + rowGap;
+
+    MoveWindow(g_ui.lblSlotGroup, ix, iy, iw, lblH, TRUE); iy += lblH + sc(2);
+    MoveWindow(g_ui.cmbSlotGroup, ix, iy, iw, sc(180), TRUE); iy += ctrlH + rowGap;
+
+    MoveWindow(g_ui.lblSlotMode, ix, iy, iw, lblH, TRUE); iy += lblH + sc(2);
+    MoveWindow(g_ui.cmbSlotMode, ix, iy, iw, sc(160), TRUE); iy += ctrlH + rowGap;
+
+    MoveWindow(g_ui.lblOutType, ix, iy, iw, lblH, TRUE); iy += lblH + sc(2);
+    MoveWindow(g_ui.cmbOutType, ix, iy, iw, sc(180), TRUE); iy += ctrlH + rowGap;
+
+    MoveWindow(g_ui.lblData1, ix, iy, iw, lblH, TRUE); iy += lblH + sc(2);
+    MoveWindow(g_ui.cmbData1, ix, iy, iw, sc(320), TRUE); iy += ctrlH + rowGap;
+
+    MoveWindow(g_ui.lblData2, ix, iy, iw, lblH, TRUE); iy += lblH + sc(2);
+    const int qW = sc(38);
+    const int qGap = sc(4);
+    const int d2EditW = (std::max)(sc(48), iw - qW * 4 - qGap * 4);
+    MoveWindow(g_ui.editData2, ix, iy, d2EditW, ctrlH, TRUE);
+    int qx = ix + d2EditW + qGap;
+    MoveWindow(g_ui.btnD2_64, qx, iy, qW, ctrlH, TRUE); qx += qW + qGap;
+    MoveWindow(g_ui.btnD2_100, qx, iy, qW, ctrlH, TRUE); qx += qW + qGap;
+    MoveWindow(g_ui.btnD2_120, qx, iy, qW, ctrlH, TRUE); qx += qW + qGap;
+    MoveWindow(g_ui.btnD2_127, qx, iy, qW, ctrlH, TRUE);
+    iy += ctrlH + rowGap;
+
+    MoveWindow(g_ui.lblOutCh, ix, iy, iw, lblH, TRUE); iy += lblH + sc(2);
+    MoveWindow(g_ui.cmbOutCh, ix, iy, iw, sc(280), TRUE);
+
+    MoveWindow(g_ui.btnApplySync, ix, bodyBot - sc(38), iw, sc(30), TRUE);
+
+    // 底部状态栏
+    MoveWindow(g_ui.lblStatus, pad, H - statusH - sc(2), W - pad * 2, statusH, TRUE);
+    InvalidateRect(g_ui.hwnd, nullptr, TRUE);
+}
+
+// 让暗色 ListView 的列标题文字保持高对比浅银白（修复 Windows 11 DarkMode_ItemsView 表头字偏暗）
+LRESULT CALLBACK DarkLvHeaderSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR /*refData*/) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, DarkLvHeaderSubclassProc, subclassId);
+        return DefSubclassProc(hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_NOTIFY && lParam != 0) {
+        auto* hdr = reinterpret_cast<NMHDR*>(lParam);
+        if (hdr->code == NM_CUSTOMDRAW && hdr->hwndFrom == ListView_GetHeader(hwnd)) {
+            auto* cd = reinterpret_cast<NMCUSTOMDRAW*>(lParam);
+            if (cd->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (cd->dwDrawStage == CDDS_ITEMPREPAINT) {
+                SetTextColor(cd->hdc, RGB(214, 218, 226));
+                return CDRF_DODEFAULT;
+            }
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void CreateSetupChildControls(HWND hwnd) {
+    g_ui.updatingControls = true;
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+    const double dpi = GetWindowDpiScale(hwnd);
+    const int fontPx = static_cast<int>(std::lround(13.0 * dpi));
+    g_ui.fontNorm = CreateFontW(-fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    g_ui.fontBold = CreateFontW(-fontPx, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    g_ui.brDialog = CreateSolidBrush(RGB(40, 41, 44));
+    g_ui.brEdit = CreateSolidBrush(RGB(30, 31, 34));
+
+    auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int id, DWORD ex = 0, bool bold = false) -> HWND {
+        HWND h = CreateWindowExW(ex, cls, txt, WS_CHILD | WS_VISIBLE | style,
+                                 0, 0, 100, 24, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hi, nullptr);
+        if (h) {
+            SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(bold ? g_ui.fontBold : g_ui.fontNorm), TRUE);
+            if (_wcsicmp(cls, L"COMBOBOX") == 0) {
+                ApplyNativeDarkTheme(h, L"DarkMode_CFD");
             } else {
-                g_setupStatusMsg = "请先在 REAPER 中选中一条乐器轨道";
+                ApplyNativeDarkTheme(h, L"DarkMode_Explorer");
             }
-            break;
         }
-        case HIT_IMPORT_CUBASE:
-            TriggerImportDialog(true);
-            break;
-        case HIT_IMPORT_REABANK:
-            TriggerImportDialog(false);
-            break;
-        case HIT_AUDITION_SLOT:
-            if (g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(selMap.slots.size())) {
-                AuditionArticulationSlot(selMap.slots[static_cast<size_t>(g_selSlotIdx)]);
-                g_setupStatusMsg = "已试听发送演奏法：" + selMap.slots[static_cast<size_t>(g_selSlotIdx)].name;
-            }
-            break;
-        case HIT_MAP_ROW:
-            g_selMapIdx = std::clamp(hit->arg, 0, static_cast<int>(g_maps.size()) - 1);
-            g_selSlotIdx = 0;
-            g_slotScrollY = 0;
-            break;
-        case HIT_MAP_NEW: {
-            ExpressionMapDef nm;
-            nm.id = "custom_" + std::to_string(GetTickCount64() % 100000);
-            nm.name = "自定义表达映射 " + std::to_string(g_maps.size() + 1);
-            nm.builtIn = false;
-            nm.bankMsb = 64;
-            nm.bankLsb = static_cast<int>(10 + (g_maps.size() % 110));
-            nm.slots.push_back(MakeKsSlot("长音 Sustain", 1, kPalette[0], 0, 24, 120));
-            nm.slots.push_back(MakeKsSlot("断音 Staccato", 1, kPalette[1], 1, 25, 120));
-            g_maps.push_back(std::move(nm));
-            g_selMapIdx = static_cast<int>(g_maps.size()) - 1;
-            g_selSlotIdx = 0;
-            SaveCustomMaps();
-            g_setupStatusMsg = "已新建自定义表达映射";
-            break;
-        }
-        case HIT_MAP_DUP: {
-            ExpressionMapDef cp = selMap;
-            cp.builtIn = false;
-            cp.id = "copy_" + SanitizeId(selMap.name) + "_" + std::to_string(GetTickCount64() % 10000);
-            cp.name = selMap.name + " (副本)";
-            cp.bankLsb = static_cast<int>((selMap.bankLsb + 17) % 120);
-            g_maps.push_back(std::move(cp));
-            g_selMapIdx = static_cast<int>(g_maps.size()) - 1;
-            SaveCustomMaps();
-            g_setupStatusMsg = "已复制表达映射";
-            break;
-        }
-        case HIT_MAP_DEL: {
-            if (!selMap.builtIn && g_maps.size() > 1) {
-                g_maps.erase(g_maps.begin() + g_selMapIdx);
-                g_selMapIdx = std::clamp(g_selMapIdx, 0, static_cast<int>(g_maps.size()) - 1);
-                g_selSlotIdx = 0;
-                SaveCustomMaps();
-                g_setupStatusMsg = "已删除自定义映射";
-            } else {
-                g_setupStatusMsg = "内置预设不可删除，可点击「复制」生成可删改副本";
-            }
-            break;
-        }
-        case HIT_SLOT_ROW:
-            g_selSlotIdx = std::clamp(hit->arg, 0, (std::max)(0, static_cast<int>(selMap.slots.size()) - 1));
-            break;
-        case HIT_SLOT_COLOR: {
-            auto& m = ensureEditableCopy();
-            if (hit->arg >= 0 && hit->arg < static_cast<int>(m.slots.size())) {
-                auto& s = m.slots[static_cast<size_t>(hit->arg)];
-                size_t ci = 0;
-                for (size_t k = 0; k < kPalette.size(); ++k) {
-                    if (kPalette[k] == s.colorRgb) { ci = (k + 1) % kPalette.size(); break; }
-                }
-                s.colorRgb = kPalette[ci];
-                if (!m.builtIn) SaveCustomMaps();
-                InvalidateAllEditors();
-            }
-            break;
-        }
-        case HIT_SLOT_ADD: {
-            auto& m = ensureEditableCopy();
-            const int idx = static_cast<int>(m.slots.size());
-            if (idx < 128) {
-                m.slots.push_back(MakeKsSlot(("演奏法 " + std::to_string(idx + 1)).c_str(),
-                                             1, kPalette[static_cast<size_t>(idx) % kPalette.size()],
-                                             idx, std::clamp(24 + idx, 0, 127), 120));
-                g_selSlotIdx = idx;
-                if (!m.builtIn) SaveCustomMaps();
-                InvalidateAllEditors();
-            }
-            break;
-        }
-        case HIT_SLOT_UP: {
-            auto& m = ensureEditableCopy();
-            if (g_selSlotIdx > 0 && g_selSlotIdx < static_cast<int>(m.slots.size())) {
-                std::swap(m.slots[static_cast<size_t>(g_selSlotIdx)], m.slots[static_cast<size_t>(g_selSlotIdx - 1)]);
-                --g_selSlotIdx;
-                if (!m.builtIn) SaveCustomMaps();
-                InvalidateAllEditors();
-            }
-            break;
-        }
-        case HIT_SLOT_DOWN: {
-            auto& m = ensureEditableCopy();
-            if (g_selSlotIdx >= 0 && g_selSlotIdx + 1 < static_cast<int>(m.slots.size())) {
-                std::swap(m.slots[static_cast<size_t>(g_selSlotIdx)], m.slots[static_cast<size_t>(g_selSlotIdx + 1)]);
-                ++g_selSlotIdx;
-                if (!m.builtIn) SaveCustomMaps();
-                InvalidateAllEditors();
-            }
-            break;
-        }
-        case HIT_SLOT_DEL: {
-            auto& m = ensureEditableCopy();
-            if (m.slots.size() > 1 && g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(m.slots.size())) {
-                m.slots.erase(m.slots.begin() + g_selSlotIdx);
-                g_selSlotIdx = std::clamp(g_selSlotIdx, 0, static_cast<int>(m.slots.size()) - 1);
-                if (!m.builtIn) SaveCustomMaps();
-                InvalidateAllEditors();
-            }
-            break;
-        }
-        case HIT_PIANO_OCT_DOWN:
-            g_pianoBaseOctave = std::clamp(g_pianoBaseOctave - 1, 0, 8);
-            break;
-        case HIT_PIANO_OCT_UP:
-            g_pianoBaseOctave = std::clamp(g_pianoBaseOctave + 1, 0, 8);
-            break;
-        case HIT_PIANO_KEY: {
-            auto& m = ensureEditableCopy();
-            if (g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(m.slots.size())) {
-                auto& s = m.slots[static_cast<size_t>(g_selSlotIdx)];
-                if (s.outputs.empty()) s.outputs.push_back(ExprOutputEvent{});
-                s.outputs.front().type = ExprOutType::KeyswitchNote;
-                s.outputs.front().data1 = std::clamp(hit->arg, 0, 127);
-                if (s.outputs.front().data2 <= 0) s.outputs.front().data2 = 120;
-                AuditionArticulationSlot(s);
-                if (!m.builtIn) SaveCustomMaps();
-                g_setupStatusMsg = "已设置「" + s.name + "」键位为 " + MidiNoteToCubaseName(hit->arg);
-            }
-            break;
-        }
-        case HIT_SLOT_RENAME:
-            if (g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(selMap.slots.size())) {
-                BeginInlineRename(hit->rc, selMap.slots[static_cast<size_t>(g_selSlotIdx)].name);
-            }
-            break;
-        case HIT_SLOT_GROUP:
-            if (g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(selMap.slots.size())) {
-                selMap.slots[static_cast<size_t>(g_selSlotIdx)].group = std::clamp(hit->arg, 1, 4);
-                if (!selMap.builtIn) SaveCustomMaps();
-                InvalidateAllEditors();
-            }
-            break;
-        case HIT_SLOT_MODE:
-            if (g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(selMap.slots.size())) {
-                selMap.slots[static_cast<size_t>(g_selSlotIdx)].isAttribute = (hit->arg != 0);
-                if (!selMap.builtIn) SaveCustomMaps();
-            }
-            break;
-        case HIT_OUT_TYPE:
-            if (g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(selMap.slots.size())) {
-                auto& s = selMap.slots[static_cast<size_t>(g_selSlotIdx)];
-                if (s.outputs.empty()) s.outputs.push_back(ExprOutputEvent{});
-                s.outputs.front().type = static_cast<ExprOutType>(std::clamp(hit->arg, 0, 3));
-                if (s.outputs.front().type == ExprOutType::ChannelReroute) {
-                    s.outputs.front().data1 = std::clamp(s.outputs.front().data1, 1, 16);
-                }
-                if (!selMap.builtIn) SaveCustomMaps();
-            }
-            break;
-        case HIT_D1_DELTA:
-            if (g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(selMap.slots.size())) {
-                auto& ev = selMap.slots[static_cast<size_t>(g_selSlotIdx)].outputs.front();
-                const int lo = (ev.type == ExprOutType::ChannelReroute) ? 1 : 0;
-                const int hi = (ev.type == ExprOutType::ChannelReroute) ? 16 : 127;
-                ev.data1 = std::clamp(ev.data1 + hit->arg, lo, hi);
-                if (!selMap.builtIn) SaveCustomMaps();
-            }
-            break;
-        case HIT_D2_DELTA:
-            if (g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(selMap.slots.size())) {
-                auto& ev = selMap.slots[static_cast<size_t>(g_selSlotIdx)].outputs.front();
-                ev.data2 = std::clamp(ev.data2 + hit->arg, 0, 127);
-                if (!selMap.builtIn) SaveCustomMaps();
-            }
-            break;
-        case HIT_D2_PRESET:
-            if (g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(selMap.slots.size())) {
-                auto& ev = selMap.slots[static_cast<size_t>(g_selSlotIdx)].outputs.front();
-                ev.data2 = std::clamp(hit->arg, 0, 127);
-                if (!selMap.builtIn) SaveCustomMaps();
-            }
-            break;
-        case HIT_CH_DELTA:
-            if (g_selSlotIdx >= 0 && g_selSlotIdx < static_cast<int>(selMap.slots.size())) {
-                auto& ev = selMap.slots[static_cast<size_t>(g_selSlotIdx)].outputs.front();
-                ev.channel = std::clamp(ev.channel + hit->arg, 0, 16);
-                if (!selMap.builtIn) SaveCustomMaps();
-            }
-            break;
-        case HIT_APPLY_SYNC: {
-            if (!selMap.builtIn) SaveCustomMaps();
-            if (MediaTrack* tr = GetActiveTargetTrack()) {
-                const std::string guid = GetTrackGuidStr(tr);
-                if (!guid.empty()) {
-                    g_trackToMapId[guid] = selMap.id;
-                    SaveProjectBindings();
-                    SyncTrackTranslatorJsfx(tr, &selMap);
-                    InvalidateAllEditors();
-                    g_setupStatusMsg = "已重新生成并同步「" + selMap.name + "」的样本级 JSFX 转译器到当前轨道";
-                }
-            }
-            break;
-        }
-        default:
-            break;
+        return h;
+    };
+
+    // 顶部栏
+    g_ui.lblTrack = mk(L"STATIC", L"当前轨道：", SS_LEFT | SS_ENDELLIPSIS, IDC_LBL_TRACK, 0, true);
+    g_ui.btnBind = mk(L"BUTTON", L"绑定到当前轨", BS_PUSHBUTTON, IDC_BTN_BIND);
+    g_ui.btnImpCubase = mk(L"BUTTON", L"导入 Cubase Map", BS_PUSHBUTTON, IDC_BTN_IMP_CUBASE);
+    g_ui.btnImpReabank = mk(L"BUTTON", L"导入 Reabank", BS_PUSHBUTTON, IDC_BTN_IMP_REABANK);
+    g_ui.btnImpFolder = mk(L"BUTTON", L"批量导入文件夹", BS_PUSHBUTTON, IDC_BTN_IMP_FOLDER);
+    g_ui.btnAudition = mk(L"BUTTON", L"试听", BS_PUSHBUTTON, IDC_BTN_AUDITION);
+
+    // 左栏（纯暗色 STATIC 标题，彻底告别刺眼白色 BS_GROUPBOX！）
+    g_ui.grpLeft = mk(L"STATIC", L"表达映射库（按格式 / 厂商检索）", SS_LEFT | SS_CENTERIMAGE, 0, 0, true);
+    g_ui.editSearch = mk(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, IDC_EDIT_SEARCH, WS_EX_CLIENTEDGE);
+    SendMessageW(g_ui.editSearch, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索映射名称、厂商或分类..."));
+
+    g_ui.cmbFormat = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, IDC_CMB_FORMAT);
+    SendMessageW(g_ui.cmbFormat, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"全部格式"));
+    SendMessageW(g_ui.cmbFormat, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Cubase (.expressionmap)"));
+    SendMessageW(g_ui.cmbFormat, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Reaticulate (.reabank)"));
+    SendMessageW(g_ui.cmbFormat, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"内置精选预设"));
+    SendMessageW(g_ui.cmbFormat, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"自定义映射"));
+    SendMessageW(g_ui.cmbFormat, CB_SETCURSEL, 0, 0);
+
+    g_ui.cmbCategory = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, IDC_CMB_CATEGORY);
+
+    g_ui.lvMaps = mk(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP, IDC_LV_MAPS, WS_EX_CLIENTEDGE);
+    ListView_SetExtendedListViewStyle(g_ui.lvMaps, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetBkColor(g_ui.lvMaps, RGB(30, 31, 34));
+    ListView_SetTextBkColor(g_ui.lvMaps, RGB(30, 31, 34));
+    ListView_SetTextColor(g_ui.lvMaps, RGB(224, 226, 232));
+    if (HWND hdr = ListView_GetHeader(g_ui.lvMaps)) {
+        ApplyNativeDarkTheme(hdr, L"DarkMode_ItemsView");
+    }
+    SetWindowSubclass(g_ui.lvMaps, DarkLvHeaderSubclassProc, 0x524D4831u, 0);
+    auto addCol = [](HWND lv, int idx, const wchar_t* title, int w) {
+        LVCOLUMNW col{};
+        col.mask = LVCF_TEXT | LVCF_WIDTH;
+        col.pszText = const_cast<wchar_t*>(title);
+        col.cx = w;
+        ListView_InsertColumn(lv, idx, &col);
+    };
+    addCol(g_ui.lvMaps, 0, L"映射名称", 150);
+    addCol(g_ui.lvMaps, 1, L"格式", 74);
+    addCol(g_ui.lvMaps, 2, L"分类/厂商", 74);
+    addCol(g_ui.lvMaps, 3, L"插槽", 36);
+
+    g_ui.btnMapNew = mk(L"BUTTON", L"+ 新建", BS_PUSHBUTTON, IDC_BTN_MAP_NEW);
+    g_ui.btnMapDup = mk(L"BUTTON", L"复制", BS_PUSHBUTTON, IDC_BTN_MAP_DUP);
+    g_ui.btnMapDel = mk(L"BUTTON", L"删除", BS_PUSHBUTTON, IDC_BTN_MAP_DEL);
+
+    // 中栏
+    g_ui.grpMid = mk(L"STATIC", L"声音插槽（Sound Slots）与 2 八度键位键盘", SS_LEFT | SS_CENTERIMAGE, 0, 0, true);
+    g_ui.lvSlots = mk(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP, IDC_LV_SLOTS, WS_EX_CLIENTEDGE);
+    ListView_SetExtendedListViewStyle(g_ui.lvSlots, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ListView_SetBkColor(g_ui.lvSlots, RGB(30, 31, 34));
+    ListView_SetTextBkColor(g_ui.lvSlots, RGB(30, 31, 34));
+    ListView_SetTextColor(g_ui.lvSlots, RGB(224, 226, 232));
+    if (HWND hdr = ListView_GetHeader(g_ui.lvSlots)) {
+        ApplyNativeDarkTheme(hdr, L"DarkMode_ItemsView");
+    }
+    SetWindowSubclass(g_ui.lvSlots, DarkLvHeaderSubclassProc, 0x524D4832u, 0);
+    addCol(g_ui.lvSlots, 0, L"插槽名称", 150);
+    addCol(g_ui.lvSlots, 1, L"互斥组", 56);
+    addCol(g_ui.lvSlots, 2, L"模式", 52);
+    addCol(g_ui.lvSlots, 3, L"输出触发", 170);
+
+    g_ui.btnSlotAdd = mk(L"BUTTON", L"+ 添加", BS_PUSHBUTTON, IDC_BTN_SLOT_ADD);
+    g_ui.btnSlotUp = mk(L"BUTTON", L"上移", BS_PUSHBUTTON, IDC_BTN_SLOT_UP);
+    g_ui.btnSlotDown = mk(L"BUTTON", L"下移", BS_PUSHBUTTON, IDC_BTN_SLOT_DOWN);
+    g_ui.btnSlotDel = mk(L"BUTTON", L"删除", BS_PUSHBUTTON, IDC_BTN_SLOT_DEL);
+    g_ui.btnSlotColor = mk(L"BUTTON", L"换色", BS_PUSHBUTTON, IDC_BTN_SLOT_COLOR);
+    g_ui.btnOctDown = mk(L"BUTTON", L"<", BS_PUSHBUTTON, IDC_BTN_OCT_DOWN);
+    g_ui.btnOctUp = mk(L"BUTTON", L">", BS_PUSHBUTTON, IDC_BTN_OCT_UP);
+
+    if (!g_ui.pianoClassRegistered) {
+        WNDCLASSEXW pwc{};
+        pwc.cbSize = sizeof(pwc);
+        pwc.lpfnWndProc = PianoCtrlProc;
+        pwc.hInstance = hi;
+        pwc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+        pwc.lpszClassName = L"RMF_ExprPianoCtrl";
+        if (RegisterClassExW(&pwc)) g_ui.pianoClassRegistered = true;
+    }
+    g_ui.pianoCtrl = CreateWindowExW(WS_EX_CLIENTEDGE, L"RMF_ExprPianoCtrl", L"",
+                                     WS_CHILD | WS_VISIBLE, 0, 0, 200, 68, hwnd,
+                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PIANO_CTRL)), hi, nullptr);
+
+    // 右栏
+    g_ui.grpRight = mk(L"STATIC", L"输出映射详情（Output Mapping）", SS_LEFT | SS_CENTERIMAGE, 0, 0, true);
+    g_ui.lblSlotName = mk(L"STATIC", L"插槽名称：", SS_LEFT, 0);
+    g_ui.editSlotName = mk(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, IDC_EDIT_SLOT_NAME, WS_EX_CLIENTEDGE);
+
+    g_ui.lblSlotGroup = mk(L"STATIC", L"互斥分组（同组演奏法自动互斥）：", SS_LEFT, 0);
+    g_ui.cmbSlotGroup = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, IDC_CMB_SLOT_GROUP);
+    for (int g = 1; g <= 4; ++g) {
+        const std::wstring s = L"分组 " + std::to_wstring(g);
+        SendMessageW(g_ui.cmbSlotGroup, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s.c_str()));
     }
 
-    InvalidateRect(hwnd, nullptr, FALSE);
+    g_ui.lblSlotMode = mk(L"STATIC", L"触发模式：", SS_LEFT, 0);
+    g_ui.cmbSlotMode = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, IDC_CMB_SLOT_MODE);
+    SendMessageW(g_ui.cmbSlotMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"方向 Direction (持续生效)"));
+    SendMessageW(g_ui.cmbSlotMode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"属性 Attribute (单音附着)"));
+
+    g_ui.lblOutType = mk(L"STATIC", L"输出状态（Status）：", SS_LEFT, 0);
+    g_ui.cmbOutType = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, IDC_CMB_OUT_TYPE);
+    SendMessageW(g_ui.cmbOutType, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"音符开 Keyswitch (Note On)"));
+    SendMessageW(g_ui.cmbOutType, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"CC 控制器 (Control Change)"));
+    SendMessageW(g_ui.cmbOutType, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"通道路由 (MIDI Channel)"));
+    SendMessageW(g_ui.cmbOutType, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Program Change"));
+
+    g_ui.lblData1 = mk(L"STATIC", L"数据 1 · 键位音符：", SS_LEFT, 0);
+    g_ui.cmbData1 = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, IDC_CMB_DATA1);
+
+    g_ui.lblData2 = mk(L"STATIC", L"数据 2 · 触发力度 / CC 数值 (0..127)：", SS_LEFT, 0);
+    g_ui.editData2 = mk(L"EDIT", L"120", ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP, IDC_EDIT_DATA2, WS_EX_CLIENTEDGE);
+    g_ui.btnD2_64 = mk(L"BUTTON", L"64", BS_PUSHBUTTON, IDC_BTN_D2_64);
+    g_ui.btnD2_100 = mk(L"BUTTON", L"100", BS_PUSHBUTTON, IDC_BTN_D2_100);
+    g_ui.btnD2_120 = mk(L"BUTTON", L"120", BS_PUSHBUTTON, IDC_BTN_D2_120);
+    g_ui.btnD2_127 = mk(L"BUTTON", L"127", BS_PUSHBUTTON, IDC_BTN_D2_127);
+
+    g_ui.lblOutCh = mk(L"STATIC", L"输出通道：", SS_LEFT, 0);
+    g_ui.cmbOutCh = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, IDC_CMB_OUT_CH);
+    SendMessageW(g_ui.cmbOutCh, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"跟随轨道输入通道"));
+    for (int ch = 1; ch <= 16; ++ch) {
+        const std::wstring s = L"通道 CH " + std::to_wstring(ch);
+        SendMessageW(g_ui.cmbOutCh, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s.c_str()));
+    }
+
+    g_ui.btnApplySync = mk(L"BUTTON", L"应用并同步当前轨 JSFX 转译器", BS_DEFPUSHBUTTON, IDC_BTN_APPLY_SYNC, 0, true);
+    g_ui.lblStatus = mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, IDC_LBL_STATUS);
+    g_ui.updatingControls = false;
 }
 
 LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_PAINT:
-            PaintSetupWindow(hwnd);
+        case WM_CREATE:
+            CreateSetupChildControls(hwnd);
             return 0;
-        case WM_MOUSEMOVE: {
-            POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
-            int nhId = 0, nhArg = -1;
-            for (auto it = g_uiHits.rbegin(); it != g_uiHits.rend(); ++it) {
-                if (PtInRect(&it->rc, pt)) {
-                    nhId = it->id;
-                    nhArg = it->arg;
-                    break;
+
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, RGB(224, 226, 232));
+            SetBkColor(dc, RGB(40, 41, 44));
+            return reinterpret_cast<LRESULT>(g_ui.brDialog);
+        }
+
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, RGB(232, 234, 240));
+            SetBkColor(dc, RGB(30, 31, 34));
+            return reinterpret_cast<LRESULT>(g_ui.brEdit);
+        }
+
+        case WM_ERASEBKGND: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(dc, &rc, g_ui.brDialog);
+            return 1;
+        }
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(dc, &rc, g_ui.brDialog);
+
+            // 绘制三栏细腻暗灰边框（取代刺眼白底 BS_GROUPBOX，100% 融入 REAPER 暗色主题）
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(60, 62, 68));
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            HGDIOBJ oldBr = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            for (const RECT& pr : {g_ui.leftPanelRc, g_ui.midPanelRc, g_ui.rightPanelRc}) {
+                if (pr.right > pr.left && pr.bottom > pr.top) {
+                    Rectangle(dc, pr.left, pr.top, pr.right, pr.bottom);
                 }
             }
-            if (nhId != g_hoverHitId || nhArg != g_hoverHitArg) {
-                g_hoverHitId = nhId;
-                g_hoverHitArg = nhArg;
-                InvalidateRect(hwnd, nullptr, FALSE);
+            SelectObject(dc, oldBr);
+            SelectObject(dc, oldPen);
+            DeleteObject(pen);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_SIZE:
+            LayoutSetupControls(LOWORD(lParam), HIWORD(lParam));
+            return 0;
+
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            mmi->ptMinTrackSize.x = 860;
+            mmi->ptMinTrackSize.y = 540;
+            return 0;
+        }
+
+        case WM_NOTIFY: {
+            auto* hdr = reinterpret_cast<NMHDR*>(lParam);
+            if (!hdr) break;
+
+            if (hdr->idFrom == IDC_LV_MAPS && hdr->code == LVN_ITEMCHANGED && !g_ui.updatingControls) {
+                auto* nmlv = reinterpret_cast<NMLISTVIEW*>(lParam);
+                if ((nmlv->uNewState & LVIS_SELECTED) != 0 && nmlv->iItem >= 0 &&
+                    nmlv->iItem < static_cast<int>(g_ui.filteredMapIndices.size())) {
+                    g_ui.selectedMapIdx = g_ui.filteredMapIndices[static_cast<size_t>(nmlv->iItem)];
+                    g_ui.selectedSlotIdx = 0;
+                    RefreshSlotsList();
+                    RefreshInspectorControls();
+                }
+            } else if (hdr->idFrom == IDC_LV_MAPS && hdr->code == NM_DBLCLK) {
+                BindSelectedMapToCurrentTrack();
+            } else if (hdr->idFrom == IDC_LV_SLOTS && hdr->code == LVN_ITEMCHANGED && !g_ui.updatingControls) {
+                auto* nmlv = reinterpret_cast<NMLISTVIEW*>(lParam);
+                if ((nmlv->uNewState & LVIS_SELECTED) != 0 && nmlv->iItem >= 0) {
+                    g_ui.selectedSlotIdx = nmlv->iItem;
+                    RefreshInspectorControls();
+                }
+            } else if (hdr->idFrom == IDC_LV_SLOTS && hdr->code == NM_CUSTOMDRAW) {
+                auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
+                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
+                    return CDRF_NOTIFYITEMDRAW;
+                }
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                    return CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+                }
+                if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                    cd->clrTextBk = (cd->nmcd.dwItemSpec % 2 == 0) ? RGB(34, 35, 38) : RGB(30, 31, 34);
+                    cd->clrText = RGB(226, 228, 234);
+                    return CDRF_NEWFONT;
+                }
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT) {
+                    const int idx = static_cast<int>(cd->nmcd.dwItemSpec);
+                    if (const ExpressionMapDef* m = CurrentSelectedMap();
+                        m && idx >= 0 && idx < static_cast<int>(m->slots.size())) {
+                        RECT rc{};
+                        ListView_GetSubItemRect(g_ui.lvSlots, idx, 0, LVIR_BOUNDS, &rc);
+                        RECT sw{rc.left + 4, rc.top + 3, rc.left + 11, rc.bottom - 3};
+                        HBRUSH br = CreateSolidBrush(RgbToColorRef(m->slots[static_cast<size_t>(idx)].colorRgb));
+                        FillRect(cd->nmcd.hdc, &sw, br);
+                        DeleteObject(br);
+                    }
+                    return CDRF_DODEFAULT;
+                }
             }
-            return 0;
+            break;
         }
-        case WM_LBUTTONDOWN: {
-            POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
-            HandleSetupClick(hwnd, pt);
-            return 0;
-        }
-        case WM_MOUSEWHEEL: {
-            const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            g_slotScrollY = (std::max)(0, g_slotScrollY + (delta > 0 ? -2 : 2));
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
-        }
-        case WM_COMMAND:
-            if (LOWORD(wParam) == 9001 && HIWORD(wParam) == EN_KILLFOCUS) {
-                CommitInlineRename();
-            }
-            return 0;
-        case WM_KEYDOWN:
-            if (wParam == VK_RETURN && g_renameEditHwnd) {
-                CommitInlineRename();
+
+        case WM_COMMAND: {
+            if (g_ui.updatingControls) return 0;
+            const int id = LOWORD(wParam);
+            const int code = HIWORD(wParam);
+
+            if (id == IDC_EDIT_SEARCH && code == EN_CHANGE) {
+                g_ui.statusText.clear();
+                RefreshMapsList();
+                RefreshSlotsList();
+                RefreshInspectorControls();
                 return 0;
             }
-            if (wParam == VK_ESCAPE) {
-                if (g_renameEditHwnd) {
-                    DestroyWindow(g_renameEditHwnd);
-                    g_renameEditHwnd = nullptr;
-                } else {
-                    ShowWindow(hwnd, SW_HIDE);
+            if ((id == IDC_CMB_FORMAT || id == IDC_CMB_CATEGORY) && code == CBN_SELCHANGE) {
+                g_ui.statusText.clear();
+                RefreshMapsList();
+                RefreshSlotsList();
+                RefreshInspectorControls();
+                return 0;
+            }
+
+            if (id == IDC_BTN_BIND) {
+                BindSelectedMapToCurrentTrack();
+                return 0;
+            }
+            if (id == IDC_BTN_IMP_CUBASE) {
+                TriggerImportDialog(true);
+                return 0;
+            }
+            if (id == IDC_BTN_IMP_REABANK) {
+                TriggerImportDialog(false);
+                return 0;
+            }
+            if (id == IDC_BTN_IMP_FOLDER) {
+                TriggerBatchFolderImport();
+                return 0;
+            }
+            if (id == IDC_BTN_AUDITION) {
+                if (const ArticulationSlot* s = CurrentSelectedSlot()) {
+                    AuditionArticulationSlot(*s);
+                    UpdateStatusText("已试听发送演奏法：" + s->name);
                 }
+                return 0;
+            }
+            if (id == IDC_BTN_MAP_NEW) {
+                ExpressionMapDef nm;
+                nm.id = "custom_" + std::to_string(GetTickCount64() % 100000);
+                nm.name = "自定义表达映射 " + std::to_string(g_maps.size() + 1);
+                nm.category = "自定义";
+                nm.format = MapSourceFormat::Custom;
+                nm.builtIn = false;
+                nm.bankMsb = 64;
+                nm.bankLsb = static_cast<int>(10 + (g_maps.size() % 110));
+                nm.slots.push_back(MakeKsSlot("长音 Sustain", 1, kPalette[0], 0, 24, 120));
+                nm.slots.push_back(MakeKsSlot("断音 Staccato", 1, kPalette[1], 1, 25, 120));
+                g_maps.push_back(std::move(nm));
+                g_ui.selectedMapIdx = static_cast<int>(g_maps.size()) - 1;
+                g_ui.selectedSlotIdx = 0;
+                SaveCustomMaps();
+                UpdateStatusText("已新建自定义表达映射");
+                RefreshManagerAll();
+                return 0;
+            }
+            if (id == IDC_BTN_MAP_DUP) {
+                if (const ExpressionMapDef* m = CurrentSelectedMap()) {
+                    ExpressionMapDef cp = *m;
+                    cp.builtIn = false;
+                    cp.format = MapSourceFormat::Custom;
+                    cp.category = "自定义";
+                    cp.id = "copy_" + SanitizeId(m->name) + "_" + std::to_string(GetTickCount64() % 10000);
+                    cp.name = m->name + " (副本)";
+                    cp.bankLsb = static_cast<int>((m->bankLsb + 17) % 120);
+                    g_maps.push_back(std::move(cp));
+                    g_ui.selectedMapIdx = static_cast<int>(g_maps.size()) - 1;
+                    SaveCustomMaps();
+                    UpdateStatusText("已复制为自定义表达映射");
+                    RefreshManagerAll();
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_MAP_DEL) {
+                if (const ExpressionMapDef* m = CurrentSelectedMap()) {
+                    if (!m->builtIn && g_maps.size() > 1) {
+                        const std::string delName = m->name;
+                        g_maps.erase(g_maps.begin() + g_ui.selectedMapIdx);
+                        g_ui.selectedMapIdx = std::clamp(g_ui.selectedMapIdx, 0, static_cast<int>(g_maps.size()) - 1);
+                        g_ui.selectedSlotIdx = 0;
+                        SaveCustomMaps();
+                        UpdateStatusText("已删除映射：" + delName);
+                        RefreshManagerAll();
+                    } else {
+                        UpdateStatusText("内置精选预设不可删除，请点击「复制」生成可编辑副本");
+                    }
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_SLOT_ADD) {
+                if (ExpressionMapDef* m = CurrentSelectedMap(); m && m->slots.size() < 128) {
+                    const int idx = static_cast<int>(m->slots.size());
+                    m->slots.push_back(MakeKsSlot(("演奏法 " + std::to_string(idx + 1)).c_str(),
+                                                  1, kPalette[static_cast<size_t>(idx) % kPalette.size()],
+                                                  idx, std::clamp(24 + idx, 0, 127), 120));
+                    g_ui.selectedSlotIdx = idx;
+                    if (!m->builtIn) SaveCustomMaps();
+                    RefreshSlotsList();
+                    RefreshInspectorControls();
+                    InvalidateAllEditors();
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_SLOT_UP) {
+                if (ExpressionMapDef* m = CurrentSelectedMap(); m && g_ui.selectedSlotIdx > 0) {
+                    std::swap(m->slots[static_cast<size_t>(g_ui.selectedSlotIdx)],
+                              m->slots[static_cast<size_t>(g_ui.selectedSlotIdx - 1)]);
+                    --g_ui.selectedSlotIdx;
+                    if (!m->builtIn) SaveCustomMaps();
+                    RefreshSlotsList();
+                    InvalidateAllEditors();
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_SLOT_DOWN) {
+                if (ExpressionMapDef* m = CurrentSelectedMap();
+                    m && g_ui.selectedSlotIdx >= 0 && g_ui.selectedSlotIdx + 1 < static_cast<int>(m->slots.size())) {
+                    std::swap(m->slots[static_cast<size_t>(g_ui.selectedSlotIdx)],
+                              m->slots[static_cast<size_t>(g_ui.selectedSlotIdx + 1)]);
+                    ++g_ui.selectedSlotIdx;
+                    if (!m->builtIn) SaveCustomMaps();
+                    RefreshSlotsList();
+                    InvalidateAllEditors();
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_SLOT_DEL) {
+                if (ExpressionMapDef* m = CurrentSelectedMap(); m && m->slots.size() > 1) {
+                    m->slots.erase(m->slots.begin() + g_ui.selectedSlotIdx);
+                    g_ui.selectedSlotIdx = std::clamp(g_ui.selectedSlotIdx, 0, static_cast<int>(m->slots.size()) - 1);
+                    if (!m->builtIn) SaveCustomMaps();
+                    RefreshSlotsList();
+                    RefreshInspectorControls();
+                    InvalidateAllEditors();
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_SLOT_COLOR) {
+                if (ArticulationSlot* s = CurrentSelectedSlot()) {
+                    size_t nextCi = 0;
+                    for (size_t k = 0; k < kPalette.size(); ++k) {
+                        if (kPalette[k] == s->colorRgb) { nextCi = (k + 1) % kPalette.size(); break; }
+                    }
+                    s->colorRgb = kPalette[nextCi];
+                    if (ExpressionMapDef* m = CurrentSelectedMap(); m && !m->builtIn) SaveCustomMaps();
+                    InvalidateRect(g_ui.lvSlots, nullptr, FALSE);
+                    InvalidateAllEditors();
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_OCT_DOWN) {
+                g_ui.pianoBaseOctave = std::clamp(g_ui.pianoBaseOctave - 1, 0, 8);
+                if (g_ui.pianoCtrl) InvalidateRect(g_ui.pianoCtrl, nullptr, FALSE);
+                return 0;
+            }
+            if (id == IDC_BTN_OCT_UP) {
+                g_ui.pianoBaseOctave = std::clamp(g_ui.pianoBaseOctave + 1, 0, 8);
+                if (g_ui.pianoCtrl) InvalidateRect(g_ui.pianoCtrl, nullptr, FALSE);
+                return 0;
+            }
+
+            // 右栏编辑即时同步到当前插槽
+            if (id == IDC_EDIT_SLOT_NAME && code == EN_CHANGE) {
+                if (ArticulationSlot* s = CurrentSelectedSlot()) {
+                    wchar_t nb[128] = {};
+                    GetWindowTextW(g_ui.editSlotName, nb, 128);
+                    std::string v = Trim(WideToUtf8(nb));
+                    if (!v.empty()) {
+                        s->name = v;
+                        std::wstring wShow = L"   " + Utf8ToWide(s->name);
+                        ListView_SetItemText(g_ui.lvSlots, g_ui.selectedSlotIdx, 0, wShow.data());
+                        if (ExpressionMapDef* m = CurrentSelectedMap(); m && !m->builtIn) SaveCustomMaps();
+                        InvalidateAllEditors();
+                    }
+                }
+                return 0;
+            }
+            if (id == IDC_CMB_SLOT_GROUP && code == CBN_SELCHANGE) {
+                if (ArticulationSlot* s = CurrentSelectedSlot()) {
+                    s->group = std::clamp(static_cast<int>(SendMessageW(g_ui.cmbSlotGroup, CB_GETCURSEL, 0, 0)) + 1, 1, 4);
+                    if (ExpressionMapDef* m = CurrentSelectedMap(); m && !m->builtIn) SaveCustomMaps();
+                    RefreshSlotsList();
+                    InvalidateAllEditors();
+                }
+                return 0;
+            }
+            if (id == IDC_CMB_SLOT_MODE && code == CBN_SELCHANGE) {
+                if (ArticulationSlot* s = CurrentSelectedSlot()) {
+                    s->isAttribute = (SendMessageW(g_ui.cmbSlotMode, CB_GETCURSEL, 0, 0) != 0);
+                    if (ExpressionMapDef* m = CurrentSelectedMap(); m && !m->builtIn) SaveCustomMaps();
+                    RefreshSlotsList();
+                }
+                return 0;
+            }
+            if (id == IDC_CMB_OUT_TYPE && code == CBN_SELCHANGE) {
+                if (ArticulationSlot* s = CurrentSelectedSlot()) {
+                    if (s->outputs.empty()) s->outputs.push_back(ExprOutputEvent{});
+                    s->outputs.front().type = static_cast<ExprOutType>(std::clamp(static_cast<int>(SendMessageW(g_ui.cmbOutType, CB_GETCURSEL, 0, 0)), 0, 3));
+                    if (s->outputs.front().type == ExprOutType::ChannelReroute) {
+                        s->outputs.front().data1 = std::clamp(s->outputs.front().data1, 1, 16);
+                    }
+                    if (ExpressionMapDef* m = CurrentSelectedMap(); m && !m->builtIn) SaveCustomMaps();
+                    RefreshSlotsList();
+                    RefreshInspectorControls();
+                    InvalidateAllEditors();
+                }
+                return 0;
+            }
+            if (id == IDC_CMB_DATA1 && code == CBN_SELCHANGE) {
+                if (ArticulationSlot* s = CurrentSelectedSlot()) {
+                    if (s->outputs.empty()) s->outputs.push_back(ExprOutputEvent{});
+                    const int sel = static_cast<int>(SendMessageW(g_ui.cmbData1, CB_GETCURSEL, 0, 0));
+                    if (sel >= 0) {
+                        s->outputs.front().data1 = (s->outputs.front().type == ExprOutType::ChannelReroute) ? (sel + 1) : sel;
+                        if (ExpressionMapDef* m = CurrentSelectedMap(); m && !m->builtIn) SaveCustomMaps();
+                        RefreshSlotsList();
+                        if (g_ui.pianoCtrl) InvalidateRect(g_ui.pianoCtrl, nullptr, FALSE);
+                        InvalidateAllEditors();
+                    }
+                }
+                return 0;
+            }
+            if (id == IDC_EDIT_DATA2 && code == EN_CHANGE) {
+                if (ArticulationSlot* s = CurrentSelectedSlot()) {
+                    if (s->outputs.empty()) s->outputs.push_back(ExprOutputEvent{});
+                    wchar_t db[32] = {};
+                    GetWindowTextW(g_ui.editData2, db, 32);
+                    s->outputs.front().data2 = std::clamp(_wtoi(db), 0, 127);
+                    std::wstring wTrig = Utf8ToWide(FormatSlotTriggerSummary(*s));
+                    ListView_SetItemText(g_ui.lvSlots, g_ui.selectedSlotIdx, 3, wTrig.data());
+                    if (ExpressionMapDef* m = CurrentSelectedMap(); m && !m->builtIn) SaveCustomMaps();
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_D2_64 || id == IDC_BTN_D2_100 || id == IDC_BTN_D2_120 || id == IDC_BTN_D2_127) {
+                const int val = (id == IDC_BTN_D2_64) ? 64 : (id == IDC_BTN_D2_100 ? 100 : (id == IDC_BTN_D2_120 ? 120 : 127));
+                if (ArticulationSlot* s = CurrentSelectedSlot()) {
+                    if (s->outputs.empty()) s->outputs.push_back(ExprOutputEvent{});
+                    s->outputs.front().data2 = val;
+                    SetWindowTextW(g_ui.editData2, std::to_wstring(val).c_str());
+                    if (ExpressionMapDef* m = CurrentSelectedMap(); m && !m->builtIn) SaveCustomMaps();
+                    RefreshSlotsList();
+                }
+                return 0;
+            }
+            if (id == IDC_CMB_OUT_CH && code == CBN_SELCHANGE) {
+                if (ArticulationSlot* s = CurrentSelectedSlot()) {
+                    if (s->outputs.empty()) s->outputs.push_back(ExprOutputEvent{});
+                    s->outputs.front().channel = std::clamp(static_cast<int>(SendMessageW(g_ui.cmbOutCh, CB_GETCURSEL, 0, 0)), 0, 16);
+                    if (ExpressionMapDef* m = CurrentSelectedMap(); m && !m->builtIn) SaveCustomMaps();
+                    RefreshSlotsList();
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_APPLY_SYNC) {
+                if (ExpressionMapDef* m = CurrentSelectedMap(); m && !m->builtIn) SaveCustomMaps();
+                BindSelectedMapToCurrentTrack();
                 return 0;
             }
             break;
-        case WM_GETMINMAXINFO: {
-            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = 760;
-            mmi->ptMinTrackSize.y = 480;
-            return 0;
         }
-        case WM_SIZE:
-            InvalidateRect(hwnd, nullptr, FALSE);
-            return 0;
+
         case WM_CLOSE:
-            CommitInlineRename();
-            ShowWindow(hwnd, SW_HIDE); // 隐藏而非销毁，二次打开 <1ms 秒开
+            ShowWindow(hwnd, SW_HIDE);
             return 0;
+
         case WM_DESTROY:
-            g_renameEditHwnd = nullptr;
-            g_setupHwnd = nullptr;
+            if (g_ui.fontNorm) { DeleteObject(g_ui.fontNorm); g_ui.fontNorm = nullptr; }
+            if (g_ui.fontBold) { DeleteObject(g_ui.fontBold); g_ui.fontBold = nullptr; }
+            if (g_ui.brDialog) { DeleteObject(g_ui.brDialog); g_ui.brDialog = nullptr; }
+            if (g_ui.brEdit) { DeleteObject(g_ui.brEdit); g_ui.brEdit = nullptr; }
+            g_ui.hwnd = nullptr;
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -2424,60 +2935,78 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 void OpenSetupWindow() {
     if (g_maps.empty()) InitBuiltInPresets();
-    if (g_setupHwnd && IsWindow(g_setupHwnd)) {
-        // 自动定位到当前轨道已绑定的表达映射
-        if (MediaTrack* tr = GetActiveTargetTrack()) {
-            if (const ExpressionMapDef* bm = GetTrackBoundMap(tr)) {
-                for (size_t i = 0; i < g_maps.size(); ++i) {
-                    if (g_maps[i].id == bm->id) {
-                        g_selMapIdx = static_cast<int>(i);
-                        break;
-                    }
+
+    if (MediaTrack* tr = GetActiveTargetTrack()) {
+        if (const ExpressionMapDef* bm = GetTrackBoundMap(tr)) {
+            for (size_t i = 0; i < g_maps.size(); ++i) {
+                if (g_maps[i].id == bm->id) {
+                    g_ui.selectedMapIdx = static_cast<int>(i);
+                    break;
                 }
             }
         }
-        ShowWindow(g_setupHwnd, SW_SHOW);
-        SetForegroundWindow(g_setupHwnd);
-        InvalidateRect(g_setupHwnd, nullptr, FALSE);
+    }
+
+    if (g_ui.hwnd && IsWindow(g_ui.hwnd)) {
+        g_ui.statusText.clear();
+        RefreshManagerAll();
+        if (IsIconic(g_ui.hwnd)) ShowWindow(g_ui.hwnd, SW_RESTORE);
+        else ShowWindow(g_ui.hwnd, SW_SHOW);
+        SetForegroundWindow(g_ui.hwnd);
         return;
     }
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
-    if (!g_setupClassRegistered) {
+    HICON iconBig = ResolveReaperAppIcon(false);
+    HICON iconSmall = ResolveReaperAppIcon(true);
+
+    if (!g_ui.classRegistered) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = SetupWndProc;
         wc.hInstance = hInst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = L"RMF_ExpressionMapSetupWnd";
-        if (HWND mainW = GetMainHwnd ? GetMainHwnd() : nullptr) {
-            wc.hIcon = reinterpret_cast<HICON>(SendMessageW(mainW, WM_GETICON, ICON_BIG, 0));
-            wc.hIconSm = reinterpret_cast<HICON>(SendMessageW(mainW, WM_GETICON, ICON_SMALL, 0));
-        }
-        if (RegisterClassExW(&wc)) g_setupClassRegistered = true;
+        wc.hIcon = iconBig;
+        wc.hIconSm = iconSmall;
+        wc.lpszClassName = L"RMF_NativeExpressionMapManager";
+        if (RegisterClassExW(&wc)) g_ui.classRegistered = true;
     }
 
     HWND owner = GetMainHwnd ? GetMainHwnd() : nullptr;
-    g_setupHwnd = CreateWindowExW(
-        0, L"RMF_ExpressionMapSetupWnd", L"表达映射设置 (Expression Map Setup)",
+    const double initDpi = GetWindowDpiScale(owner);
+    const int initW = static_cast<int>(std::lround(1180.0 * initDpi));
+    const int initH = static_cast<int>(std::lround(680.0 * initDpi));
+    g_ui.hwnd = CreateWindowExW(
+        0, L"RMF_NativeExpressionMapManager", L"表达映射与演奏法管理器 (Expression Map / Reabank)",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, 980, 620,
+        CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
         owner, nullptr, hInst, nullptr);
 
-    if (g_setupHwnd) {
+    if (g_ui.hwnd) {
+        if (iconBig) SendMessageW(g_ui.hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(iconBig));
+        if (iconSmall) SendMessageW(g_ui.hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(iconSmall));
         const BOOL dark = TRUE;
-        DwmSetWindowAttribute(g_setupHwnd, 20, &dark, sizeof(dark)); // DWMWA_USE_IMMERSIVE_DARK_MODE
-        ShowWindow(g_setupHwnd, SW_SHOW);
-        UpdateWindow(g_setupHwnd);
+        DwmSetWindowAttribute(g_ui.hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+        COLORREF captionCol = RGB(34, 34, 36);
+        COLORREF textCol = RGB(230, 232, 236);
+        DwmSetWindowAttribute(g_ui.hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &captionCol, sizeof(captionCol));
+        DwmSetWindowAttribute(g_ui.hwnd, 36 /*DWMWA_TEXT_COLOR*/, &textCol, sizeof(textCol));
+
+        RECT rc{};
+        GetClientRect(g_ui.hwnd, &rc);
+        LayoutSetupControls(rc.right, rc.bottom);
+        RefreshManagerAll();
+        ShowWindow(g_ui.hwnd, SW_SHOW);
+        UpdateWindow(g_ui.hwnd);
     }
 }
 
 void TriggerImportDialog(bool isCubase) {
-    wchar_t pathBuf[MAX_PATH * 2] = {};
+    wchar_t pathBuf[MAX_PATH * 4] = {};
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = (g_setupHwnd && IsWindowVisible(g_setupHwnd)) ? g_setupHwnd : (GetMainHwnd ? GetMainHwnd() : nullptr);
+    ofn.hwndOwner = (g_ui.hwnd && IsWindowVisible(g_ui.hwnd)) ? g_ui.hwnd : (GetMainHwnd ? GetMainHwnd() : nullptr);
     ofn.lpstrFile = pathBuf;
     ofn.nMaxFile = static_cast<DWORD>(std::size(pathBuf));
     ofn.lpstrFilter = isCubase
@@ -2491,46 +3020,83 @@ void TriggerImportDialog(bool isCubase) {
         ExpressionMapDef imported;
         if (ImportCubaseExpressionMapFile(pathBuf, imported)) {
             g_maps.push_back(std::move(imported));
-            g_selMapIdx = static_cast<int>(g_maps.size()) - 1;
-            g_selSlotIdx = 0;
+            g_ui.selectedMapIdx = static_cast<int>(g_maps.size()) - 1;
+            g_ui.selectedSlotIdx = 0;
             SaveCustomMaps();
-            g_setupStatusMsg = "已成功导入 Cubase 表达映射：" + g_maps.back().name +
-                               "（共 " + std::to_string(g_maps.back().slots.size()) + " 个演奏法插槽）";
-            if (MediaTrack* tr = GetActiveTargetTrack()) {
-                g_trackToMapId[GetTrackGuidStr(tr)] = g_maps.back().id;
-                SaveProjectBindings();
-                SyncTrackTranslatorJsfx(tr, &g_maps.back());
-            }
+            UpdateStatusText("已导入 Cubase 表达映射：" + g_maps.back().name + "（" +
+                             std::to_string(g_maps.back().slots.size()) + " 个插槽）");
+            if (g_ui.hwnd) RefreshManagerAll();
             InvalidateAllEditors();
-            if (g_setupHwnd) InvalidateRect(g_setupHwnd, nullptr, FALSE);
         } else {
-            g_setupStatusMsg = "解析 .expressionmap 失败：未找到有效的 PSoundSlot 定义";
+            UpdateStatusText("导入失败：未能解析有效的 Cubase PSoundSlot 定义");
         }
     } else {
         std::vector<ExpressionMapDef> importedList;
         if (ImportReaticulateReabankFile(pathBuf, importedList)) {
-            for (auto& m : importedList) {
-                g_maps.push_back(std::move(m));
-            }
-            g_selMapIdx = static_cast<int>(g_maps.size()) - 1;
-            g_selSlotIdx = 0;
+            for (auto& m : importedList) g_maps.push_back(std::move(m));
+            g_ui.selectedMapIdx = static_cast<int>(g_maps.size()) - 1;
+            g_ui.selectedSlotIdx = 0;
             SaveCustomMaps();
-            g_setupStatusMsg = "已成功导入 " + std::to_string(importedList.size()) + " 套 Reaticulate 表达映射";
-            if (MediaTrack* tr = GetActiveTargetTrack()) {
-                g_trackToMapId[GetTrackGuidStr(tr)] = g_maps.back().id;
-                SaveProjectBindings();
-                SyncTrackTranslatorJsfx(tr, &g_maps.back());
-            }
+            UpdateStatusText("已导入 " + std::to_string(importedList.size()) + " 套 Reaticulate .reabank 音色库映射");
+            if (g_ui.hwnd) RefreshManagerAll();
             InvalidateAllEditors();
-            if (g_setupHwnd) InvalidateRect(g_setupHwnd, nullptr, FALSE);
         } else {
-            g_setupStatusMsg = "解析 .reabank 失败：未找到有效的 Bank / Program 条目";
+            UpdateStatusText("导入失败：未能解析有效的 Reaticulate Bank / Program 条目");
         }
     }
 }
 
+void TriggerBatchFolderImport() {
+    BROWSEINFOW bi{};
+    bi.hwndOwner = (g_ui.hwnd && IsWindowVisible(g_ui.hwnd)) ? g_ui.hwnd : (GetMainHwnd ? GetMainHwnd() : nullptr);
+    bi.lpszTitle = L"选择包含 .expressionmap 或 .reabank 的文件夹（支持递归批量导入）";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+
+    wchar_t folderBuf[MAX_PATH * 2] = {};
+    const bool okPath = SHGetPathFromIDListW(pidl, folderBuf) != FALSE;
+    CoTaskMemFree(pidl);
+    if (!okPath || folderBuf[0] == L'\0') return;
+
+    int cubaseCount = 0;
+    int reabankCount = 0;
+    std::error_code ec;
+    for (auto it = std::filesystem::recursive_directory_iterator(folderBuf, std::filesystem::directory_options::skip_permission_denied, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        std::wstring ext = it->path().extension().wstring();
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+        if (ext == L".expressionmap") {
+            ExpressionMapDef m;
+            if (ImportCubaseExpressionMapFile(it->path().wstring(), m)) {
+                g_maps.push_back(std::move(m));
+                ++cubaseCount;
+            }
+        } else if (ext == L".reabank") {
+            std::vector<ExpressionMapDef> list;
+            if (ImportReaticulateReabankFile(it->path().wstring(), list)) {
+                for (auto& m : list) {
+                    g_maps.push_back(std::move(m));
+                    ++reabankCount;
+                }
+            }
+        }
+    }
+
+    if (cubaseCount + reabankCount > 0) {
+        SaveCustomMaps();
+        UpdateStatusText("批量导入完成：Cubase Map " + std::to_string(cubaseCount) +
+                         " 套，Reabank " + std::to_string(reabankCount) + " 套（可在左栏按格式与搜索框快速筛选）");
+        if (g_ui.hwnd) RefreshManagerAll();
+        InvalidateAllEditors();
+    } else {
+        UpdateStatusText("所选文件夹中未发现有效的 .expressionmap 或 .reabank 文件");
+    }
+}
+
 // ============================================================================
-// midiview 鼠标交互（左键直点插入演奏法 / 右键删除或切换 / 滚轮翻页）
+// midiview 鼠标交互（左键插入/折叠/缩放 + Ctrl+滚轮放大行高 + 滚轮翻页 + 右键菜单）
 // ============================================================================
 LRESULT CALLBACK ExprMidiViewSubclassProc(
     HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR refData) {
@@ -2568,7 +3134,11 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
             int newHover = -1;
             if (hitExprLane(pt.y, li, lt, topY, lh, tk, it, tr)) {
                 if (const ExpressionMapDef* map = GetTrackBoundMap(tr)) {
-                    const auto rows = BuildLaneRowLayouts(*map, topY, lh, rec ? rec->scrollRow : 0);
+                    const int sumH = std::clamp(static_cast<int>(std::lround(26.0 * GetEditorDpiScale(editor))), 24, 42);
+                    const int rowH = ResolveEditorRowHeight(editor, rec);
+                    const auto rows = BuildLaneRowLayouts(*map, topY, lh, sumH,
+                                                          rec ? rec->scrollRow : 0, rowH,
+                                                          rec ? rec->collapsedGroupMask : 0);
                     for (const auto& r : rows) {
                         if (!r.isGroupHeader && pt.y >= r.topY && pt.y < r.topY + r.height) {
                             newHover = r.slotIdx;
@@ -2593,7 +3163,13 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
             if (hitExprLane(clPt.y, li, lt, topY, lh, tk, it, tr)) {
                 if (ExprEditorRecord* rec = FindEditorRec(editor)) {
                     const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                    rec->scrollRow = (std::max)(0, rec->scrollRow + (delta > 0 ? -1 : 1));
+                    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+                        // Ctrl + 滚轮：平滑放大/缩小泳道行高与字号（22..72px）
+                        const int curH = ResolveEditorRowHeight(editor, rec);
+                        rec->rowHeight = std::clamp(curH + (delta > 0 ? 6 : -6), 22, 72);
+                    } else {
+                        rec->scrollRow = (std::max)(0, rec->scrollRow + (delta > 0 ? -1 : 1));
+                    }
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
@@ -2609,27 +3185,49 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
                 return DefSubclassProc(hwnd, msg, wParam, lParam);
             }
 
+            ExprEditorRecord* rec = FindEditorRec(editor);
             const ExpressionMapDef* map = GetTrackBoundMap(tr);
             if (!map) {
                 OpenSetupWindow();
                 return 0;
             }
 
-            ExprEditorRecord* rec = FindEditorRec(editor);
-            const auto rows = BuildLaneRowLayouts(*map, topY, lh, rec ? rec->scrollRow : 0);
+            // 点击右上角 − / + 行高缩放按钮
+            if (rec && PtInRect(&rec->zoomOutRc, pt)) {
+                rec->rowHeight = std::clamp(ResolveEditorRowHeight(editor, rec) - 6, 22, 72);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (rec && PtInRect(&rec->zoomInRc, pt)) {
+                rec->rowHeight = std::clamp(ResolveEditorRowHeight(editor, rec) + 6, 22, 72);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+
+            const int sumH = std::clamp(static_cast<int>(std::lround(26.0 * GetEditorDpiScale(editor))), 24, 42);
+            const int rowH = ResolveEditorRowHeight(editor, rec);
+            const auto rows = BuildLaneRowLayouts(*map, topY, lh, sumH,
+                                                  rec ? rec->scrollRow : 0, rowH,
+                                                  rec ? rec->collapsedGroupMask : 0);
             const bool bypassSnap = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const double projT = SnapTimeToGrid(EditorXToProjTime(editor, static_cast<double>(pt.x)), bypassSnap);
 
             for (const auto& r : rows) {
-                if (!r.isGroupHeader && pt.y >= r.topY && pt.y < r.topY + r.height) {
+                if (pt.y >= r.topY && pt.y < r.topY + r.height) {
+                    if (r.isGroupHeader) {
+                        if (rec) {
+                            rec->collapsedGroupMask ^= (1u << (r.group - 1));
+                            InvalidateRect(hwnd, nullptr, FALSE);
+                        }
+                        return 0;
+                    }
                     InsertArticulationAtTime(tk, *map, r.slotIdx, projT);
                     AuditionArticulationSlot(map->slots[static_cast<size_t>(r.slotIdx)]);
                     InvalidateAllEditors();
                     return 0;
                 }
             }
-            // 点击「声音插槽」标题栏则打开设置窗口
-            if (pt.y >= topY && pt.y <= topY + 24) {
+            if (pt.y >= topY && pt.y <= topY + 26) {
                 OpenSetupWindow();
                 return 0;
             }
@@ -2651,11 +3249,14 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
             const double clickT = EditorXToProjTime(editor, static_cast<double>(pt.x));
             std::vector<ActiveArticulationEvent> evts;
             int hitEvtIdx = -1;
+            ExprEditorRecord* rec = FindEditorRec(editor);
             if (map) {
                 evts = ReadTakeArticulations(tk, *map);
-                // 查找点击位置所属的演奏法事件
-                ExprEditorRecord* rec = FindEditorRec(editor);
-                const auto rows = BuildLaneRowLayouts(*map, topY, lh, rec ? rec->scrollRow : 0);
+                const int sumH = std::clamp(static_cast<int>(std::lround(26.0 * GetEditorDpiScale(editor))), 24, 42);
+                const int rowH = ResolveEditorRowHeight(editor, rec);
+                const auto rows = BuildLaneRowLayouts(*map, topY, lh, sumH,
+                                                      rec ? rec->scrollRow : 0, rowH,
+                                                      rec ? rec->collapsedGroupMask : 0);
                 int rowSlot = -1;
                 for (const auto& r : rows) {
                     if (!r.isGroupHeader && pt.y >= r.topY && pt.y < r.topY + r.height) {
@@ -2678,16 +3279,14 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             }
 
-            HMENU switchSub = CreatePopupMenu();
-            for (size_t i = 0; i < g_maps.size(); ++i) {
-                const UINT fl = MF_STRING | ((map && map->id == g_maps[i].id) ? MF_CHECKED : 0);
-                AppendMenuW(switchSub, fl, 2000 + static_cast<UINT>(i), Utf8ToWide(g_maps[i].name).c_str());
-            }
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(switchSub), Utf8ToWide("🎹  切换当前轨表达映射").c_str());
-            AppendMenuW(menu, MF_STRING, 1002, Utf8ToWide("⚙️  打开表达映射设置工作台...").c_str());
+            AppendMenuW(menu, MF_STRING, 1002, Utf8ToWide("⚙️  打开表达映射管理器（搜索 / 分类 / 绑定）...").c_str());
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING, 1005, Utf8ToWide("🔍  放大泳道行高 (+4px)").c_str());
+            AppendMenuW(menu, MF_STRING, 1006, Utf8ToWide("🔎  缩小泳道行高 (-4px)").c_str());
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, 1003, Utf8ToWide("📂  导入 Cubase .expressionmap...").c_str());
             AppendMenuW(menu, MF_STRING, 1004, Utf8ToWide("📂  导入 Reaticulate .reabank...").c_str());
+            AppendMenuW(menu, MF_STRING, 1007, Utf8ToWide("📁  批量导入文件夹...").c_str());
 
             POINT scr = pt;
             ClientToScreen(hwnd, &scr);
@@ -2705,12 +3304,14 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
                 TriggerImportDialog(true);
             } else if (cmd == 1004) {
                 TriggerImportDialog(false);
-            } else if (cmd >= 2000 && cmd < 2000 + static_cast<UINT>(g_maps.size())) {
-                const auto& chosen = g_maps[cmd - 2000];
-                g_trackToMapId[GetTrackGuidStr(tr)] = chosen.id;
-                SaveProjectBindings();
-                SyncTrackTranslatorJsfx(tr, &chosen);
-                InvalidateAllEditors();
+            } else if (cmd == 1007) {
+                TriggerBatchFolderImport();
+            } else if (cmd == 1005 && rec) {
+                rec->rowHeight = std::clamp(ResolveEditorRowHeight(editor, rec) + 6, 22, 72);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (cmd == 1006 && rec) {
+                rec->rowHeight = std::clamp(ResolveEditorRowHeight(editor, rec) - 6, 22, 72);
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         }
@@ -2754,7 +3355,7 @@ void EnsureExprEditorSubclassed(void* editor) noexcept {
 }
 
 // ============================================================================
-// 链式原生 Hook：DrawAllEvents / GetCCLaneDisplayName / ShowCCLaneMenu / TrackPopupMenu
+// 链式原生 Hook
 // ============================================================================
 void* __fastcall Hook_DrawAllEvents(
     void* editor, void* liceBmp, int x, int y, int w, int h, unsigned char isInline, void* extra) {
@@ -2768,9 +3369,7 @@ void* __fastcall Hook_DrawAllEvents(
 
     EnsureExprEditorSubclassed(editor);
 
-    MediaItem_Take* take = nullptr;
-    MediaItem* item = nullptr;
-    MediaTrack* track = nullptr;
+    MediaItem_Take* take = nullptr; MediaItem* item = nullptr; MediaTrack* track = nullptr;
     if (!GetEditorContext(editor, take, item, track) || !track) return ret;
 
     const int laneCount = g_abi.getNumVelLanes ? g_abi.getNumVelLanes(editor, 0) : 0;
@@ -2791,7 +3390,6 @@ const char* __fastcall Hook_GetCCLaneDisplayName(
     auto orig = g_nameHook.Next<GetCCLaneNameFn>();
     const char* origRes = orig ? orig(editor, laneType, channel, outBuf, outBufSize, includeNum) : "";
 
-    // 动态识别 REAPER 本地化/英文的 Bank/Program Select 通道编号
     if (laneType >= 128 && laneType < 256 && origRes && *origRes) {
         if (std::strstr(origRes, "Bank/Program") != nullptr ||
             std::strstr(origRes, "库/音色") != nullptr ||
@@ -2847,22 +3445,44 @@ BOOL WINAPI Hook_TrackPopupMenu(
             MenuCmdAction a; a.kind = MenuCmdAction::Kind::UnbindLaneAsExpr;
             AppendMenuW(exprSub, MF_STRING, regCmd(a), Utf8ToWide("↩️  切回原生 Bank/Program 显示").c_str());
         }
+        {
+            MenuCmdAction a; a.kind = MenuCmdAction::Kind::OpenSetup;
+            AppendMenuW(exprSub, MF_STRING, regCmd(a), Utf8ToWide("⚙️  打开表达映射管理器（搜索 / 分类 / 绑定）...").c_str());
+        }
         AppendMenuW(exprSub, MF_SEPARATOR, 0, nullptr);
 
-        for (const auto& m : g_maps) {
-            MenuCmdAction a; a.kind = MenuCmdAction::Kind::BindTrackMap; a.strArg = m.id;
-            const UINT fl = MF_STRING | ((curMap && curMap->id == m.id) ? MF_CHECKED : 0);
-            AppendMenuW(exprSub, fl, regCmd(a), Utf8ToWide("🎹  " + m.name).c_str());
-        }
+        // 按格式分二级菜单（避免海量导入后菜单撑爆屏幕！）
+        auto addFormatSub = [&](const char* title, MapSourceFormat fmt) {
+            std::vector<const ExpressionMapDef*> list;
+            for (const auto& m : g_maps) {
+                if (m.format == fmt) list.push_back(&m);
+            }
+            if (list.empty()) return;
+            HMENU sub = CreatePopupMenu();
+            const size_t cap = (std::min)(list.size(), size_t(24));
+            for (size_t i = 0; i < cap; ++i) {
+                MenuCmdAction a; a.kind = MenuCmdAction::Kind::BindTrackMap; a.strArg = list[i]->id;
+                const UINT fl = MF_STRING | ((curMap && curMap->id == list[i]->id) ? MF_CHECKED : 0);
+                AppendMenuW(sub, fl, regCmd(a), Utf8ToWide(list[i]->name).c_str());
+            }
+            if (list.size() > cap) {
+                AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+                MenuCmdAction a; a.kind = MenuCmdAction::Kind::OpenSetup;
+                AppendMenuW(sub, MF_STRING, regCmd(a),
+                            Utf8ToWide("🔎  在管理器中搜索全部 " + std::to_string(list.size()) + " 项...").c_str());
+            }
+            AppendMenuW(exprSub, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), Utf8ToWide(title).c_str());
+        };
+        addFormatSub("🎹  内置精选预设", MapSourceFormat::BuiltIn);
+        addFormatSub("🎼  Cubase 表达映射 (.expressionmap)", MapSourceFormat::CubaseExpressionMap);
+        addFormatSub("📚  Reaticulate 音色库 (.reabank)", MapSourceFormat::ReaticulateReabank);
+        addFormatSub("✏️  自定义表达映射", MapSourceFormat::Custom);
+
         if (curMap) {
             MenuCmdAction a; a.kind = MenuCmdAction::Kind::UnbindTrackMap;
             AppendMenuW(exprSub, MF_STRING, regCmd(a), Utf8ToWide("🚫  解除当前轨道表达映射绑定").c_str());
         }
         AppendMenuW(exprSub, MF_SEPARATOR, 0, nullptr);
-        {
-            MenuCmdAction a; a.kind = MenuCmdAction::Kind::OpenSetup;
-            AppendMenuW(exprSub, MF_STRING, regCmd(a), Utf8ToWide("⚙️  打开表达映射设置工作台...").c_str());
-        }
         {
             MenuCmdAction a; a.kind = MenuCmdAction::Kind::ImportCubase;
             AppendMenuW(exprSub, MF_STRING, regCmd(a), Utf8ToWide("📂  导入 Cubase .expressionmap...").c_str());
@@ -2871,18 +3491,20 @@ BOOL WINAPI Hook_TrackPopupMenu(
             MenuCmdAction a; a.kind = MenuCmdAction::Kind::ImportReabank;
             AppendMenuW(exprSub, MF_STRING, regCmd(a), Utf8ToWide("📂  导入 Reaticulate .reabank...").c_str());
         }
+        {
+            MenuCmdAction a; a.kind = MenuCmdAction::Kind::ImportFolder;
+            AppendMenuW(exprSub, MF_STRING, regCmd(a), Utf8ToWide("📁  批量导入文件夹...").c_str());
+        }
 
-        // 注入到原生 CC 通道下拉菜单顶部，与包络菜单平级共存
         InsertMenuW(hMenu, 0, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(exprSub),
                     Utf8ToWide("🎭  表达映射 / 演奏法 (Expression Map)").c_str());
     }
 
     const BOOL ret = orig(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
     const UINT cmd = static_cast<UINT>(ret);
-    if (cmd >= kMenuCmdBase && cmd < kMenuCmdLimit) {
-        auto itAct = g_menuActions.find(cmd);
-        if (itAct != g_menuActions.end() && tr) {
-            const auto& act = itAct->second;
+    if (cmd >= kMenuCmdBase && cmd < kMenuCmdLimit && g_menuActions.find(cmd) != g_menuActions.end()) {
+        if (tr) {
+            const auto& act = g_menuActions[cmd];
             const std::string guid = GetTrackGuidStr(tr);
             switch (act.kind) {
                 case MenuCmdAction::Kind::BindLaneAsExpr:
@@ -2929,6 +3551,9 @@ BOOL WINAPI Hook_TrackPopupMenu(
                     break;
                 case MenuCmdAction::Kind::ImportReabank:
                     TriggerImportDialog(false);
+                    break;
+                case MenuCmdAction::Kind::ImportFolder:
+                    TriggerBatchFolderImport();
                     break;
                 default:
                     break;
@@ -3113,7 +3738,7 @@ bool TryInstallHooks() {
     }
 
     g_hooksInstalled.store(true, std::memory_order_release);
-    Diagnostics::Log("expression-map: 原生同级表达映射通道已挂载（后台扫描 + 批量原子启用）");
+    Diagnostics::Log("expression-map: 原生同级表达映射通道已挂载");
     InvalidateAllEditors();
     return true;
 }
@@ -3157,16 +3782,16 @@ public:
         int actions = 0;
         if (ReaperBridge::RegisterAction(
                 "RMF_EXPR_OPEN_SETUP",
-                "RMF：打开原生表达映射设置工作台 (Expression Map)",
+                "RMF：打开原生表达映射与 Reabank 管理器",
                 []() { OpenSetupWindow(); },
-                "🎭  表达映射设置工作台...",
+                "🎭  表达映射与 Reabank 管理器...",
                 "表达映射 (Expression Map)",
                 0) > 0) {
             ++actions;
         }
         if (ReaperBridge::RegisterAction(
                 "RMF_EXPR_OPEN_SETUP_MIDI",
-                "RMF：打开原生表达映射设置工作台 (MIDI 编辑器)",
+                "RMF：打开原生表达映射管理器 (MIDI 编辑器)",
                 []() { OpenSetupWindow(); },
                 "", "", 32060) > 0) {
             ++actions;
@@ -3190,6 +3815,15 @@ public:
             ++actions;
         }
         if (ReaperBridge::RegisterAction(
+                "RMF_EXPR_IMPORT_FOLDER",
+                "RMF：批量导入表达映射 / Reabank 文件夹",
+                []() { TriggerBatchFolderImport(); },
+                "📁  批量导入映射文件夹...",
+                "表达映射 (Expression Map)",
+                0) > 0) {
+            ++actions;
+        }
+        if (ReaperBridge::RegisterAction(
                 "RMF_EXPR_TOGGLE_MOD",
                 "RMF：启用/暂停钢琴卷帘原生表达映射通道",
                 []() {
@@ -3208,15 +3842,15 @@ public:
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
-            "原生表达映射与演奏法（Expression Map）",
-            "取代外置 Lua 窗口：直接在钢琴卷帘原生 CC 通道中提供 Cubase 风格声音插槽与分组泳道，兼容 Cubase .expressionmap 与 Reaticulate .reabank，并通过前置零延迟 JSFX 样本级转译键位开关/CC/通道路由。",
+            "原生表达映射与演奏法（Expression Map / Reabank）",
+            "钢琴卷帘原生同级演奏法泳道（支持 Ctrl+滚轮 缩放行高与分组折叠）；原生 Win32 管理器明确区分 Cubase .expressionmap 与 Reaticulate .reabank，支持实时搜索、分类筛选与批量导入。",
             []() { OpenSetupWindow(); },
-            "打开表达映射设置工作台",
+            "打开表达映射管理器",
         });
 
         res.status = ModHealthStatus::Active;
         res.registeredActions = actions;
-        res.detail = "Native Expression Map ready (deferred background ABI probe)";
+        res.detail = "Native Win32 Expression Map Manager + Zoomable LICE Lane ready";
         return res;
     }
 
@@ -3236,9 +3870,9 @@ public:
             }
             rec = {};
         }
-        if (g_setupHwnd && IsWindow(g_setupHwnd) && !isProcessTerminating) {
-            DestroyWindow(g_setupHwnd);
-            g_setupHwnd = nullptr;
+        if (g_ui.hwnd && IsWindow(g_ui.hwnd) && !isProcessTerminating) {
+            DestroyWindow(g_ui.hwnd);
+            g_ui.hwnd = nullptr;
         }
         if (g_probeThread.joinable()) {
             g_probeThread.join();

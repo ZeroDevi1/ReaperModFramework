@@ -2045,22 +2045,27 @@ public:
         g_wbPrewarmed = false;
         g_tcpHookInstalled = false;
         timerToken_ = ReaperBridge::AddTimerCallback([]() {
-            // 延后挂载 TCP 右键菜单 Hook 到首帧空闲定时器，避免 Activate 阶段 MH_EnableHook 阻塞 REAPER 启动画面
-            if (!g_tcpHookInstalled) {
+            const ULONGLONG elapsed = GetTickCount64() - g_ctActivateTickMs;
+            // 避开 REAPER 初始画面首帧绘制，空闲 900ms 后以批量原子方式挂载 TCP 右键菜单 Hook
+            if (!g_tcpHookInstalled && elapsed >= 900) {
                 g_tcpHookInstalled = true;
                 if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
                     if (void* tpmAddr = reinterpret_cast<void*>(GetProcAddress(user32, "TrackPopupMenu"))) {
-                        HookRegistry::RegisterHook(
-                            "chord-track", "TrackPopupMenu_TCP", tpmAddr,
-                            reinterpret_cast<void*>(&Hook_ChordTrackTcpMenu), g_tcpMenuHook, HookPolicy::Chainable, true);
+                        if (HookRegistry::RegisterHook(
+                                "chord-track", "TrackPopupMenu_TCP", tpmAddr,
+                                reinterpret_cast<void*>(&Hook_ChordTrackTcpMenu), g_tcpMenuHook, HookPolicy::Chainable, false)) {
+                            HookRegistry::EnableModHooksBatched("chord-track");
+                        }
                     }
                 }
             }
             EnsureArrangeViewSubclassed();
             RefreshArrangeBoldCursors();
-            // REAPER 启动 1.2 秒空闲后静默预建隐藏工作台与中文字体，点击时 <2ms 秒开且不拖慢启动画面！
+            // 推迟到启动 4.5 秒且鼠标未按下时再静默预热隐藏和弦工作台，杜绝启动后前几秒的卡顿感
             if (!g_wbPrewarmed && g_ctEnabled.load(std::memory_order_acquire) &&
-                GetTickCount64() - g_ctActivateTickMs >= 1200) {
+                elapsed >= 4500 &&
+                (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0 &&
+                (GetAsyncKeyState(VK_RBUTTON) & 0x8000) == 0) {
                 EnsureWorkbenchWindowCreated(false);
             }
             PollActiveChordAndBroadcast();
