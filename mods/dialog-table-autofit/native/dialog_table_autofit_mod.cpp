@@ -489,7 +489,7 @@ void ResetSavedWidthsForActiveDialog() {
 class DialogTableAutoFitMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "dialog-table-autofit"; }
-    const char* DisplayName() const noexcept override { return "模态框表格列宽优化"; }
+    const char* DisplayName() const noexcept override { return "弹窗表格列宽"; }
     int Priority() const noexcept override { return 10; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {
@@ -498,39 +498,39 @@ public:
 
         if (ReaperBridge::RegisterAction(
                 "RMF_DTA_AUTOFIT_ACTIVE",
-                "RMF：适配当前弹窗所有表格列宽",
+                "RMF：适配当前窗口列宽",
                 []() {
                     HWND target = FindTargetDialogForUserAction();
                     if (target) {
                         ProcessDialogFit(target, true);
                     }
                 },
-                "📐  适配当前弹窗所有列宽",
-                "弹窗表格列宽优化",
+                "📐  适配当前窗口列宽",
+                "📐  弹窗列宽",
                 0) > 0) {
             ++actions;
         }
 
         if (ReaperBridge::RegisterAction(
                 "RMF_DTA_RESET_ACTIVE",
-                "RMF：重置当前弹窗已保存的列宽记忆",
+                "RMF：重置当前窗口列宽",
                 []() { ResetSavedWidthsForActiveDialog(); },
-                "🔄  重置当前弹窗已保存列宽",
-                "弹窗表格列宽优化",
+                "🔄  重置当前窗口列宽",
+                "📐  弹窗列宽",
                 0) > 0) {
             ++actions;
         }
 
         if (ReaperBridge::RegisterAction(
                 "RMF_DTA_TOGGLE",
-                "RMF：开关 弹窗打开时自动适配列宽",
+                "RMF：自动适配列宽",
                 []() {
                     const bool next = !StateStore::GetBool("mod_dialog_table_autofit_enabled", true);
                     StateStore::SetBool("mod_dialog_table_autofit_enabled", next, true);
                     StateStore::NotifyListeners();
                 },
-                "📊  打开弹窗时自动适配列宽",
-                "弹窗表格列宽优化",
+                "📊  自动适配列宽",
+                "📐  弹窗列宽",
                 0,
                 []() -> int { return g_modEnabled.load(std::memory_order_acquire) ? 1 : 0; }) > 0) {
             ++actions;
@@ -538,14 +538,14 @@ public:
 
         if (ReaperBridge::RegisterAction(
                 "RMF_DTA_TOGGLE_WIDEN",
-                "RMF：开关 自动拓宽过窄的可缩放弹窗",
+                "RMF：自动拓宽弹窗",
                 []() {
                     const bool next = !StateStore::GetBool("dta_auto_widen_dialog", true);
                     StateStore::SetBool("dta_auto_widen_dialog", next, true);
                     StateStore::NotifyListeners();
                 },
-                "↔️  自动拓宽过窄的可缩放弹窗",
-                "弹窗表格列宽优化",
+                "↔️  自动拓宽弹窗",
+                "📐  弹窗列宽",
                 0,
                 []() -> int { return g_autoWidenDialog.load(std::memory_order_acquire) ? 1 : 0; }) > 0) {
             ++actions;
@@ -596,12 +596,12 @@ public:
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
-            "模态框表格列宽优化",
-            "自动测算并记忆 Actions / 轨道管理器 / Project Bay / FX Browser 等弹窗的列宽，杜绝中文表头截断并适度拓宽过窄对话框。",
+            "弹窗表格列宽",
+            "",
             []() {
                 Win32DialogObserver::ScanVisibleWindows();
             },
-            "立即扫描当前窗口",
+            "立即适配",
         });
 
         res.status = ModHealthStatus::Active;

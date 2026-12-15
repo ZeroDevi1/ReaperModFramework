@@ -314,8 +314,6 @@ int g_hoverLaneIdx = -1;
 int g_hoverPointIdx = -1;
 int g_hoverSegIdx = -1;
 int g_hoverSelZone = 0; // 0=无, 1=选中带内部(整体移动/Alt复制), 2=顶部居中手柄(纯垂直整体移动)
-std::string g_toastText;
-ULONGLONG g_toastExpireMs = 0;
 
 ReaProject* g_lastProject = nullptr;
 ULONGLONG g_lastTickMs = 0;
@@ -400,25 +398,15 @@ std::string FormatCcShortName(int cc) {
 const char* ToolDisplayName(EnvTool t) noexcept {
     switch (t) {
         case EnvTool::Select: return "选择";
-        case EnvTool::Pencil: return "画笔(抽稀)";
-        case EnvTool::Line: return "线";
+        case EnvTool::Pencil: return "画笔";
+        case EnvTool::Line: return "直线";
         case EnvTool::Parabola: return "抛物线";
-        case EnvTool::Sine: return "正弦";
+        case EnvTool::Sine: return "正弦波";
         case EnvTool::Triangle: return "三角波";
         case EnvTool::Square: return "方波";
         case EnvTool::Erase: return "擦除";
     }
     return "选择";
-}
-
-const char* SnapDisplayName(double snapQN) noexcept {
-    if (snapQN <= 0.0) return "自由";
-    if (snapQN <= 0.13) return "1/32";
-    if (snapQN <= 0.26) return "1/16";
-    if (snapQN <= 0.51) return "1/8";
-    if (snapQN <= 1.01) return "1/4";
-    if (snapQN <= 2.01) return "1/2";
-    return "1小节";
 }
 
 HWND GetEditorHwnd(void* editor) noexcept {
@@ -484,13 +472,6 @@ void InvalidateAllKnownEditors() noexcept {
             if (HWND pv = GetDlgItem(ed, 1003)) InvalidateRect(pv, nullptr, FALSE);
         }
     }
-}
-
-void SetToast(const std::string& msg, void* editor = nullptr) {
-    g_toastText = msg;
-    g_toastExpireMs = GetTickCount64() + 3600;
-    if (editor) InvalidateEditorLanes(editor);
-    else InvalidateAllKnownEditors();
 }
 
 // ============================================================================
@@ -1320,13 +1301,11 @@ void CommitGeneratedNodes(
 
 void SimplifyEnvelopePoints(void* editor, TrackEnvelope* env) {
     if (!env || !CountEnvelopePoints || !GetEnvelopePoint || !DeleteEnvelopePointRange || !InsertEnvelopePoint || !Envelope_SortPoints) {
-        SetToast("当前通道尚未绑定可压缩的包络", editor);
         return;
     }
     const EnvelopeDomain dom = GetEnvelopeDomainCached(env, true);
     const auto pts = ReadEnvelopePoints(env, dom);
     if (pts.size() <= 3) {
-        SetToast("当前包络已非常精简，无需抽稀", editor);
         return;
     }
 
@@ -1357,11 +1336,10 @@ void SimplifyEnvelopePoints(void* editor, TrackEnvelope* env) {
         simp = SimplifyCurveRdp(src, 0.015);
     }
     if (simp.size() >= pts.size()) {
-        SetToast("未检测到可合并的冗余点", editor);
         return;
     }
 
-    ScopedUndoBlock undo("RMF：包络抽稀瘦身");
+    ScopedUndoBlock undo("RMF：简化包络点");
     DeleteEnvelopePointRange(env, pts.front().time - 0.001, pts.back().time + 0.001);
     bool noSort = true;
     const int outShape = allSquare ? 1 : 0;
@@ -1371,11 +1349,7 @@ void SimplifyEnvelopePoints(void* editor, TrackEnvelope* env) {
     Envelope_SortPoints(env);
     if (TrackList_AdjustWindows) TrackList_AdjustWindows(false);
     if (UpdateArrange) UpdateArrange();
-
-    const int pct = static_cast<int>(std::round(100.0 * (1.0 - static_cast<double>(simp.size()) / static_cast<double>(pts.size()))));
-    char buf[128] = {};
-    sprintf_s(buf, sizeof(buf), "抽稀完成：%zu -> %zu 点（精简 %d%%）", pts.size(), simp.size(), pct);
-    SetToast(buf, editor);
+    InvalidateEditorLanes(editor);
 }
 
 void ConvertTakeCcToSparseEnvelope(void* editor, int ccNum) {
@@ -1384,14 +1358,12 @@ void ConvertTakeCcToSparseEnvelope(void* editor, int ccNum) {
     MediaTrack* track = nullptr;
     if (!GetEditorContext(editor, take, item, track) || !take || !track ||
         !MIDI_CountEvts || !MIDI_GetCC || !MIDI_GetProjTimeFromPPQPos) {
-        SetToast("未找到活动的 MIDI 片段", editor);
         return;
     }
 
     int noteCnt = 0, ccCnt = 0, txtCnt = 0;
     MIDI_CountEvts(take, &noteCnt, &ccCnt, &txtCnt);
     if (ccCnt <= 0) {
-        SetToast("当前 MIDI 片段内无 CC 事件可转换", editor);
         return;
     }
 
@@ -1409,14 +1381,12 @@ void ConvertTakeCcToSparseEnvelope(void* editor, int ccNum) {
         }
     }
     if (ccPts.empty()) {
-        SetToast("当前片段未包含 " + FormatCcShortName(ccNum) + " 数据", editor);
         return;
     }
 
-    ScopedUndoBlock undo("RMF：将密集 MIDI CC 转为稀疏轨道包络");
+    ScopedUndoBlock undo("RMF：将 MIDI CC 转为轨道包络");
     TrackEnvelope* env = EnsureReaControlMidiEnvelopeForCc(track, ccNum);
     if (!env) {
-        SetToast("未能挂载 ReaControlMIDI，请检查内置插件", editor);
         return;
     }
     const EnvelopeDomain dom = GetEnvelopeDomainCached(env, true);
@@ -1465,10 +1435,7 @@ void ConvertTakeCcToSparseEnvelope(void* editor, int ccNum) {
     if (UpdateArrange) UpdateArrange();
 
     BindLaneExplicitEnvelope(track, ccNum, env);
-    char buf[128] = {};
-    sprintf_s(buf, sizeof(buf), "%s 已转稀疏包络：%zu CC -> %zu 矢量点",
-              FormatCcShortName(ccNum).c_str(), matched.size(), sparse.size());
-    SetToast(buf, editor);
+    InvalidateEditorLanes(editor);
 }
 
 // ============================================================================
@@ -1834,14 +1801,14 @@ void RenderNativeEnvelopeLane(
                 char valBuf[64] = {};
                 if (g_drag.copyDragging) {
                     const int dPct = static_cast<int>(std::round((g_drag.curNorm - g_drag.startNorm) * 100.0));
-                    sprintf_s(valBuf, sizeof(valBuf), "复制 %zu 点 (%+d%%)", g_drag.copyOrigPoints.size(), dPct);
+                    sprintf_s(valBuf, sizeof(valBuf), "+%zu (%+d%%)", g_drag.copyOrigPoints.size(), dPct);
                 } else if (g_drag.blockMoving) {
                     const int dPct = static_cast<int>(std::round((g_drag.curNorm - g_drag.startNorm) * 100.0));
-                    sprintf_s(valBuf, sizeof(valBuf), g_drag.blockMoveVerticalOnly ? "垂直 %+d%%" : "移动 %+d%%", dPct);
+                    sprintf_s(valBuf, sizeof(valBuf), "%+d%%", dPct);
                 } else if (g_drag.hitSegIdx >= 0 && g_drag.segBendMode) {
                     const double dy = static_cast<double>(g_drag.startPt.y - g_drag.curPt.y);
                     const double tn = std::clamp(g_drag.segOrigTension + dy / 90.0, -0.95, 0.95);
-                    sprintf_s(valBuf, sizeof(valBuf), "曲率 %+.2f", tn);
+                    sprintf_s(valBuf, sizeof(valBuf), "%+.2f", tn);
                 } else if (laneEnv.ccNum >= 0 && laneEnv.ccNum <= 127) {
                     const int ccVal = std::clamp(static_cast<int>(std::round(g_drag.curNorm * 127.0)), 0, 127);
                     sprintf_s(valBuf, sizeof(valBuf), "CC%d: %d", laneEnv.ccNum, ccVal);
@@ -1855,23 +1822,6 @@ void RenderNativeEnvelopeLane(
                 RECT tr{tx, ty, tx + 64, ty + fontPx + 3};
                 g_lice.setTextColor(font, LiceRgb(235, 240, 245));
                 g_lice.drawText(font, liceBmp, valBuf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            }
-        }
-    }
-
-    // 6. 极简无干扰提示：仅在切换工具/抽稀后短暂闪现提示，或悬停本通道时轻淡显示当前工具名
-    if (innerH >= 22 && g_lice.TextReady()) {
-        const ULONGLONG now = GetTickCount64();
-        const bool showToast = (!g_toastText.empty() && now < g_toastExpireMs);
-        const bool isActiveLane = (g_hoverEditor == editor && g_hoverLaneIdx == laneIdx) ||
-                                  (g_drag.active && g_drag.editor == editor && g_drag.laneIdx == laneIdx);
-        if (showToast || isActiveLane) {
-            const int fontPx = std::clamp(11 * GetEditorDpiScale256(editor) / 256, 11, 14);
-            if (void* font = EnsureBadgeFont(fontPx)) {
-                const std::string tag = showToast ? g_toastText : std::string(ToolDisplayName(g_activeTool));
-                RECT tr{8, y0 + 2, viewW - 8, (std::min)(y0 + fontPx + 6, y1 - 2)};
-                g_lice.setTextColor(font, showToast ? LiceRgb(21, 115, 71) : LiceRgb(108, 117, 125));
-                g_lice.drawText(font, liceBmp, tag.c_str(), -1, &tr, DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
             }
         }
     }
@@ -1961,7 +1911,7 @@ HMENU BuildEnvelopeBindingSubmenu(MediaTrack* track, int laneType, const Resolve
             sprintf_s(title, sizeof(title), "CC %02d - %02d", ccStart, ccEnd);
             AppendMenuTextW(ccRoot, MF_POPUP, reinterpret_cast<UINT_PTR>(grpSub), title);
         }
-        AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(ccRoot), "🎚️  MIDI CC 稀疏包络（全部 CC 0-127）");
+        AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(ccRoot), "🎚️  MIDI CC 包络");
     }
 
     // 3. 当前轨所有 VST 音源 / FX 插件完整参数列表（无 48 个截断限制，超出 36 个自动分组分页）
@@ -2015,7 +1965,7 @@ HMENU BuildEnvelopeBindingSubmenu(MediaTrack* track, int laneType, const Resolve
             ++shownFx;
         }
         if (shownFx > 0) {
-            AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(fxRoot), "⚙️  VST 音源 / FX 插件参数");
+            AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(fxRoot), "⚙️  FX 参数");
         } else {
             DestroyMenu(fxRoot);
         }
@@ -2023,26 +1973,25 @@ HMENU BuildEnvelopeBindingSubmenu(MediaTrack* track, int laneType, const Resolve
 
     AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
 
-    // 4. CC 自动显示为稀疏包络总开关 + 单通道回退原版 MIDI CC
     {
         MenuEntryAction act;
         act.kind = MenuEntryAction::Kind::ToggleAutoCcEnv;
         const UINT id = RegisterMenuAction(nextId, std::move(act));
         AppendMenuTextW(sub, MF_STRING | (g_autoMapCcToEnvelope ? MF_CHECKED : 0), id,
-                        "🎛️  CC 通道默认以稀疏包络显示");
+                        "🎛️  CC 默认包络模式");
     }
     if (cur.isEnvelopeLane) {
         MenuEntryAction act;
         act.kind = MenuEntryAction::Kind::UnbindToRawCc;
         const UINT id = RegisterMenuAction(nextId, std::move(act));
-        AppendMenuTextW(sub, MF_STRING, id, "↩️  本通道恢复为普通 MIDI CC / 力度");
+        AppendMenuTextW(sub, MF_STRING, id, "↩️  恢复为普通 CC");
     }
     if (laneType >= 0 && laneType <= 127) {
         MenuEntryAction act;
         act.kind = MenuEntryAction::Kind::ConvertTakeCc;
         act.intVal = laneType;
         const UINT id = RegisterMenuAction(nextId, std::move(act));
-        AppendMenuTextW(sub, MF_STRING, id, "🔄  转换片段 " + FormatCcShortName(laneType) + " 为稀疏包络并清空原 CC");
+        AppendMenuTextW(sub, MF_STRING, id, "🔄  转换 " + FormatCcShortName(laneType) + " 为包络");
     }
     return sub;
 }
@@ -2052,14 +2001,14 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
     if (!sub) return nullptr;
     struct ToolItem { EnvTool tool; const char* text; };
     constexpr ToolItem kItems[] = {
-        {EnvTool::Select, "🖱️  对象选择 / 框选 / 拖点 / 拖线段\t1"},
-        {EnvTool::Pencil, "✏️  画笔（单调手绘 + 自动抽稀）\t2"},
-        {EnvTool::Line, "📏  线（2 点直线）\t3"},
-        {EnvTool::Parabola, "〰️  抛物线（2 点原生 Bezier）\t4"},
-        {EnvTool::Sine, "📈  正弦波（Slow Start/End）\t5"},
+        {EnvTool::Select, "🖱️  选择\t1"},
+        {EnvTool::Pencil, "✏️  画笔\t2"},
+        {EnvTool::Line, "📏  直线\t3"},
+        {EnvTool::Parabola, "〰️  抛物线\t4"},
+        {EnvTool::Sine, "📈  正弦波\t5"},
         {EnvTool::Triangle, "📐  三角波\t6"},
-        {EnvTool::Square, "📶  方波（Square 阶梯）\t7"},
-        {EnvTool::Erase, "🧹  擦除工具\t8"},
+        {EnvTool::Square, "📶  方波\t7"},
+        {EnvTool::Erase, "🧹  擦除\t8"},
     };
     for (const auto& it : kItems) {
         MenuEntryAction act;
@@ -2071,16 +2020,15 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
 
     AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
 
-    // 网格吸附子菜单
     HMENU snapSub = CreatePopupMenu();
     struct SnapItem { double qn; const char* text; };
     constexpr SnapItem kSnaps[] = {
-        {0.0, "自由（不吸附）"},
-        {0.125, "1/32 音符"},
-        {0.25, "1/16 音符"},
-        {0.5, "1/8 音符"},
-        {1.0, "1/4 音符（1 拍）"},
-        {2.0, "1/2 音符"},
+        {0.0, "自由"},
+        {0.125, "1/32"},
+        {0.25, "1/16"},
+        {0.5, "1/8"},
+        {1.0, "1/4"},
+        {2.0, "1/2"},
         {4.0, "1 小节"},
     };
     for (const auto& s : kSnaps) {
@@ -2091,17 +2039,16 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
         const bool chk = std::abs(g_snapQN - s.qn) < 0.01;
         AppendMenuTextW(snapSub, MF_STRING | (chk ? MF_CHECKED : 0), id, s.text);
     }
-    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(snapSub), "🧲  网格吸附精度");
+    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(snapSub), "🧲  网格吸附");
 
-    // 抛物线弯曲度预设
     HMENU tensSub = CreatePopupMenu();
     struct TensItem { double v; const char* text; };
     constexpr TensItem kTens[] = {
         {-0.75, "强上凸 (-0.75)"},
         {-0.45, "柔和上凸 (-0.45)"},
         {0.0, "线性 (0.00)"},
-        {0.55, "柔和下凹 (+0.55，默认)"},
-        {0.85, "强指数下凹 (+0.85)"},
+        {0.55, "柔和下凹 (+0.55)"},
+        {0.85, "强下凹 (+0.85)"},
     };
     for (const auto& t : kTens) {
         MenuEntryAction act;
@@ -2111,15 +2058,14 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
         const bool chk = std::abs(g_parabolaTension - t.v) < 0.05;
         AppendMenuTextW(tensSub, MF_STRING | (chk ? MF_CHECKED : 0), id, t.text);
     }
-    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(tensSub), "〰️  抛物线弯曲度（或 Alt+滚轮）");
+    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(tensSub), "〰️  抛物线曲率");
 
-    // 波形周期预设
     HMENU perSub = CreatePopupMenu();
     struct PerItem { double qn; const char* text; };
     constexpr PerItem kPers[] = {
         {0.25, "1/16 拍"},
         {0.5, "1/8 拍"},
-        {1.0, "1 拍（默认）"},
+        {1.0, "1 拍"},
         {2.0, "2 拍"},
         {4.0, "1 小节"},
     };
@@ -2131,7 +2077,7 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
         const bool chk = std::abs(g_wavePeriodQN - p.qn) < 0.05;
         AppendMenuTextW(perSub, MF_STRING | (chk ? MF_CHECKED : 0), id, p.text);
     }
-    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(perSub), "📈  正弦/三角/方波周期（或 Alt+滚轮）");
+    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(perSub), "📈  波形周期");
 
     return sub;
 }
@@ -2150,51 +2096,51 @@ bool ExecuteMenuAction(void* editor, int laneType, TrackEnvelope* curEnv, UINT c
         case MenuEntryAction::Kind::BindTrackEnv:
             if (track && act.env) {
                 BindLaneExplicitEnvelope(track, laneType, act.env);
-                SetToast("通道已切换为包络：" + GetEnvelopeDomainCached(act.env, true).name, editor);
+                InvalidateEditorLanes(editor);
             }
             return true;
         case MenuEntryAction::Kind::BindFxParam:
             if (track && GetFXEnvelope && act.fxIdx >= 0 && act.paramIdx >= 0) {
-                ScopedUndoBlock undo("RMF：在钢琴卷帘绑定 FX 参数包络");
+                ScopedUndoBlock undo("RMF：绑定 FX 参数包络");
                 if (TrackEnvelope* e = GetFXEnvelope(track, act.fxIdx, act.paramIdx, true)) {
                     BindLaneExplicitEnvelope(track, laneType, e);
                     if (TrackList_AdjustWindows) TrackList_AdjustWindows(false);
                     if (UpdateArrange) UpdateArrange();
-                    SetToast("已绑定 FX 包络：" + GetEnvelopeDomainCached(e, true).name, editor);
+                    InvalidateEditorLanes(editor);
                 }
             }
             return true;
         case MenuEntryAction::Kind::BindCommonCcEnv:
             if (track) {
-                ScopedUndoBlock undo("RMF：绑定 ReaControlMIDI 稀疏 CC 包络");
+                ScopedUndoBlock undo("RMF：绑定 CC 包络");
                 if (TrackEnvelope* e = EnsureReaControlMidiEnvelopeForCc(track, act.intVal)) {
                     BindLaneExplicitEnvelope(track, laneType, e);
                     if (TrackList_AdjustWindows) TrackList_AdjustWindows(false);
                     if (UpdateArrange) UpdateArrange();
-                    SetToast("已绑定 " + FormatCcShortName(act.intVal) + " 稀疏包络", editor);
+                    InvalidateEditorLanes(editor);
                 }
             }
             return true;
         case MenuEntryAction::Kind::UnbindToRawCc:
             if (track) {
                 UnbindLaneToRawCc(track, laneType);
-                SetToast("本通道已恢复为普通 MIDI CC / 力度显示", editor);
+                InvalidateEditorLanes(editor);
             }
             return true;
         case MenuEntryAction::Kind::ToggleAutoCcEnv:
             g_autoMapCcToEnvelope = !g_autoMapCcToEnvelope;
             SaveProjectBindings();
-            SetToast(g_autoMapCcToEnvelope ? "已开启：CC 通道默认显示为稀疏包络" : "已关闭：CC 通道默认显示普通 MIDI CC", editor);
+            InvalidateEditorLanes(editor);
             return true;
         case MenuEntryAction::Kind::SetTool:
             g_activeTool = static_cast<EnvTool>(std::clamp(act.intVal, 0, 7));
             SaveProjectBindings();
-            SetToast(std::string("包络工具：") + ToolDisplayName(g_activeTool), editor);
+            InvalidateEditorLanes(editor);
             return true;
         case MenuEntryAction::Kind::SetSnap:
             g_snapQN = act.dblVal;
             SaveProjectBindings();
-            SetToast(std::string("吸附精度：") + SnapDisplayName(g_snapQN), editor);
+            InvalidateEditorLanes(editor);
             return true;
         case MenuEntryAction::Kind::SetTension:
             g_parabolaTension = act.dblVal;
@@ -2266,12 +2212,11 @@ void ShowEnvelopeLaneContextMenu(void* editor, HWND midiViewHwnd, int laneType, 
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    // 顶层直接给出包络工具与参数绑定（与用户 Emoji Menu 语言包完全统一）
     if (HMENU toolsSub = BuildCubaseToolsSubmenu(nextId)) {
-        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(toolsSub), "✏️  工具（包络绘制工具）");
+        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(toolsSub), "✏️  工具");
     }
     if (HMENU envSub = BuildEnvelopeBindingSubmenu(track, laneType, laneEnv, nextId)) {
-        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(envSub), "🎛️  切换本通道包络 / FX 参数");
+        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(envSub), "🎛️  包络目标");
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -2280,17 +2225,17 @@ void ShowEnvelopeLaneContextMenu(void* editor, HWND midiViewHwnd, int laneType, 
         {
             MenuEntryAction act;
             act.kind = MenuEntryAction::Kind::SimplifyEnv;
-            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "✨  抽稀瘦身当前包络（合并冗余点）");
+            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "✨  简化包络点");
         }
         {
             MenuEntryAction act;
             act.kind = MenuEntryAction::Kind::DeleteSelectedPts;
-            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "🗑️  删除选中包络点\tDel");
+            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "🗑️  删除选中点\tDel");
         }
         {
             MenuEntryAction act;
             act.kind = MenuEntryAction::Kind::ClearVisiblePts;
-            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "🧹  清空当前视图范围内包络点");
+            AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "🧹  清空可见点");
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
@@ -2300,12 +2245,12 @@ void ShowEnvelopeLaneContextMenu(void* editor, HWND midiViewHwnd, int laneType, 
         act.kind = MenuEntryAction::Kind::ConvertTakeCc;
         act.intVal = laneType;
         AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)),
-                        "🔄  一键将片段 " + FormatCcShortName(laneType) + " 转为稀疏包络并清空原 CC");
+                        "🔄  转换 " + FormatCcShortName(laneType) + " 为包络");
     }
     {
         MenuEntryAction act;
         act.kind = MenuEntryAction::Kind::UnbindToRawCc;
-        AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "↩️  本通道恢复为普通 MIDI CC 显示");
+        AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "↩️  恢复为普通 CC");
     }
 
     const UINT cmd = static_cast<UINT>(TrackPopupMenu(
@@ -2605,9 +2550,6 @@ void CommitAndFinishDrag(HWND hwnd, void* editor, bool allowRightClickMenu) {
                     }
                     Envelope_SortPoints(drag.env);
                     if (UpdateArrange) UpdateArrange();
-                    char msgBuf[96] = {};
-                    sprintf_s(msgBuf, sizeof(msgBuf), "已复制 %zu 个包络点", pasted.size());
-                    SetToast(msgBuf, editor);
                 }
             } else if (drag.blockMoving) {
                 if (!drag.movedPastThreshold && !drag.blockMoveVerticalOnly && SetEnvelopePoint) {
@@ -2673,11 +2615,8 @@ void CommitAndFinishDrag(HWND hwnd, void* editor, bool allowRightClickMenu) {
                 drag.curTime, drag.curNorm, drag.pencilStroke,
                 IsSwitchPedalCc(drag.laneType) ? 1 : 0);
             if (!nodes.empty()) {
-                std::string undoDesc = std::string("RMF：") + ToolDisplayName(drag.tool) + " 绘制稀疏包络";
+                std::string undoDesc = std::string("RMF：") + ToolDisplayName(drag.tool) + " 绘制包络";
                 CommitGeneratedNodes(drag.env, drag.domain, nodes, undoDesc.c_str());
-                char msgBuf[128] = {};
-                sprintf_s(msgBuf, sizeof(msgBuf), "已写入 %zu 个矢量点（%s）", nodes.size(), ToolDisplayName(drag.tool));
-                SetToast(msgBuf, editor);
             }
         }
     }
@@ -2917,7 +2856,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                 if (g_activeTool != EnvTool::Select && g_hoverEditor == editor && g_hoverLaneIdx >= 0) {
                     g_activeTool = EnvTool::Select;
                     SaveProjectBindings();
-                    SetToast("包络工具：对象选择", editor);
+                    InvalidateEditorLanes(editor);
                     return 0;
                 }
             }
@@ -3739,14 +3678,13 @@ BOOL WINAPI Hook_TrackPopupMenu(
     HMENU envSub = BuildEnvelopeBindingSubmenu(track, ctx->origLaneType, cur, nextId);
     HMENU toolSub = BuildCubaseToolsSubmenu(nextId);
 
-    // 插入到 REAPER 原生菜单最上方（位置 0, 1, 2），与用户 Emoji Menu 语言包完全统一
     UINT pos = 0;
     if (envSub) {
-        const std::wstring w = Utf8ToWide("🎛️  轨道/FX 原生包络（稀疏零膨胀）");
+        const std::wstring w = Utf8ToWide("🎛️  轨道/FX 包络");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(envSub), w.c_str());
     }
     if (toolSub) {
-        const std::wstring w = Utf8ToWide("✏️  包络绘制工具（Cubase 风格）");
+        const std::wstring w = Utf8ToWide("✏️  包络工具");
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(toolSub), w.c_str());
     }
     if (pos > 0) {
@@ -4025,7 +3963,7 @@ bool TryInstallNativeHooks() {
 void SelectToolAndNotify(EnvTool tool) {
     g_activeTool = tool;
     SaveProjectBindings();
-    SetToast(std::string("包络工具：") + ToolDisplayName(tool));
+    InvalidateAllKnownEditors();
 }
 
 void OnLightweightTimerTick() {
@@ -4057,7 +3995,7 @@ void OnLightweightTimerTick() {
 class PianoRollEnvelopeMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "piano-roll-envelope"; }
-    const char* DisplayName() const noexcept override { return "钢琴卷帘原生包络通道（Cubase 工具）"; }
+    const char* DisplayName() const noexcept override { return "钢琴卷帘包络通道"; }
     int Priority() const noexcept override { return 25; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {
@@ -4066,19 +4004,18 @@ public:
 
         g_lastProject = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
         LoadProjectBindings();
-        // 延迟 AOB 扫描与 JSFX 磁盘写入到首帧空闲定时器 / 首次写入，彻底消除 REAPER 启动卡顿！
         const bool hookedNow = false;
 
         if (ReaperBridge::RegisterAction(
                 "RMF_PRE_TOGGLE_AUTO_CC_ENV",
-                "RMF：开关 CC 通道默认显示为稀疏包络（ReaControlMIDI）",
+                "RMF：CC 默认包络模式",
                 []() {
                     g_autoMapCcToEnvelope = !g_autoMapCcToEnvelope;
                     SaveProjectBindings();
-                    SetToast(g_autoMapCcToEnvelope ? "已开启：CC 通道默认显示为稀疏包络" : "已关闭：CC 通道默认显示普通 MIDI CC");
+                    InvalidateAllKnownEditors();
                 },
-                "🎛️  CC 通道默认显示为稀疏包络",
-                "钢琴卷帘原生包络通道",
+                "🎛️  CC 默认包络模式",
+                "📈  包络通道",
                 0,
                 []() -> int { return g_autoMapCcToEnvelope ? 1 : 0; }) > 0) {
             ++actions;
@@ -4086,14 +4023,14 @@ public:
 
         if (ReaperBridge::RegisterAction(
                 "RMF_PRE_TOGGLE_MOD",
-                "RMF：启用/暂停钢琴卷帘原生包络通道",
+                "RMF：启用包络通道",
                 []() {
                     const bool next = !StateStore::GetBool("mod_piano_roll_envelope_enabled", true);
                     StateStore::SetBool("mod_piano_roll_envelope_enabled", next, true);
                     StateStore::NotifyListeners();
                 },
-                "📈  启用原生包络通道",
-                "钢琴卷帘原生包络通道",
+                "📈  启用包络通道",
+                "📈  包络通道",
                 0,
                 []() -> int { return g_modEnabled ? 1 : 0; }) > 0) {
             ++actions;
@@ -4101,7 +4038,7 @@ public:
 
         if (ReaperBridge::RegisterAction(
                 "RMF_PRE_SIMPLIFY",
-                "RMF：稀疏化抽稀当前活动包络通道冗余点",
+                "RMF：简化当前包络点",
                 []() {
                     if (g_hoverEditor && g_hoverLaneIdx >= 0) {
                         MediaItem_Take* take = nullptr;
@@ -4116,15 +4053,13 @@ public:
                             }
                         }
                     }
-                    SetToast("请先将鼠标悬停或右键点击目标包络通道执行抽稀");
                 },
-                "✨  抽稀当前包络冗余点",
-                "钢琴卷帘原生包络通道",
+                "✨  简化当前包络点",
+                "📈  包络通道",
                 0) > 0) {
             ++actions;
         }
 
-        // MIDI 编辑器快捷键与顶栏工具按钮（section 32060）：支持 1..8 切换并在工具栏自动高亮激活状态
         auto regMidiTool = [&](const char* id, const char* desc, EnvTool tool) {
             if (ReaperBridge::RegisterAction(
                     id, desc, [tool]() { SelectToolAndNotify(tool); }, "", "", 32060,
@@ -4132,14 +4067,14 @@ public:
                 ++actions;
             }
         };
-        regMidiTool("RMF_PRE_MIDI_TOOL_SELECT", "RMF 原生包络：工具 - 对象选择", EnvTool::Select);
-        regMidiTool("RMF_PRE_MIDI_TOOL_PENCIL", "RMF 原生包络：工具 - 画笔（自动抽稀）", EnvTool::Pencil);
-        regMidiTool("RMF_PRE_MIDI_TOOL_LINE", "RMF 原生包络：工具 - 线", EnvTool::Line);
-        regMidiTool("RMF_PRE_MIDI_TOOL_PARABOLA", "RMF 原生包络：工具 - 抛物线（2点Bezier）", EnvTool::Parabola);
-        regMidiTool("RMF_PRE_MIDI_TOOL_SINE", "RMF 原生包络：工具 - 正弦波", EnvTool::Sine);
-        regMidiTool("RMF_PRE_MIDI_TOOL_TRIANGLE", "RMF 原生包络：工具 - 三角波", EnvTool::Triangle);
-        regMidiTool("RMF_PRE_MIDI_TOOL_SQUARE", "RMF 原生包络：工具 - 方波", EnvTool::Square);
-        regMidiTool("RMF_PRE_MIDI_TOOL_ERASE", "RMF 原生包络：工具 - 擦除", EnvTool::Erase);
+        regMidiTool("RMF_PRE_MIDI_TOOL_SELECT", "RMF 包络工具：选择", EnvTool::Select);
+        regMidiTool("RMF_PRE_MIDI_TOOL_PENCIL", "RMF 包络工具：画笔", EnvTool::Pencil);
+        regMidiTool("RMF_PRE_MIDI_TOOL_LINE", "RMF 包络工具：直线", EnvTool::Line);
+        regMidiTool("RMF_PRE_MIDI_TOOL_PARABOLA", "RMF 包络工具：抛物线", EnvTool::Parabola);
+        regMidiTool("RMF_PRE_MIDI_TOOL_SINE", "RMF 包络工具：正弦波", EnvTool::Sine);
+        regMidiTool("RMF_PRE_MIDI_TOOL_TRIANGLE", "RMF 包络工具：三角波", EnvTool::Triangle);
+        regMidiTool("RMF_PRE_MIDI_TOOL_SQUARE", "RMF 包络工具：方波", EnvTool::Square);
+        regMidiTool("RMF_PRE_MIDI_TOOL_ERASE", "RMF 包络工具：擦除", EnvTool::Erase);
 
         timerToken_ = ReaperBridge::AddTimerCallback([]() {
             OnLightweightTimerTick();
@@ -4147,14 +4082,14 @@ public:
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
-            "钢琴卷帘原生包络通道",
-            "与原生力度/CC 通道平级共存：点击原生 + 添加通道并选择 CC 或轨道/FX 参数，即可直接在原位用 LICE 零闪烁绘制稀疏矢量包络（内置 Cubase 抛物线/正弦/三角/方波/自动抽稀画笔工具）。",
+            "钢琴卷帘包络通道",
+            "",
             []() {
                 g_autoMapCcToEnvelope = !g_autoMapCcToEnvelope;
                 SaveProjectBindings();
                 InvalidateAllKnownEditors();
             },
-            "切换 CC 默认以稀疏包络显示",
+            "切换 CC 包络",
         });
 
         res.status = g_hooksUnavailable.load(std::memory_order_acquire)

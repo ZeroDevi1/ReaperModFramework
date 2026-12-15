@@ -268,10 +268,10 @@ void ShowMultiInstrumentMenu(
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuTextW(menu, MF_STRING, 2001, "🎹  全部打开本轨音源");
-    AppendMenuTextW(menu, MF_STRING, 2002, "❌  全部关闭本轨音源");
+    AppendMenuTextW(menu, MF_STRING, 2001, "🎹  全部打开");
+    AppendMenuTextW(menu, MF_STRING, 2002, "❌  全部关闭");
     if (targetTrack) {
-        AppendMenuTextW(menu, MF_STRING, 2003, "⚙️  查看本轨 FX 效果器链");
+        AppendMenuTextW(menu, MF_STRING, 2003, "⚙️  FX 链");
     }
 
     POINT pt = {};
@@ -297,12 +297,11 @@ void ShowNoInstrumentMenu(MediaTrack* targetTrack, HWND ownerHwnd) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    AppendMenuTextW(menu, MF_STRING, 3001, "➕  添加音源 / 打开插件浏览器...");
+    AppendMenuTextW(menu, MF_STRING, 3001, "➕  添加音源...");
     if (targetTrack) {
-        AppendMenuTextW(menu, MF_STRING, 3002, "⚙️  打开本轨效果器链 (FX Chain)");
+        AppendMenuTextW(menu, MF_STRING, 3002, "⚙️  FX 链");
     }
 
-    // 顺手列出工程内其他轨道已加载的音源，方便未路由 MIDI 轨快速直达
     std::vector<InstrumentSlot> projInsts;
     if (CountTracks && GetTrack) {
         const int tc = CountTracks(nullptr);
@@ -321,7 +320,7 @@ void ShowNoInstrumentMenu(MediaTrack* targetTrack, HWND ownerHwnd) {
             AppendMenuTextW(otherSub, MF_STRING | (isOpen ? MF_CHECKED : 0), 4000 + i,
                             s.trackName + "  —  " + s.fxName);
         }
-        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(otherSub), "🎹  快速打开工程内其他轨道音源");
+        AppendMenuTextW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(otherSub), "🎹  其他轨道音源");
     }
 
     POINT pt = {};
@@ -377,7 +376,7 @@ int QueryInstrumentToggleState(bool fromMidiEditor) {
 class InstrumentQuickOpenMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "instrument-quick-open"; }
-    const char* DisplayName() const noexcept override { return "Cubase 风格智能音源快捷开关"; }
+    const char* DisplayName() const noexcept override { return "音源快捷开关"; }
     int Priority() const noexcept override { return 28; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {
@@ -386,10 +385,10 @@ public:
 
         if (ReaperBridge::RegisterAction(
                 "RMF_INST_TOGGLE_MAIN",
-                "RMF：智能开关当前轨道音源界面（仅音源，Cubase 风格）",
+                "RMF：开关当前轨音源界面",
                 []() { ExecuteSmartToggleInstrument(false); },
-                "🎹  智能开关当前轨音源界面 (I)",
-                "音源快捷开关",
+                "🎹  开关当前轨音源",
+                "🎹  音源开关",
                 0,
                 []() -> int { return QueryInstrumentToggleState(false); }) > 0) {
             ++actions;
@@ -397,7 +396,7 @@ public:
 
         if (ReaperBridge::RegisterAction(
                 "RMF_INST_TOGGLE_MIDI",
-                "RMF：智能开关当前轨道音源界面（仅音源，Cubase 风格）",
+                "RMF：开关当前轨音源界面",
                 []() { ExecuteSmartToggleInstrument(true); },
                 "",
                 "",
@@ -408,14 +407,14 @@ public:
 
         if (ReaperBridge::RegisterAction(
                 "RMF_INST_SINGLE_MODE",
-                "RMF：音源独显模式（切换轨道打开新音源时自动关闭旧音源）",
+                "RMF：音源独显模式",
                 []() {
                     const bool next = !StateStore::GetBool("inst_single_focus_mode", true);
                     StateStore::SetBool("inst_single_focus_mode", next, true);
                     StateStore::NotifyListeners();
                 },
-                "🎯  音源独显模式（防多窗堆叠）",
-                "音源快捷开关",
+                "🎯  音源独显模式",
+                "🎹  音源开关",
                 0,
                 []() -> int { return g_singleFocusMode ? 1 : 0; }) > 0) {
             ++actions;
@@ -423,10 +422,10 @@ public:
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
-            "智能音源快捷开关",
-            "精准识别 VSTi/VST3i/CLAPi/AUi 音源并自动追踪 MIDI Send 与父轨，绝不误弹 EQ/压缩/JSFX；在主界面与钢琴卷帘均支持单键开关。",
+            "音源快捷开关",
+            "",
             []() { ExecuteSmartToggleInstrument(false); },
-            "立即开关当前轨音源界面",
+            "开关音源",
         });
 
         res.status = ModHealthStatus::Active;

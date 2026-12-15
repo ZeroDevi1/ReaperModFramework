@@ -3,9 +3,10 @@
 #include "rmf/reaper_bridge.h"
 #include "rmf/state_store.h"
 
+#include <algorithm>
+#include <cmath>
 #include <dwmapi.h>
 #include <mutex>
-#include <sstream>
 #include <vector>
 
 namespace rmf {
@@ -23,7 +24,55 @@ HWND g_settingsHwnd = nullptr;
 HFONT g_uiFont = nullptr;
 HFONT g_boldFont = nullptr;
 HBRUSH g_bgBrush = nullptr;
-HBRUSH g_cardBrush = nullptr;
+int g_dividerY = 0;
+int g_footerDividerY = 0;
+
+using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
+void ApplyNativeDarkTheme(HWND h, const wchar_t* themeName = L"DarkMode_Explorer") noexcept {
+    if (!h) return;
+    static SetWindowThemeFn fn = []() -> SetWindowThemeFn {
+        HMODULE m = LoadLibraryW(L"uxtheme.dll");
+        return m ? reinterpret_cast<SetWindowThemeFn>(GetProcAddress(m, "SetWindowTheme")) : nullptr;
+    }();
+    if (fn) {
+        fn(h, themeName, nullptr);
+    }
+}
+
+double GetWindowDpiScale(HWND hwnd) noexcept {
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    static GetDpiForWindowFn fn = []() -> GetDpiForWindowFn {
+        HMODULE m = GetModuleHandleW(L"user32.dll");
+        return m ? reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(m, "GetDpiForWindow")) : nullptr;
+    }();
+    if (fn && hwnd) {
+        const UINT dpi = fn(hwnd);
+        if (dpi >= 96 && dpi <= 384) return static_cast<double>(dpi) / 96.0;
+    }
+    return 1.0;
+}
+
+HICON ResolveReaperAppIcon(bool smallIcon) noexcept {
+    HWND mainHwnd = ReaperBridge::MainHwnd();
+    if (mainHwnd && IsWindow(mainHwnd)) {
+        if (auto ic = reinterpret_cast<HICON>(SendMessageW(mainHwnd, WM_GETICON, smallIcon ? ICON_SMALL : ICON_BIG, 0))) {
+            return ic;
+        }
+        if (auto ic = reinterpret_cast<HICON>(GetClassLongPtrW(mainHwnd, smallIcon ? GCLP_HICONSM : GCLP_HICON))) {
+            return ic;
+        }
+    }
+    if (HMODULE exeMod = GetModuleHandleW(nullptr)) {
+        const int cx = GetSystemMetrics(smallIcon ? SM_CXSMICON : SM_CXICON);
+        const int cy = GetSystemMetrics(smallIcon ? SM_CYSMICON : SM_CYICON);
+        for (WORD id : {static_cast<WORD>(101), static_cast<WORD>(100), static_cast<WORD>(1)}) {
+            if (auto ic = static_cast<HICON>(LoadImageW(exeMod, MAKEINTRESOURCEW(id), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR))) {
+                return ic;
+            }
+        }
+    }
+    return LoadIconW(nullptr, IDI_APPLICATION);
+}
 
 std::string ModEnabledKey(const std::string& modId) {
     std::string key = "mod_";
@@ -34,37 +83,37 @@ std::string ModEnabledKey(const std::string& modId) {
     return key;
 }
 
-std::string HealthSummaryFor(const std::string& modId) {
+std::wstring CompactStatusLabel(const std::string& modId) {
     for (const auto& rec : Diagnostics::SnapshotHealth()) {
         if (rec.modId == modId) {
-            std::ostringstream oss;
-            oss << "[" << Diagnostics::StatusToString(rec.status) << "]";
-            if (!rec.detail.empty()) {
-                oss << " " << rec.detail;
+            switch (rec.status) {
+            case ModHealthStatus::Active: return L"运行中";
+            case ModHealthStatus::Degraded: return L"已降级";
+            case ModHealthStatus::Disabled: return L"已停用";
+            case ModHealthStatus::Failed: return L"异常";
+            default: return L"就绪";
             }
-            return oss.str();
         }
     }
-    return "[Registered]";
+    return L"就绪";
 }
 
-void EnsureFontsAndBrushes() {
-    if (!g_uiFont) {
-        g_uiFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    }
-    if (!g_boldFont) {
-        g_boldFont = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-    }
-    if (!g_bgBrush) {
-        g_bgBrush = CreateSolidBrush(RGB(34, 36, 40));
-    }
-    if (!g_cardBrush) {
-        g_cardBrush = CreateSolidBrush(RGB(44, 47, 53));
-    }
+void ReleaseGdiResources() noexcept {
+    if (g_uiFont) { DeleteObject(g_uiFont); g_uiFont = nullptr; }
+    if (g_boldFont) { DeleteObject(g_boldFont); g_boldFont = nullptr; }
+    if (g_bgBrush) { DeleteObject(g_bgBrush); g_bgBrush = nullptr; }
+}
+
+void EnsureFontsAndBrushes(double dpi) {
+    ReleaseGdiResources();
+    const int fontPx = static_cast<int>(std::lround(13.0 * dpi));
+    g_uiFont = CreateFontW(-fontPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                           CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    g_boldFont = CreateFontW(-fontPx, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    g_bgBrush = CreateSolidBrush(RGB(40, 41, 44));
 }
 
 LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -72,8 +121,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLORBTN: {
         HDC hdc = reinterpret_cast<HDC>(wParam);
-        SetTextColor(hdc, RGB(230, 234, 240));
-        SetBkColor(hdc, RGB(34, 36, 40));
+        SetTextColor(hdc, RGB(224, 226, 232));
+        SetBkColor(hdc, RGB(40, 41, 44));
         return reinterpret_cast<LRESULT>(g_bgBrush);
     }
     case WM_ERASEBKGND: {
@@ -82,6 +131,27 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         GetClientRect(hwnd, &rc);
         FillRect(hdc, &rc, g_bgBrush);
         return 1;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps = {};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        FillRect(hdc, &rc, g_bgBrush);
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(60, 62, 68));
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        if (g_dividerY > 0) {
+            MoveToEx(hdc, 14, g_dividerY, nullptr);
+            LineTo(hdc, rc.right - 14, g_dividerY);
+        }
+        if (g_footerDividerY > 0) {
+            MoveToEx(hdc, 14, g_footerDividerY, nullptr);
+            LineTo(hdc, rc.right - 14, g_footerDividerY);
+        }
+        SelectObject(hdc, oldPen);
+        DeleteObject(pen);
+        EndPaint(hwnd, &ps);
+        return 0;
     }
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
@@ -132,6 +202,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        ReleaseGdiResources();
         g_settingsHwnd = nullptr;
         return 0;
     default:
@@ -141,31 +212,34 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 }
 
 void PopulateControls(HWND hwnd) {
-    EnsureFontsAndBrushes();
+    const double dpi = GetWindowDpiScale(hwnd);
+    auto sc = [&](int v) noexcept -> int { return static_cast<int>(std::lround(v * dpi)); };
 
-    int y = 16;
-    HWND title = CreateWindowExW(0, L"STATIC",
-                                 L"Reaper Mod Framework  ·  模块管理与状态诊断",
-                                 WS_CHILD | WS_VISIBLE,
-                                 18, y, 520, 24, hwnd, nullptr, ReaperBridge::SelfInstance(), nullptr);
-    SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(g_boldFont), TRUE);
-    y += 30;
+    EnsureFontsAndBrushes(dpi);
 
-    std::wstring verLine = L"REAPER " + ReaperBridge::Utf8ToWide(ReaperBridge::ReaperVersion()) +
-                           L"  |  配置: " + StateStore::GetConfigPath();
-    HWND sub = CreateWindowExW(0, L"STATIC", verLine.c_str(), WS_CHILD | WS_VISIBLE,
-                               18, y, 540, 20, hwnd, nullptr, ReaperBridge::SelfInstance(), nullptr);
-    SendMessageW(sub, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
-    y += 28;
+    const int clientW = sc(440);
+    const int pad = sc(16);
+    int y = sc(14);
 
-    HWND masterChk = CreateWindowExW(0, L"BUTTON", L"启用 ReaperModFramework 总开关（关闭后全部 Mod 立即静默）",
-                                     WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                     18, y, 500, 22, hwnd,
-                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCtrlMasterCheck)),
-                                     ReaperBridge::SelfInstance(), nullptr);
-    SendMessageW(masterChk, WM_SETFONT, reinterpret_cast<WPARAM>(g_boldFont), TRUE);
+    auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int cy, int w, int h, int id, bool bold) -> HWND {
+        HWND ctrl = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
+                                    x, cy, w, h, hwnd,
+                                    id ? reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)) : nullptr,
+                                    ReaperBridge::SelfInstance(), nullptr);
+        if (ctrl) {
+            SendMessageW(ctrl, WM_SETFONT, reinterpret_cast<WPARAM>(bold ? g_boldFont : g_uiFont), TRUE);
+            ApplyNativeDarkTheme(ctrl, L"DarkMode_Explorer");
+        }
+        return ctrl;
+    };
+
+    HWND masterChk = mk(L"BUTTON", L"启用 ReaperModFramework", BS_AUTOCHECKBOX | WS_TABSTOP,
+                        pad, y, clientW - pad * 2, sc(24), kCtrlMasterCheck, true);
     SendMessageW(masterChk, BM_SETCHECK, StateStore::GetBool("rmf_master_enabled", true) ? BST_CHECKED : BST_UNCHECKED, 0);
-    y += 34;
+    y += sc(32);
+
+    g_dividerY = y;
+    y += sc(12);
 
     std::vector<SettingsSection> copy;
     {
@@ -173,47 +247,52 @@ void PopulateControls(HWND hwnd) {
         copy = g_sections;
     }
 
+    const int btnW = sc(96);
+    const int statusW = sc(56);
+    const int rowH = sc(32);
+
     for (size_t i = 0; i < copy.size(); ++i) {
         const auto& sec = copy[i];
-        std::wstring chkText = ReaperBridge::Utf8ToWide(sec.title + " (" + sec.modId + ")");
-        HWND chk = CreateWindowExW(0, L"BUTTON", chkText.c_str(),
-                                   WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                   22, y, 360, 22, hwnd,
-                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCtrlModCheckBase + static_cast<int>(i))),
-                                   ReaperBridge::SelfInstance(), nullptr);
-        SendMessageW(chk, WM_SETFONT, reinterpret_cast<WPARAM>(g_boldFont), TRUE);
+        std::wstring chkText = ReaperBridge::Utf8ToWide(sec.title);
+        const int chkW = clientW - pad * 2 - btnW - statusW - sc(16);
+        HWND chk = mk(L"BUTTON", chkText.c_str(), BS_AUTOCHECKBOX | WS_TABSTOP,
+                      pad, y + sc(3), chkW, sc(22), kCtrlModCheckBase + static_cast<int>(i), false);
         SendMessageW(chk, BM_SETCHECK,
                      StateStore::GetBool(ModEnabledKey(sec.modId), true) ? BST_CHECKED : BST_UNCHECKED, 0);
 
+        const std::wstring stText = CompactStatusLabel(sec.modId);
+        mk(L"STATIC", stText.c_str(), SS_RIGHT | SS_CENTERIMAGE,
+           pad + chkW + sc(6), y + sc(3), statusW, sc(22), 0, false);
+
         if (sec.onQuickAction && !sec.quickActionLabel.empty()) {
             std::wstring btnText = ReaperBridge::Utf8ToWide(sec.quickActionLabel);
-            HWND btn = CreateWindowExW(0, L"BUTTON", btnText.c_str(),
-                                       WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                       400, y - 2, 156, 26, hwnd,
-                                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCtrlModActionBase + static_cast<int>(i))),
-                                       ReaperBridge::SelfInstance(), nullptr);
-            SendMessageW(btn, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
+            mk(L"BUTTON", btnText.c_str(), BS_PUSHBUTTON | WS_TABSTOP,
+               clientW - pad - btnW, y, btnW, sc(26), kCtrlModActionBase + static_cast<int>(i), false);
         }
-        y += 24;
-
-        std::wstring descText = ReaperBridge::Utf8ToWide(sec.description + "\n状态: " + HealthSummaryFor(sec.modId));
-        HWND desc = CreateWindowExW(0, L"STATIC", descText.c_str(),
-                                    WS_CHILD | WS_VISIBLE,
-                                    40, y, 516, 40, hwnd, nullptr, ReaperBridge::SelfInstance(), nullptr);
-        SendMessageW(desc, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
-        y += 48;
+        y += rowH;
     }
 
-    HWND closeBtn = CreateWindowExW(0, L"BUTTON", L"关闭",
-                                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                    466, y + 6, 90, 28, hwnd,
-                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCtrlBtnClose)),
-                                    ReaperBridge::SelfInstance(), nullptr);
-    SendMessageW(closeBtn, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
+    y += sc(6);
+    g_footerDividerY = y;
+    y += sc(12);
 
-    RECT rc = {0, 0, 580, y + 48};
-    AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOOLWINDOW);
-    SetWindowPos(hwnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER);
+    mk(L"BUTTON", L"关闭", BS_DEFPUSHBUTTON | WS_TABSTOP,
+       clientW - pad - sc(84), y, sc(84), sc(28), kCtrlBtnClose, false);
+
+    RECT rc = {0, 0, clientW, y + sc(42)};
+    AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, 0);
+    const int winW = rc.right - rc.left;
+    const int winH = rc.bottom - rc.top;
+
+    HWND parent = ReaperBridge::MainHwnd();
+    RECT prc = {};
+    if (parent && GetWindowRect(parent, &prc)) {
+        const int px = prc.left + (prc.right - prc.left - winW) / 2;
+        const int py = prc.top + (prc.bottom - prc.top - winH) / 2;
+        SetWindowPos(hwnd, nullptr, px, py, winW, winH, SWP_NOZORDER);
+    } else {
+        SetWindowPos(hwnd, nullptr, 0, 0, winW, winH, SWP_NOMOVE | SWP_NOZORDER);
+    }
 }
 
 } // namespace
@@ -241,34 +320,42 @@ void SettingsUi::ShowDialog() {
         return;
     }
 
+    HICON iconBig = ResolveReaperAppIcon(false);
+    HICON iconSmall = ResolveReaperAppIcon(true);
+
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = SettingsWndProc;
     wc.hInstance = ReaperBridge::SelfInstance();
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = iconBig;
+    wc.hIconSm = iconSmall;
     wc.lpszClassName = kSettingsWndClass;
     RegisterClassExW(&wc);
 
     HWND parent = ReaperBridge::MainHwnd();
-    RECT prc = {};
-    if (parent) GetWindowRect(parent, &prc);
-    const int x = parent ? (prc.left + (prc.right - prc.left - 580) / 2) : CW_USEDEFAULT;
-    const int y = parent ? (prc.top + (prc.bottom - prc.top - 420) / 2) : CW_USEDEFAULT;
-
     g_settingsHwnd = CreateWindowExW(
-        WS_EX_TOOLWINDOW,
+        0,
         kSettingsWndClass,
-        L"Reaper Mod Framework 设置",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        x, y, 580, 420,
+        L"ReaperModFramework",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, 440, 320,
         parent,
         nullptr,
         ReaperBridge::SelfInstance(),
         nullptr);
 
     if (g_settingsHwnd) {
+        if (iconBig) SendMessageW(g_settingsHwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(iconBig));
+        if (iconSmall) SendMessageW(g_settingsHwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(iconSmall));
         BOOL dark = TRUE;
         DwmSetWindowAttribute(g_settingsHwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+        COLORREF captionCol = RGB(34, 34, 36);
+        COLORREF textCol = RGB(230, 232, 236);
+        COLORREF borderCol = RGB(66, 68, 74);
+        DwmSetWindowAttribute(g_settingsHwnd, 35 /*DWMWA_CAPTION_COLOR*/, &captionCol, sizeof(captionCol));
+        DwmSetWindowAttribute(g_settingsHwnd, 36 /*DWMWA_TEXT_COLOR*/, &textCol, sizeof(textCol));
+        DwmSetWindowAttribute(g_settingsHwnd, 34 /*DWMWA_BORDER_COLOR*/, &borderCol, sizeof(borderCol));
         PopulateControls(g_settingsHwnd);
         ShowWindow(g_settingsHwnd, SW_SHOW);
         UpdateWindow(g_settingsHwnd);
@@ -280,10 +367,7 @@ void SettingsUi::CloseDialog() {
         DestroyWindow(g_settingsHwnd);
         g_settingsHwnd = nullptr;
     }
-    if (g_uiFont) { DeleteObject(g_uiFont); g_uiFont = nullptr; }
-    if (g_boldFont) { DeleteObject(g_boldFont); g_boldFont = nullptr; }
-    if (g_bgBrush) { DeleteObject(g_bgBrush); g_bgBrush = nullptr; }
-    if (g_cardBrush) { DeleteObject(g_cardBrush); g_cardBrush = nullptr; }
+    ReleaseGdiResources();
 }
 
 } // namespace rmf

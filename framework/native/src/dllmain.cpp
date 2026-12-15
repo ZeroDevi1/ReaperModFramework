@@ -69,12 +69,11 @@ REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE hI
     rmf::HookRegistry::Initialize();
     rmf::Win32DialogObserver::Start(rmf::ReaperBridge::MainThreadId());
 
-    // 框架级顶层菜单入口（打开设置与健康诊断）
     rmf::ReaperBridge::RegisterAction(
         "RMF_OPEN_SETTINGS",
-        "RMF：打开 ReaperModFramework 设置与模块健康诊断",
+        "RMF：打开设置",
         []() { rmf::SettingsUi::ShowDialog(); },
-        "⚙️  设置与模块健康诊断...",
+        "⚙️  设置...",
         "",
         0);
 

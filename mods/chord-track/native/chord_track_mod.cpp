@@ -24,7 +24,7 @@ constexpr char kChordItemDataKey[] = "P_EXT:RMF_CHORD_DATA";
 
 // 逻辑矢量画布基准（实际窗口默认 980×690，支持任意拖拽放大与最大化，矢量高清渲染）
 constexpr float kBaseW = 760.0f;
-constexpr float kBaseH = 540.0f;
+constexpr float kBaseH = 508.0f;
 constexpr double kPi = 3.14159265358979323846;
 
 enum class HitKind {
@@ -547,7 +547,7 @@ bool DetectSelectedMidiToChordTrack() {
     theory::ChordSpec detected;
     if (!theory::DetectChordFromPitches(pitches, detected)) {
         if (ShowMessageBox) {
-            ShowMessageBox("请在活动 MIDI 编辑器中选中至少 2 个组成和弦的音符。", "RMF 和弦识别", 0);
+            ShowMessageBox("请选中至少 2 个 MIDI 音符。", "识别和弦", 0);
         }
         return false;
     }
@@ -593,14 +593,14 @@ bool GenerateMidiFromChordTrackToSelectedTrack() {
     MediaTrack* chordTr = FindChordTrack(nullptr);
     if (!chordTr || !CountTrackMediaItems || !GetTrackMediaItem || !GetSelectedTrack || !CreateNewMIDIItemInProj) {
         if (ShowMessageBox) {
-            ShowMessageBox("未找到 RMF Chord Track，请先创建和弦轨并添加和弦。", "RMF 和弦生成", 0);
+            ShowMessageBox("未找到和弦轨。", "生成 MIDI", 0);
         }
         return false;
     }
     MediaTrack* dstTr = GetSelectedTrack(nullptr, 0);
     if (!dstTr || dstTr == chordTr) {
         if (ShowMessageBox) {
-            ShowMessageBox("请先选中一条目标乐器/MIDI 轨道（非和弦轨本身）。", "RMF 和弦生成", 0);
+            ShowMessageBox("请选中一条目标轨道。", "生成 MIDI", 0);
         }
         return false;
     }
@@ -800,7 +800,7 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
     g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
     g.ScaleTransform(scaleX, scaleY);
 
-    Gdiplus::SolidBrush bgBr(Gdiplus::Color(255, 42, 42, 42));
+    Gdiplus::SolidBrush bgBr(Gdiplus::Color(255, 40, 41, 44));
     g.FillRectangle(&bgBr, 0.0f, 0.0f, kBaseW, kBaseH);
 
     Gdiplus::StringFormat sfCenter;
@@ -870,38 +870,37 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
         g.DrawString(label, -1, active ? g_canvas.fontMdB.get() : g_canvas.fontMd.get(), rf, &sfCenter, &tb);
     };
 
-    // --- 顶部导航栏（Reapertips 中性炭黑工具条） ---
-    Gdiplus::SolidBrush topBarBr(Gdiplus::Color(255, 34, 34, 34));
+    // --- 顶部导航栏 ---
+    Gdiplus::SolidBrush topBarBr(Gdiplus::Color(255, 34, 34, 36));
     g.FillRectangle(&topBarBr, 0.0f, 0.0f, kBaseW, 44.0f);
-    Gdiplus::Pen divPen(Gdiplus::Color(255, 66, 66, 66), 1.0f);
+    Gdiplus::Pen divPen(Gdiplus::Color(255, 64, 66, 72), 1.0f);
     g.DrawLine(&divPen, 0.0f, 44.0f, kBaseW, 44.0f);
 
-    static constexpr const wchar_t* kTabNames[5] = {L"编辑", L"列表 (24)", L"邻近雷达", L"五度圈", L"色彩和声"};
-    float tx = 12.0f;
+    static constexpr const wchar_t* kTabNames[5] = {L"编辑", L"列表", L"邻近", L"五度圈", L"色彩"};
+    float tx = 10.0f;
     for (int t = 0; t < 5; ++t) {
-        const float tw = (t == 1 || t == 2 || t == 4) ? 72.0f : 56.0f;
+        const float tw = (t == 3) ? 60.0f : 52.0f;
         drawTab(t, tx, tw, kTabNames[t], st.activeTab == t);
         tx += tw + 4.0f;
     }
 
-    // 仿 Cubase 和弦编辑器顶栏：← / → 步进上下一个和弦块 + 自动后移/原地改切换 + 时值与快捷动作
-    drawPill(HitKind::PrevChordSlot, 0, "", 370.0f, 9.0f, 26.0f, 26.0f, L"←", false);
-    drawPill(HitKind::NextChordSlot, 0, "", 400.0f, 9.0f, 26.0f, 26.0f, L"→", false);
-    drawPill(HitKind::ToggleAutoAdvance, 0, "", 431.0f, 9.0f, 66.0f, 26.0f,
+    drawPill(HitKind::PrevChordSlot, 0, "", 350.0f, 9.0f, 26.0f, 26.0f, L"←", false);
+    drawPill(HitKind::NextChordSlot, 0, "", 380.0f, 9.0f, 26.0f, 26.0f, L"→", false);
+    drawPill(HitKind::ToggleAutoAdvance, 0, "", 410.0f, 9.0f, 66.0f, 26.0f,
              st.autoAdvanceCursor ? L"自动后移" : L"原地修改", st.autoAdvanceCursor, 0x458A63);
 
     static constexpr const wchar_t* kDurLabels[4] = {L"1/2小节", L"1小节", L"2小节", L"4小节"};
-    drawPill(HitKind::DurCycle, 0, "", 502.0f, 9.0f, 56.0f, 26.0f, kDurLabels[std::clamp(st.durIndex, 0, 3)], false);
-    drawPill(HitKind::BtnCreateTrack, 0, "", 563.0f, 9.0f, 60.0f, 26.0f, L"+和弦轨", false);
-    drawPill(HitKind::BtnDetectMidi, 0, "", 628.0f, 9.0f, 58.0f, 26.0f, L"识MIDI", false);
-    drawPill(HitKind::BtnGenMidi, 0, "", 691.0f, 9.0f, 57.0f, 26.0f, L"生MIDI", false);
+    drawPill(HitKind::DurCycle, 0, "", 480.0f, 9.0f, 58.0f, 26.0f, kDurLabels[std::clamp(st.durIndex, 0, 3)], false);
+    drawPill(HitKind::BtnCreateTrack, 0, "", 542.0f, 9.0f, 64.0f, 26.0f, L"+ 和弦轨", false);
+    drawPill(HitKind::BtnDetectMidi, 0, "", 610.0f, 9.0f, 68.0f, 26.0f, L"识别 MIDI", false);
+    drawPill(HitKind::BtnGenMidi, 0, "", 682.0f, 9.0f, 68.0f, 26.0f, L"生成 MIDI", false);
 
-    // --- 上下文信息卡（REAPER 面板炭灰底色） ---
+    // --- 上下文信息卡 ---
     {
         Gdiplus::RectF card(14.0f, 52.0f, kBaseW - 28.0f, 52.0f);
         Gdiplus::GraphicsPath cp;
-        AddRoundedRect(cp, card, 3.0f);
-        Gdiplus::SolidBrush cardBr(Gdiplus::Color(255, 50, 50, 50));
+        AddRoundedRect(cp, card, 2.0f);
+        Gdiplus::SolidBrush cardBr(Gdiplus::Color(255, 48, 50, 54));
         g.FillPath(&cardBr, &cp);
         g.DrawPath(&divPen, &cp);
 
@@ -918,12 +917,12 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
         g.DrawString(notesW.c_str(), -1, g_canvas.fontSm.get(), Gdiplus::RectF(28.0f, 82.0f, 250.0f, 18.0f), &sfLeft, &subBr);
 
         char metricBuf[128];
-        std::snprintf(metricBuf, sizeof(metricBuf), "谐和 %d  张力 %d  温度 %+d  纯五跨度 %d",
+        std::snprintf(metricBuf, sizeof(metricBuf), "谐和 %d  张力 %d  温度 %+d  五度 %d",
                       st.colorInfo.consonance, st.colorInfo.tension, st.colorInfo.temperature, st.colorInfo.fifthSpan);
         std::wstring metricW = ReaperBridge::Utf8ToWide(metricBuf);
         g.DrawString(metricW.c_str(), -1, g_canvas.fontSm.get(), Gdiplus::RectF(158.0f, 58.0f, 250.0f, 20.0f), &sfLeft, &subBr);
 
-        g.DrawString(L"推算调式（点击一键锁定钢琴卷帘）:", -1, g_canvas.fontSm.get(), Gdiplus::RectF(418.0f, 54.0f, 320.0f, 16.0f), &sfLeft, &subBr);
+        g.DrawString(L"推算调式", -1, g_canvas.fontSm.get(), Gdiplus::RectF(418.0f, 54.0f, 120.0f, 16.0f), &sfLeft, &subBr);
         float sx = 418.0f;
         for (size_t i = 0; i < st.inferredScales.size() && i < 3; ++i) {
             const auto& sc = st.inferredScales[i];
@@ -936,13 +935,13 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
     // --- 主画布区域 ---
     if (st.activeTab == 0) {
         Gdiplus::SolidBrush lblBr(Gdiplus::Color(255, 174, 186, 204));
-        g.DrawString(L"根音 (Root):", -1, g_canvas.fontMdB.get(), Gdiplus::RectF(16.0f, 118.0f, 140.0f, 20.0f), &sfLeft, &lblBr);
+        g.DrawString(L"根音", -1, g_canvas.fontMdB.get(), Gdiplus::RectF(16.0f, 118.0f, 140.0f, 20.0f), &sfLeft, &lblBr);
         for (int pc = 0; pc < 12; ++pc) {
             drawPill(HitKind::EditRoot, pc, "", 16.0f + pc * 61.0f, 142.0f, 56.0f, 28.0f,
                      ReaperBridge::Utf8ToWide(theory::MusicalNoteName(pc)), st.editRoot == pc);
         }
 
-        g.DrawString(L"和弦品质 (Quality):", -1, g_canvas.fontMdB.get(), Gdiplus::RectF(16.0f, 182.0f, 180.0f, 20.0f), &sfLeft, &lblBr);
+        g.DrawString(L"品质", -1, g_canvas.fontMdB.get(), Gdiplus::RectF(16.0f, 182.0f, 180.0f, 20.0f), &sfLeft, &lblBr);
         const auto& quals = theory::AllChordQualities();
         for (size_t i = 0; i < quals.size(); ++i) {
             const int row = static_cast<int>(i) / 6;
@@ -952,25 +951,25 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
                      16.0f + col * 122.0f, 206.0f + row * 34.0f, 115.0f, 28.0f, qLbl, st.editQualIdx == static_cast<int>(i));
         }
 
-        g.DrawString(L"转位低音 (Slash Bass):", -1, g_canvas.fontMdB.get(), Gdiplus::RectF(16.0f, 352.0f, 200.0f, 20.0f), &sfLeft, &lblBr);
+        g.DrawString(L"低音", -1, g_canvas.fontMdB.get(), Gdiplus::RectF(16.0f, 352.0f, 200.0f, 20.0f), &sfLeft, &lblBr);
         drawPill(HitKind::EditBass, -1, "", 16.0f, 376.0f, 58.0f, 26.0f, L"原位", st.editBass < 0);
         for (int pc = 0; pc < 12; ++pc) {
             drawPill(HitKind::EditBass, pc, "", 80.0f + pc * 55.5f, 376.0f, 50.0f, 26.0f,
                      L"/" + ReaperBridge::Utf8ToWide(theory::MusicalNoteName(pc)), st.editBass == pc);
         }
 
-        drawPill(HitKind::EditInsert, 0, "", 16.0f, 430.0f, 186.0f, 38.0f, L"写入当前和弦到和弦轨", true, 0x3C8B4F);
-        drawPill(HitKind::VoicingOpBtn, 0, "", 218.0f, 430.0f, 124.0f, 38.0f, L"选中MIDI 上转位", false);
-        drawPill(HitKind::VoicingOpBtn, 1, "", 350.0f, 430.0f, 124.0f, 38.0f, L"选中MIDI 下转位", false);
-        drawPill(HitKind::VoicingOpBtn, 2, "", 482.0f, 430.0f, 124.0f, 38.0f, L"Drop-2 排列", false);
-        drawPill(HitKind::VoicingOpBtn, 3, "", 614.0f, 430.0f, 130.0f, 38.0f, L"低音八度加倍", false);
+        drawPill(HitKind::EditInsert, 0, "", 16.0f, 430.0f, 186.0f, 36.0f, L"写入和弦", true, 0x3C8B4F);
+        drawPill(HitKind::VoicingOpBtn, 0, "", 218.0f, 430.0f, 124.0f, 36.0f, L"上转位", false);
+        drawPill(HitKind::VoicingOpBtn, 1, "", 350.0f, 430.0f, 124.0f, 36.0f, L"下转位", false);
+        drawPill(HitKind::VoicingOpBtn, 2, "", 482.0f, 430.0f, 124.0f, 36.0f, L"Drop-2", false);
+        drawPill(HitKind::VoicingOpBtn, 3, "", 614.0f, 430.0f, 130.0f, 36.0f, L"低音倍八度", false);
     } else if (st.activeTab == 1) {
         static constexpr const wchar_t* kListModes[4] = {L"终止式", L"共同音", L"流行爵士", L"色彩轨迹"};
         for (int m = 0; m < 4; ++m) {
             drawPill(HitKind::ListMode, m, "", 14.0f + m * 82.0f, 114.0f, 76.0f, 24.0f, kListModes[m], st.listMode == m);
         }
-        drawPill(HitKind::ComplexityToggle, 0, "", 556.0f, 114.0f, 92.0f, 24.0f, st.complexity == 0 ? L"基础和弦" : L"爵士延伸", st.complexity == 1);
-        drawPill(HitKind::MinorToggle, 0, "", 654.0f, 114.0f, 92.0f, 24.0f, st.isMinor ? L"参考:小调" : L"参考:大调", st.isMinor);
+        drawPill(HitKind::ComplexityToggle, 0, "", 612.0f, 114.0f, 64.0f, 24.0f, st.complexity == 0 ? L"基础" : L"延伸", st.complexity == 1);
+        drawPill(HitKind::MinorToggle, 0, "", 682.0f, 114.0f, 64.0f, 24.0f, st.isMinor ? L"小调" : L"大调", st.isMinor);
 
         Gdiplus::SolidBrush txtMain(Gdiplus::Color(255, 238, 242, 248));
         Gdiplus::SolidBrush txtSub(Gdiplus::Color(255, 166, 176, 192));
@@ -1009,14 +1008,10 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
             g.DrawString(rwTxt.c_str(), -1, g_canvas.fontSm.get(), Gdiplus::RectF(rx + 276.0f, ry, 82.0f, rh), &sfRight, &txtSub);
         }
     } else if (st.activeTab == 2) {
-        drawPill(HitKind::ProxModeToggle, 0, "", 14.0f, 114.0f, 98.0f, 24.0f, L"和声距离", st.proxMode == 0);
-        drawPill(HitKind::ProxModeToggle, 1, "", 118.0f, 114.0f, 98.0f, 24.0f, L"色彩极坐标", st.proxMode == 1);
-        drawPill(HitKind::ComplexityToggle, 0, "", 556.0f, 114.0f, 92.0f, 24.0f, st.complexity == 0 ? L"基础和弦" : L"爵士延伸", st.complexity == 1);
-        drawPill(HitKind::MinorToggle, 0, "", 654.0f, 114.0f, 92.0f, 24.0f, st.isMinor ? L"参考:小调" : L"参考:大调", st.isMinor);
-
-        Gdiplus::SolidBrush legTxt(Gdiplus::Color(255, 162, 174, 190));
-        g.DrawString(st.proxMode == 0 ? L"内→外：顺阶核心 / 七和弦 / 借用 / 高张离调" : L"内→外：低张→高张  |  左→右：清冷→炽暖",
-                     -1, g_canvas.fontSm.get(), Gdiplus::RectF(230.0f, 116.0f, 320.0f, 20.0f), &sfLeft, &legTxt);
+        drawPill(HitKind::ProxModeToggle, 0, "", 14.0f, 114.0f, 84.0f, 24.0f, L"和声距离", st.proxMode == 0);
+        drawPill(HitKind::ProxModeToggle, 1, "", 104.0f, 114.0f, 84.0f, 24.0f, L"色彩极坐标", st.proxMode == 1);
+        drawPill(HitKind::ComplexityToggle, 0, "", 612.0f, 114.0f, 64.0f, 24.0f, st.complexity == 0 ? L"基础" : L"延伸", st.complexity == 1);
+        drawPill(HitKind::MinorToggle, 0, "", 682.0f, 114.0f, 64.0f, 24.0f, st.isMinor ? L"小调" : L"大调", st.isMinor);
 
         const float cx = kBaseW * 0.5f;
         const float cy = 474.0f;
@@ -1085,9 +1080,9 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
         for (int v = 0; v < 4; ++v) {
             drawPill(HitKind::CofVoicing, v, "", 14.0f + v * 68.0f, 114.0f, 62.0f, 24.0f, kVoicingLabels[v], st.cofVoicing == v);
         }
-        drawPill(HitKind::CofRotate, -1, "", 302.0f, 114.0f, 62.0f, 24.0f, L"↺ 左旋", false);
-        drawPill(HitKind::CofRotate, 1, "", 370.0f, 114.0f, 62.0f, 24.0f, L"↻ 右旋", false);
-        drawPill(HitKind::MinorToggle, 0, "", 654.0f, 114.0f, 92.0f, 24.0f, st.isMinor ? L"关系小调" : L"关系大调", st.isMinor);
+        drawPill(HitKind::CofRotate, -1, "", 302.0f, 114.0f, 34.0f, 24.0f, L"↺", false);
+        drawPill(HitKind::CofRotate, 1, "", 340.0f, 114.0f, 34.0f, 24.0f, L"↻", false);
+        drawPill(HitKind::MinorToggle, 0, "", 682.0f, 114.0f, 64.0f, 24.0f, st.isMinor ? L"小调" : L"大调", st.isMinor);
 
         Gdiplus::Pen wheelDiv(Gdiplus::Color(255, 42, 42, 42), 2.0f);
         for (int i = 0; i < 12; ++i) {
@@ -1223,18 +1218,18 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
             }
         };
 
-        drawMeter(16.0f, L"静态谐和度 r", st.colorInfo.consonance, 0, 100, 0xC48C44, false);
-        drawMeter(268.0f, L"空间张力 T", st.colorInfo.tension, 0, 100,
+        drawMeter(16.0f, L"谐和", st.colorInfo.consonance, 0, 100, 0xC48C44, false);
+        drawMeter(268.0f, L"张力", st.colorInfo.tension, 0, 100,
                   st.colorInfo.tension >= 66 ? 0xEA5E5E : (st.colorInfo.tension >= 42 ? 0xE2C64A : 0x48BC64), false);
-        drawMeter(520.0f, L"色彩温度 W (冷↔暖)", st.colorInfo.temperature, -100, 100, 0xEB843A, true);
+        drawMeter(520.0f, L"温度", st.colorInfo.temperature, -100, 100, 0xEB843A, true);
 
         static constexpr const wchar_t* kColorModes[4] = {L"↗ 明朗", L"↘ 深邃", L"↑ 增张", L"↓ 释放"};
         static constexpr uint32_t kColorModeAccents[4] = {0xD48A34, 0x3E7BB8, 0xC45454, 0x3C8B4F};
         for (int m = 0; m < 4; ++m) {
             drawPill(HitKind::ColorMode, m, "", 16.0f + m * 88.0f, 156.0f, 82.0f, 26.0f, kColorModes[m], st.colorMode == m, kColorModeAccents[m]);
         }
-        drawPill(HitKind::ComplexityToggle, 0, "", 556.0f, 156.0f, 92.0f, 26.0f, st.complexity == 0 ? L"基础和弦" : L"爵士延伸", st.complexity == 1);
-        drawPill(HitKind::MinorToggle, 0, "", 654.0f, 156.0f, 92.0f, 26.0f, st.isMinor ? L"参考:小调" : L"参考:大调", st.isMinor);
+        drawPill(HitKind::ComplexityToggle, 0, "", 612.0f, 156.0f, 64.0f, 26.0f, st.complexity == 0 ? L"基础" : L"延伸", st.complexity == 1);
+        drawPill(HitKind::MinorToggle, 0, "", 682.0f, 156.0f, 64.0f, 26.0f, st.isMinor ? L"小调" : L"大调", st.isMinor);
 
         for (size_t i = 0; i < st.colorSlots.size() && i < 12; ++i) {
             const auto& slot = st.colorSlots[i];
@@ -1268,21 +1263,12 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
             g.DrawString(rwStr.c_str(), -1, g_canvas.fontSm.get(), Gdiplus::RectF(cx + 8.0f, cy + 44.0f, cw - 16.0f, 18.0f), &sfCenter, &roleTxt);
 
             char deltaBuf[48];
-            std::snprintf(deltaBuf, sizeof(deltaBuf), "Δ温 %+d   Δ张 %+d", slot.deltaTemp, slot.deltaTension);
+            std::snprintf(deltaBuf, sizeof(deltaBuf), "温 %+d   张 %+d", slot.deltaTemp, slot.deltaTension);
             std::wstring dwStr = ReaperBridge::Utf8ToWide(deltaBuf);
             Gdiplus::SolidBrush subTxt(Gdiplus::Color(255, 134, 148, 168));
             g.DrawString(dwStr.c_str(), -1, g_canvas.fontSm.get(), Gdiplus::RectF(cx + 8.0f, cy + 64.0f, cw - 16.0f, 16.0f), &sfCenter, &subTxt);
         }
     }
-
-    // --- 底部提示栏 ---
-    g.DrawLine(&divPen, 14.0f, 504.0f, kBaseW - 14.0f, 504.0f);
-    Gdiplus::SolidBrush footBr(Gdiplus::Color(255, 140, 152, 172));
-    const wchar_t* footHint = st.autoAdvanceCursor
-        ? L"左键写入和弦（已有和弦处原地替换，空白处新增）并自动后移播放线  |  点 ←/→ 或双击和弦轨块切换槽位  |  右键仅设参考"
-        : L"原地修改模式：左键直接替换当前槽位和弦且不移动播放线（适合试听比较）  |  点 ←/→ 步进  |  右键仅设参考";
-    g.DrawString(footHint,
-                 -1, g_canvas.fontSm.get(), Gdiplus::RectF(14.0f, 509.0f, kBaseW - 28.0f, 22.0f), &sfLeft, &footBr);
 
     {
         std::lock_guard<std::mutex> lock(g_ctMutex);
@@ -1484,8 +1470,30 @@ LRESULT CALLBACK ChordWorkbenchProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
         mmi->ptMinTrackSize.x = 760;
-        mmi->ptMinTrackSize.y = 540;
+        mmi->ptMinTrackSize.y = 508;
         return 0;
+    }
+    case WM_SETCURSOR: {
+        if (LOWORD(lParam) == HTCLIENT) {
+            POINT pt = {};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            const Gdiplus::PointF lpt = ClientToLogical(hwnd, pt);
+            bool interactive = false;
+            {
+                std::lock_guard<std::mutex> lock(g_ctMutex);
+                if (g_hoverZoneIdx >= 0) {
+                    interactive = true;
+                } else if (g_wb.activeTab == 3) {
+                    bool isMin = false;
+                    int sec = 0;
+                    interactive = HitTestCofWheelLogical(lpt, isMin, sec);
+                }
+            }
+            SetCursor(LoadCursorW(nullptr, interactive ? IDC_HAND : IDC_ARROW));
+            return TRUE;
+        }
+        break;
     }
     case WM_SIZE:
         if (wParam != SIZE_MINIMIZED) {
@@ -1607,7 +1615,7 @@ void EnsureWorkbenchWindowCreated(bool showNow) {
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = ChordWorkbenchProc;
     wc.hInstance = ReaperBridge::SelfInstance();
-    wc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hIcon = iconBig;
     wc.hIconSm = iconSmall;
     wc.lpszClassName = kChordWndClass;
@@ -1621,20 +1629,18 @@ void EnsureWorkbenchWindowCreated(bool showNow) {
     const int workW = mi.rcWork.right - mi.rcWork.left;
     const int workH = mi.rcWork.bottom - mi.rcWork.top;
 
-    // 默认按屏幕工作区自适应给出舒展大尺寸（至少 980×690），并记忆用户调整后的尺寸
     const int defW = std::clamp(static_cast<int>(workW * 0.56), 980, 1360);
-    const int defH = std::clamp(static_cast<int>(workH * 0.64), 690, 960);
+    const int defH = std::clamp(static_cast<int>(workH * 0.60), 650, 920);
     const int winW = StateStore::GetInt("ct_wb_w", 760, workW, defW);
-    const int winH = StateStore::GetInt("ct_wb_h", 540, workH, defH);
+    const int winH = StateStore::GetInt("ct_wb_h", 508, workH, defH);
 
     const int x = mi.rcWork.left + (workW - winW) / 2;
     const int y = mi.rcWork.top + (workH - winH) / 2;
 
-    // 先以不可见状态创建窗口，完成深色标题栏、图标与 GDI+ 字体预热，显示时 <2ms 秒开！
     g_wbHwnd = CreateWindowExW(
         0,
         kChordWndClass,
-        L"RMF 和弦助手 · 华萃康《色彩和声》工作台",
+        L"和弦工作台",
         WS_OVERLAPPEDWINDOW,
         x, y, winW, winH,
         parent,
@@ -1871,12 +1877,12 @@ BOOL WINAPI Hook_ChordTrackTcpMenu(
         const bool hasChordTr = (FindChordTrack() != nullptr);
         if (g_cmdCreateAndOpen > 0) {
             const wchar_t* label = hasChordTr
-                ? L"🎼  定位和弦轨道并打开工作台 (RMF Chord Track)"
-                : L"🎼  新建和弦轨道 (RMF Chord Track)";
+                ? L"🎼  定位和弦轨道"
+                : L"🎼  新建和弦轨道";
             InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_STRING, static_cast<UINT_PTR>(g_cmdCreateAndOpen), label);
         }
         if (g_cmdOpenWorkbench > 0) {
-            InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_STRING, static_cast<UINT_PTR>(g_cmdOpenWorkbench), L"🎹  打开和弦轨道工作台...");
+            InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_STRING, static_cast<UINT_PTR>(g_cmdOpenWorkbench), L"🎹  和弦工作台...");
         }
         if (!found40001) {
             InsertMenuW(hMenu, insertPos++, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
@@ -1957,7 +1963,7 @@ void OnObservedWindowEvent(const WindowEvent& ev) {
 class ChordTrackMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "chord-track"; }
-    const char* DisplayName() const noexcept override { return "原生和弦轨与 5 标签色彩和声助手"; }
+    const char* DisplayName() const noexcept override { return "和弦轨道"; }
     int Priority() const noexcept override { return 30; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {
@@ -1968,19 +1974,19 @@ public:
             std::lock_guard<std::mutex> lock(g_ctMutex);
             g_wb.autoAdvanceCursor = StateStore::GetBool("ct_auto_advance", true);
             theory::ParseChordSymbol("Cmaj7", g_wb.currentChord);
-            MarkAllTabsDirtyLocked(); // 启动零计算，打开工作台时按需懒计算
+            MarkAllTabsDirtyLocked();
         }
 
         auto regMain = [&](const std::string& id, const std::string& desc,
                            std::function<void()> cb, const std::string& menu) -> int {
-            const int cmdId = ReaperBridge::RegisterAction(id, desc, std::move(cb), menu, "和弦轨与色彩和声", 0);
+            const int cmdId = ReaperBridge::RegisterAction(id, desc, std::move(cb), menu, "🎼  和弦轨道", 0);
             if (cmdId > 0) ++actions;
             return cmdId;
         };
 
         auto regBoth = [&](const std::string& idMain, const std::string& idMidi,
                            const std::string& desc, std::function<void()> cb, const std::string& menu) {
-            if (ReaperBridge::RegisterAction(idMain, desc, cb, menu, "和弦轨与色彩和声", 0) > 0) {
+            if (ReaperBridge::RegisterAction(idMain, desc, cb, menu, "🎼  和弦轨道", 0) > 0) {
                 ++actions;
             }
             if (ReaperBridge::RegisterAction(idMidi, desc, cb, "", "", 32060) > 0) {
@@ -1988,40 +1994,40 @@ public:
             }
         };
 
-        g_cmdOpenWorkbench = regMain("RMF_CT_OPEN_WORKBENCH", "RMF：打开 5 标签和弦助手与色彩和声工作台",
-                []() { ShowChordWorkbench(); }, "🎹  打开 5 标签和弦助手工作台...");
+        g_cmdOpenWorkbench = regMain("RMF_CT_OPEN_WORKBENCH", "RMF：打开和弦工作台",
+                []() { ShowChordWorkbench(); }, "🎹  和弦工作台...");
 
-        g_cmdCreateAndOpen = regMain("RMF_CT_CREATE_AND_OPEN", "RMF：新建 / 定位和弦轨并打开和弦工作台",
+        g_cmdCreateAndOpen = regMain("RMF_CT_CREATE_AND_OPEN", "RMF：新建 / 定位和弦轨并打开工作台",
                 []() {
                     EnsureChordTrack(nullptr);
                     ShowChordWorkbench();
-                }, "🎼  新建和弦轨并打开工作台");
+                }, "🎼  新建和弦轨并打开");
 
-        regMain("RMF_CT_CREATE_TRACK", "RMF：创建 / 定位受管和弦轨 (RMF Chord Track)",
-                []() { EnsureChordTrack(nullptr); }, "🎯  创建 / 定位和弦轨");
+        regMain("RMF_CT_CREATE_TRACK", "RMF：新建 / 定位和弦轨",
+                []() { EnsureChordTrack(nullptr); }, "🎯  新建 / 定位和弦轨");
 
         regBoth("RMF_CT_DETECT_MIDI", "RMF_CT_MIDI_DETECT",
-                "RMF：识别选中 MIDI 音符并写入和弦轨",
-                []() { DetectSelectedMidiToChordTrack(); }, "🔍  识别选中 MIDI 音符 → 写入和弦轨");
+                "RMF：从选中 MIDI 识别和弦",
+                []() { DetectSelectedMidiToChordTrack(); }, "🔍  从选中 MIDI 识别和弦");
 
-        regMain("RMF_CT_GEN_MIDI", "RMF：从和弦轨生成和弦 MIDI 到选中轨",
-                []() { GenerateMidiFromChordTrackToSelectedTrack(); }, "🎵  从和弦轨生成和弦 MIDI 到选中轨");
+        regMain("RMF_CT_GEN_MIDI", "RMF：从和弦轨生成 MIDI",
+                []() { GenerateMidiFromChordTrackToSelectedTrack(); }, "🎵  从和弦轨生成 MIDI");
 
         regBoth("RMF_CT_INVERT_UP", "RMF_CT_MIDI_INVERT_UP",
-                "RMF：和声 - 选中和弦上转位",
-                []() { ApplyMidiVoicingOp(VoicingOp::InvertUp); }, "⬆️  和声：选中和弦上转位");
+                "RMF：和弦上转位",
+                []() { ApplyMidiVoicingOp(VoicingOp::InvertUp); }, "⬆️  上转位");
 
         regBoth("RMF_CT_INVERT_DOWN", "RMF_CT_MIDI_INVERT_DOWN",
-                "RMF：和声 - 选中和弦下转位",
-                []() { ApplyMidiVoicingOp(VoicingOp::InvertDown); }, "⬇️  和声：选中和弦下转位");
+                "RMF：和弦下转位",
+                []() { ApplyMidiVoicingOp(VoicingOp::InvertDown); }, "⬇️  下转位");
 
         regBoth("RMF_CT_DROP2", "RMF_CT_MIDI_DROP2",
-                "RMF：和声 - Drop-2 声部排列",
-                []() { ApplyMidiVoicingOp(VoicingOp::Drop2); }, "🔀  和声：Drop-2 声部排列");
+                "RMF：Drop-2 排列",
+                []() { ApplyMidiVoicingOp(VoicingOp::Drop2); }, "🔀  Drop-2");
 
         regBoth("RMF_CT_BASS_OCT", "RMF_CT_MIDI_BASS_OCT",
-                "RMF：和声 - 低音八度加倍",
-                []() { ApplyMidiVoicingOp(VoicingOp::AddBassOctave); }, "⏬  和声：低音八度加倍");
+                "RMF：低音倍八度",
+                []() { ApplyMidiVoicingOp(VoicingOp::AddBassOctave); }, "⏬  低音倍八度");
 
         scaleSyncToken_ = EventBus::Subscribe("scale_assistant.scale_changed", [](const EventPayload& ev) {
             {
@@ -2123,10 +2129,10 @@ public:
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
-            "原生和弦轨与 5 标签色彩和声助手",
-            "TCP 右键新建和弦轨 + 双击和弦块直达工作台 + 支持自动后移/原地修改；含编辑 / 24行色块列表 / 4层同心弧雷达 / 360°双环五度圈 / 华萃康《色彩和声》。",
+            "和弦轨道",
+            "",
             []() { ShowChordWorkbench(); },
-            "打开 5 标签和弦助手",
+            "打开工作台",
         });
 
         res.status = ModHealthStatus::Active;

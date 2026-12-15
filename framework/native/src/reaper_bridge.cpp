@@ -93,26 +93,39 @@ void RebuildRmfSubMenu(HMENU subMenu) {
                          return a.empty() && !b.empty();
                      });
 
-    bool firstGroup = true;
+    bool hasTopItems = false;
+    bool addedSeparator = false;
     for (const auto& grp : groupOrder) {
-        if (!firstGroup) {
+        if (grp.empty()) {
+            for (const ActionEntry* a : grouped[grp]) {
+                UINT flags = MF_STRING;
+                if (a->toggleState && a->toggleState() == 1) {
+                    flags |= MF_CHECKED;
+                }
+                std::wstring label = ReaperBridge::Utf8ToWide(a->menuLabel);
+                AppendMenuW(subMenu, flags, static_cast<UINT_PTR>(a->commandId), label.c_str());
+                hasTopItems = true;
+            }
+            continue;
+        }
+
+        if (hasTopItems && !addedSeparator) {
             AppendMenuW(subMenu, MF_SEPARATOR, 0, nullptr);
-        }
-        firstGroup = false;
-
-        if (!grp.empty()) {
-            std::wstring hdr = ReaperBridge::Utf8ToWide("— " + grp + " —");
-            AppendMenuW(subMenu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, hdr.c_str());
+            addedSeparator = true;
         }
 
+        HMENU grpMenu = CreatePopupMenu();
+        if (!grpMenu) continue;
         for (const ActionEntry* a : grouped[grp]) {
             UINT flags = MF_STRING;
             if (a->toggleState && a->toggleState() == 1) {
                 flags |= MF_CHECKED;
             }
             std::wstring label = ReaperBridge::Utf8ToWide(a->menuLabel);
-            AppendMenuW(subMenu, flags, static_cast<UINT_PTR>(a->commandId), label.c_str());
+            AppendMenuW(grpMenu, flags, static_cast<UINT_PTR>(a->commandId), label.c_str());
         }
+        std::wstring grpLabel = ReaperBridge::Utf8ToWide(grp);
+        AppendMenuW(subMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(grpMenu), grpLabel.c_str());
     }
 }
 

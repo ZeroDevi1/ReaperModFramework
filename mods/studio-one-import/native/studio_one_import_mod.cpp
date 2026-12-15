@@ -1221,7 +1221,7 @@ bool ParseStudioOneSongFile(const std::wstring& songPath, ParsedSong& out, std::
 
     zip_internal::ZipArchive zip;
     if (!zip.Open(songPath)) {
-        errOut = "无法打开 .song 归档（请确认为有效的 Studio One 工程文件）";
+        errOut = "无法打开 .song 文件。";
         return false;
     }
 
@@ -1714,13 +1714,13 @@ bool ParseDawProjectFile(const std::wstring& projPath, ParsedSong& out, std::str
 
     zip_internal::ZipArchive zip;
     if (!zip.Open(projPath)) {
-        errOut = "无法打开 .dawproject 归档（请确认为有效的 ZIP/DAWproject 工程文件）";
+        errOut = "无法打开 .dawproject 文件。";
         return false;
     }
 
     std::string projXmlStr, metaXmlStr;
     if (!zip.ExtractString("project.xml", projXmlStr)) {
-        errOut = "归档内未找到 project.xml（非标准 DAWproject 文件）";
+        errOut = "未找到 project.xml。";
         return false;
     }
     zip.ExtractString("metadata.xml", metaXmlStr);
@@ -2399,9 +2399,9 @@ bool ParseProjectFile(const std::wstring& path, ParsedSong& out, std::string& er
         if (probe.Open(path)) {
             if (probe.HasEntry("project.xml")) ok = ParseDawProjectFile(path, out, errOut);
             else if (probe.HasEntry("Song/song.xml")) ok = ParseStudioOneSongFile(path, out, errOut);
-            else errOut = "无法识别工程格式（仅支持 Studio One .song 与开放格式 .dawproject）";
+            else errOut = "不支持的工程格式。";
         } else {
-            errOut = "无法识别工程格式（仅支持 Studio One .song 与开放格式 .dawproject）";
+            errOut = "不支持的工程格式。";
         }
     }
     if (ok) {
@@ -3226,7 +3226,7 @@ ImportReport ExecuteImportIntoReaper(const ParsedSong& song, const ImportOptions
         if (!allLyrics.empty()) {
             const int lyrTrackCol = ParseS1ColorToReaperNative("FF488B8F", 72, 139, 143);
             const int lyrItemCol = ParseS1ColorToReaperNative("FF5D9BA0", 93, 155, 160);
-            MediaTrack* lyrTr = InsertNamedTrack(nextTrackIdx++, "🎤 歌词轨 (Lyrics)", lyrTrackCol, false);
+            MediaTrack* lyrTr = InsertNamedTrack(nextTrackIdx++, "歌词", lyrTrackCol, false);
             if (lyrTr) {
                 size_t i = 0;
                 while (i < allLyrics.size()) {
@@ -3555,13 +3555,13 @@ struct ImportDialogState {
     HFONT fontNorm = nullptr;
     HFONT fontBold = nullptr;
     HBRUSH brBg = nullptr;
-    HBRUSH brBox = nullptr;
+    int footerDividerY = 0;
 
     ParsedSong song;
     bool hasParsedSong = false;
 
     HWND lblHeader = nullptr;
-    HWND editSummary = nullptr;
+    HWND lvSummary = nullptr;
     HWND chkTempo = nullptr;
     HWND chkChords = nullptr;
     HWND chkOpenChordWb = nullptr;
@@ -3576,41 +3576,80 @@ struct ImportDialogState {
     HWND btnCancel = nullptr;
 } g_dlg;
 
-std::wstring BuildSummaryText(const ParsedSong& s) {
+LRESULT CALLBACK DarkImportLvHeaderProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR /*refData*/) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, DarkImportLvHeaderProc, subclassId);
+        return DefSubclassProc(hwnd, msg, wParam, lParam);
+    }
+    if (msg == WM_NOTIFY && lParam != 0) {
+        auto* hdr = reinterpret_cast<NMHDR*>(lParam);
+        if (hdr->code == NM_CUSTOMDRAW && hdr->hwndFrom == ListView_GetHeader(hwnd)) {
+            auto* cd = reinterpret_cast<NMCUSTOMDRAW*>(lParam);
+            if (cd->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (cd->dwDrawStage == CDDS_ITEMPREPAINT) {
+                SetTextColor(cd->hdc, RGB(214, 218, 226));
+                return CDRF_DODEFAULT;
+            }
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void PopulateSummaryList(HWND lv, const ParsedSong& s) {
+    if (!lv || !IsWindow(lv)) return;
+    ListView_DeleteAllItems(lv);
+
     const double initBpm = s.timeline.segs.empty() ? 120.0 : s.timeline.segs.front().bpm;
     const int initNum = s.timeSigs.empty() ? 4 : s.timeSigs.front().num;
     const int initDen = s.timeSigs.empty() ? 4 : s.timeSigs.front().den;
 
-    std::ostringstream oss;
     char bpmBuf[32] = {};
     snprintf(bpmBuf, sizeof(bpmBuf), "%.2f", initBpm);
 
-    const char* fmtStr = (s.format == ProjectFormat::DawProject) ? "DAWproject 公开格式 (.dawproject)" : "Studio One 工程 (.song)";
-    oss << "工程名称：" << s.songName << "   [" << fmtStr;
-    if (!s.sourceApp.empty()) oss << " · " << s.sourceApp;
-    oss << "]\r\n"
-        << "采样率：" << s.sampleRate << " Hz   |   初始速度：" << bpmBuf << " BPM   |   初始拍号：" << initNum << "/" << initDen << "\r\n"
-        << "变速段数：" << s.timeline.segs.size() << " 段   |   变拍段数：" << s.timeSigs.size() << " 段\r\n"
-        << "------------------------------------------------------------\r\n"
-        << "• 和弦轨道：" << s.chords.size() << " 个和弦（写入 RMF 标准和弦轨，双击直达 5 标签和弦工作台）\r\n"
-        << "• VST/CLAP 乐器：" << s.instrumentCount << " 轨音源 / " << s.presetCount << " 份音色预设";
-    if (!s.uniqueInstrumentNames.empty()) {
-        oss << "（";
-        for (size_t i = 0; i < s.uniqueInstrumentNames.size() && i < 6; ++i) {
-            if (i > 0) oss << "、";
-            oss << s.uniqueInstrumentNames[i];
-        }
-        if (s.uniqueInstrumentNames.size() > 6) oss << " 等";
-        oss << "）";
+    std::string fmtVal = (s.format == ProjectFormat::DawProject) ? "DAWproject (.dawproject)" : "Studio One (.song)";
+    if (!s.sourceApp.empty()) fmtVal += " · " + s.sourceApp;
+
+    std::string timeVal = std::to_string(s.sampleRate) + " Hz · " + bpmBuf + " BPM · " +
+                          std::to_string(initNum) + "/" + std::to_string(initDen);
+    if (s.timeline.segs.size() > 1 || s.timeSigs.size() > 1) {
+        timeVal += " · " + std::to_string(s.timeline.segs.size()) + " 变速 / " + std::to_string(s.timeSigs.size()) + " 变拍";
     }
-    oss << "\r\n"
-        << "• 标记与超标记：" << s.markers.size() << " 个标记 / "
-        << (s.arrangerSections.empty() ? (s.markers.size() >= 2 ? (s.markers.size() - 2) : 0) : s.arrangerSections.size())
-        << " 个超标记段落区间 (Regions)\r\n"
-        << "• 歌词事件：" << s.totalLyrics << " 条音节（自动合并生成独立歌词轨 + 写入 MIDI 歌词元数据）\r\n"
-        << "• MIDI 轨道：" << s.musicTrackCount << " 条（共 " << s.totalNotes << " 个音符，" << s.totalCcs << " 个延音/CC 点）\r\n"
-        << "• 音频轨道：" << s.audioTrackCount << " 条（已就绪音频文件 " << s.audioFilesFound << " 个）";
-    return Utf8ToWide(oss.str());
+
+    std::string instVal = std::to_string(s.instrumentCount) + " / " + std::to_string(s.presetCount);
+    if (!s.uniqueInstrumentNames.empty()) {
+        instVal += " (";
+        for (size_t i = 0; i < s.uniqueInstrumentNames.size() && i < 4; ++i) {
+            if (i > 0) instVal += ", ";
+            instVal += s.uniqueInstrumentNames[i];
+        }
+        if (s.uniqueInstrumentNames.size() > 4) instVal += "...";
+        instVal += ")";
+    }
+
+    const size_t rgnCnt = s.arrangerSections.empty()
+                              ? (s.markers.size() >= 2 ? (s.markers.size() - 2) : 0)
+                              : s.arrangerSections.size();
+
+    auto addRow = [&](int row, const wchar_t* k, const std::string& v) {
+        LVITEMW lvi{};
+        lvi.mask = LVIF_TEXT;
+        lvi.iItem = row;
+        lvi.pszText = const_cast<wchar_t*>(k);
+        ListView_InsertItem(lv, &lvi);
+        std::wstring wv = Utf8ToWide(v);
+        ListView_SetItemText(lv, row, 1, wv.data());
+    };
+
+    int r = 0;
+    addRow(r++, L"格式", fmtVal);
+    addRow(r++, L"速度 / 拍号", timeVal);
+    addRow(r++, L"和弦", std::to_string(s.chords.size()));
+    addRow(r++, L"乐器 / 预设", instVal);
+    addRow(r++, L"标记 / 区域", std::to_string(s.markers.size()) + " / " + std::to_string(rgnCnt));
+    addRow(r++, L"歌词", std::to_string(s.totalLyrics));
+    addRow(r++, L"MIDI 轨道", std::to_string(s.musicTrackCount) + " 轨 · " + std::to_string(s.totalNotes) + " 音符 · " + std::to_string(s.totalCcs) + " CC");
+    addRow(r++, L"音频轨道", std::to_string(s.audioTrackCount) + " 轨 · " + std::to_string(s.audioFilesFound) + " 文件");
 }
 
 void OpenProjectFilePickerAndShowDialog(int defaultFilterIdx = 1);
@@ -3618,18 +3657,13 @@ void OpenProjectFilePickerAndShowDialog(int defaultFilterIdx = 1);
 void UpdateDialogFromParsedSong() {
     if (!g_dlg.hwnd) return;
     const bool isDp = (g_dlg.song.format == ProjectFormat::DawProject);
-    const std::wstring title = isDp
-                                   ? L"导入 DAWproject 公开工程 (.dawproject)"
-                                   : L"导入 Studio One 工程 (.song)";
-    SetWindowTextW(g_dlg.hwnd, title.c_str());
+    SetWindowTextW(g_dlg.hwnd, isDp ? L"导入 DAWproject 工程" : L"导入 Studio One 工程");
     if (g_dlg.lblHeader) {
-        const std::wstring hdr = isDp
-                                     ? (L"已解析 DAWproject 工程：" + Utf8ToWide(g_dlg.song.songName) + L".dawproject")
-                                     : (L"已解析 Studio One 工程：" + Utf8ToWide(g_dlg.song.songName) + L".song");
+        const std::wstring hdr = Utf8ToWide(g_dlg.song.songName) + (isDp ? L".dawproject" : L".song");
         SetWindowTextW(g_dlg.lblHeader, hdr.c_str());
     }
-    if (g_dlg.editSummary) {
-        SetWindowTextW(g_dlg.editSummary, BuildSummaryText(g_dlg.song).c_str());
+    if (g_dlg.lvSummary) {
+        PopulateSummaryList(g_dlg.lvSummary, g_dlg.song);
     }
 }
 
@@ -3660,7 +3694,6 @@ LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                                          DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                          CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
             g_dlg.brBg = CreateSolidBrush(RGB(40, 41, 44));
-            g_dlg.brBox = CreateSolidBrush(RGB(30, 31, 34));
 
             auto mk = [&](const wchar_t* cls, const wchar_t* txt, DWORD style, int id, int x, int y, int w, int h, DWORD ex = 0, bool bold = false) -> HWND {
                 HWND c = CreateWindowExW(ex, cls, txt, WS_CHILD | WS_VISIBLE | style,
@@ -3672,41 +3705,54 @@ LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 return c;
             };
 
-            g_dlg.lblHeader = mk(L"STATIC", L"工程导入 (.song / .dawproject)", SS_LEFT | SS_ENDELLIPSIS, 2001, 16, 14, 608, 24, 0, true);
-            g_dlg.editSummary = mk(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 2002, 16, 46, 608, 198, WS_EX_CLIENTEDGE);
+            g_dlg.lblHeader = mk(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 2001, 16, 14, 488, 22, 0, true);
+            g_dlg.lvSummary = mk(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER, 2002, 16, 44, 488, 178, WS_EX_CLIENTEDGE);
+            ListView_SetExtendedListViewStyle(g_dlg.lvSummary, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+            ListView_SetBkColor(g_dlg.lvSummary, RGB(30, 31, 34));
+            ListView_SetTextBkColor(g_dlg.lvSummary, RGB(30, 31, 34));
+            ListView_SetTextColor(g_dlg.lvSummary, RGB(224, 226, 232));
+            if (HWND hdr = ListView_GetHeader(g_dlg.lvSummary)) {
+                ApplyNativeDarkTheme(hdr, L"DarkMode_ItemsView");
+            }
+            SetWindowSubclass(g_dlg.lvSummary, DarkImportLvHeaderProc, 0x524D4841u, 0);
+            {
+                LVCOLUMNW col{};
+                col.mask = LVCF_TEXT | LVCF_WIDTH;
+                col.pszText = const_cast<wchar_t*>(L"项目");
+                col.cx = sc(110);
+                ListView_InsertColumn(g_dlg.lvSummary, 0, &col);
+                col.pszText = const_cast<wchar_t*>(L"内容");
+                col.cx = sc(356);
+                ListView_InsertColumn(g_dlg.lvSummary, 1, &col);
+            }
 
-            auto mkChk = [&](const wchar_t* txt, int id, int y, bool checked) -> HWND {
-                HWND c = mk(L"BUTTON", txt, BS_AUTOCHECKBOX | WS_TABSTOP, id, 18, y, 600, 24);
+            auto mkChk = [&](const wchar_t* txt, int id, int x, int y, int w, bool checked) -> HWND {
+                HWND c = mk(L"BUTTON", txt, BS_AUTOCHECKBOX | WS_TABSTOP, id, x, y, w, 22);
                 SendMessageW(c, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
                 return c;
             };
-            g_dlg.chkTempo = mkChk(L"导入速度图与拍号变化 (Tempo / Time Signature)", 2101, 256, true);
-            g_dlg.chkChords = mkChk(L"导入和弦轨道 → 绑定 RMF 原生和弦轨（含色彩和声与双击工作台）", 2102, 284, true);
-            g_dlg.chkOpenChordWb = mkChk(L"导入和弦轨后自动打开 RMF 5 标签和弦工作台 (Chord Workbench)", 2108, 312, true);
-            g_dlg.chkMarkers = mkChk(L"导入标记轨与超标记编排区间 (Markers + Arranger Regions)", 2103, 340, true);
-            g_dlg.chkLyrics = mkChk(L"导入歌词轨道（独立歌词轨短句 + MIDI 歌词元数据）", 2104, 368, true);
-            g_dlg.chkMidi = mkChk(L"导入 MIDI 轨道、延音踏板/CC 包络与文件夹层级", 2105, 396, true);
-            g_dlg.chkInstruments = mkChk(L"加载 VST / VST3 / CLAP 乐器插件并还原 .vstpreset 音色预设", 2109, 424, true);
-            g_dlg.chkAudio = mkChk(L"导入音频轨道（自动匹配本地或解包内嵌音频素材）", 2106, 452, true);
-            g_dlg.chkClearOld = mkChk(L"导入前清空当前工程既有标记、区域、变速点与旧和弦块", 2107, 484, false);
+            g_dlg.chkTempo       = mkChk(L"速度与拍号", 2101, 18, 234, 228, true);
+            g_dlg.chkMidi        = mkChk(L"MIDI 轨道与 CC", 2105, 266, 234, 236, true);
+            g_dlg.chkChords      = mkChk(L"和弦轨道", 2102, 18, 260, 228, true);
+            g_dlg.chkInstruments = mkChk(L"乐器插件与预设", 2109, 266, 260, 236, true);
+            g_dlg.chkMarkers     = mkChk(L"标记与区域", 2103, 18, 286, 228, true);
+            g_dlg.chkAudio       = mkChk(L"音频轨道", 2106, 266, 286, 236, true);
+            g_dlg.chkLyrics      = mkChk(L"歌词轨道", 2104, 18, 312, 228, true);
+            g_dlg.chkOpenChordWb = mkChk(L"打开和弦工作台", 2108, 266, 312, 236, true);
+            g_dlg.chkClearOld    = mkChk(L"导入前清空现有标记与和弦", 2107, 18, 344, 480, false);
 
-            g_dlg.btnPickOther = mk(L"BUTTON", L"重新选择工程文件...", BS_PUSHBUTTON | WS_TABSTOP, 2201, 16, 524, 178, 32);
-            g_dlg.btnImport = mk(L"BUTTON", L"开始导入到当前工程", BS_DEFPUSHBUTTON | WS_TABSTOP, 2202, 358, 524, 168, 32, 0, true);
-            g_dlg.btnCancel = mk(L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 2203, 534, 524, 90, 32);
+            g_dlg.footerDividerY = sc(376);
+            g_dlg.btnPickOther = mk(L"BUTTON", L"选择文件...", BS_PUSHBUTTON | WS_TABSTOP, 2201, 16, 388, 104, 28);
+            g_dlg.btnImport = mk(L"BUTTON", L"导入", BS_DEFPUSHBUTTON | WS_TABSTOP, 2202, 326, 388, 88, 28, 0, true);
+            g_dlg.btnCancel = mk(L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 2203, 422, 388, 82, 28);
             return 0;
         }
         case WM_CTLCOLORSTATIC:
         case WM_CTLCOLORBTN: {
             HDC dc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(dc, RGB(226, 228, 234));
+            SetTextColor(dc, RGB(224, 226, 232));
             SetBkColor(dc, RGB(40, 41, 44));
             return reinterpret_cast<LRESULT>(g_dlg.brBg);
-        }
-        case WM_CTLCOLOREDIT: {
-            HDC dc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(dc, RGB(224, 228, 236));
-            SetBkColor(dc, RGB(30, 31, 34));
-            return reinterpret_cast<LRESULT>(g_dlg.brBox);
         }
         case WM_ERASEBKGND: {
             HDC dc = reinterpret_cast<HDC>(wParam);
@@ -3714,6 +3760,23 @@ LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             GetClientRect(hwnd, &rc);
             FillRect(dc, &rc, g_dlg.brBg);
             return 1;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(dc, &rc, g_dlg.brBg);
+            if (g_dlg.footerDividerY > 0) {
+                HPEN pen = CreatePen(PS_SOLID, 1, RGB(60, 62, 68));
+                HGDIOBJ oldPen = SelectObject(dc, pen);
+                MoveToEx(dc, 14, g_dlg.footerDividerY, nullptr);
+                LineTo(dc, rc.right - 14, g_dlg.footerDividerY);
+                SelectObject(dc, oldPen);
+                DeleteObject(pen);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
         }
         case WM_COMMAND: {
             const int id = LOWORD(wParam);
@@ -3736,29 +3799,13 @@ LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 ShowWindow(hwnd, SW_HIDE);
                 const ImportReport rep = ExecuteImportIntoReaper(g_dlg.song, opt);
 
-                if (ShowMessageBox) {
-                    const char* fmtName = (g_dlg.song.format == ProjectFormat::DawProject) ? "DAWproject" : "Studio One";
+                if (ShowMessageBox && !rep.missingPlugins.empty()) {
                     std::ostringstream oss;
-                    oss << "已成功导入 " << fmtName << " 工程：" << g_dlg.song.songName << "\n\n"
-                        << "• 速度/拍号节点：" << rep.tempoMarkers << "\n"
-                        << "• 和弦轨和弦：" << rep.chords << "（已绑定 RMF Chord Track，双击和弦块即可打开和弦工作台）\n"
-                        << "• VST/CLAP 乐器：" << rep.instrumentsLoaded << " 个已加载 / " << rep.presetsRestored << " 份音色预设已还原";
-                    if (rep.midiRoutedTracks > 0) {
-                        oss << "（另有 " << rep.midiRoutedTracks << " 条多通道轨已自动 MIDI Send 路由至共享音源）";
+                    oss << "未找到以下插件：\n";
+                    for (size_t i = 0; i < rep.missingPlugins.size() && i < 12; ++i) {
+                        oss << "  - " << rep.missingPlugins[i] << "\n";
                     }
-                    oss << "\n"
-                        << "• 标记 / 超标记区间：" << rep.markers << " 个标记 / " << rep.regions << " 个区间\n"
-                        << "• 歌词短句 / MIDI 歌词：" << rep.lyricPhrases << " 句 / " << rep.midiLyrics << " 条\n"
-                        << "• MIDI 轨 / 音符 / CC：" << rep.midiTracks << " 轨 / " << rep.totalNotes << " 音符 / " << rep.totalCcs << " CC\n"
-                        << "• 音频轨：" << rep.audioTracks << " 轨";
-                    if (!rep.missingPlugins.empty()) {
-                        oss << "\n\n[提示] 以下乐器在本机 REAPER 中未找到（可能为宿主内置音源或未安装）：\n";
-                        for (size_t i = 0; i < rep.missingPlugins.size() && i < 10; ++i) {
-                            oss << "  - " << rep.missingPlugins[i] << "\n";
-                        }
-                    }
-                    const std::string dlgTitle = std::string(fmtName) + " 工程导入完成";
-                    ShowMessageBox(oss.str().c_str(), dlgTitle.c_str(), 0);
+                    ShowMessageBox(oss.str().c_str(), "导入完成", 0);
                 }
                 return 0;
             }
@@ -3775,7 +3822,6 @@ LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             if (g_dlg.fontNorm) { DeleteObject(g_dlg.fontNorm); g_dlg.fontNorm = nullptr; }
             if (g_dlg.fontBold) { DeleteObject(g_dlg.fontBold); g_dlg.fontBold = nullptr; }
             if (g_dlg.brBg) { DeleteObject(g_dlg.brBg); g_dlg.brBg = nullptr; }
-            if (g_dlg.brBox) { DeleteObject(g_dlg.brBox); g_dlg.brBox = nullptr; }
             g_dlg.hwnd = nullptr;
             return 0;
     }
@@ -3809,10 +3855,12 @@ void ShowImportDialogForSong(const std::wstring& songPath) {
         }
         HWND owner = GetMainHwnd ? GetMainHwnd() : nullptr;
         const double dpi = GetWindowDpiScale(owner);
-        const int w = static_cast<int>(std::lround(654.0 * dpi));
-        const int h = static_cast<int>(std::lround(612.0 * dpi));
+        RECT rc{0, 0, static_cast<LONG>(std::lround(520.0 * dpi)), static_cast<LONG>(std::lround(430.0 * dpi))};
+        AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, 0);
+        const int w = rc.right - rc.left;
+        const int h = rc.bottom - rc.top;
         g_dlg.hwnd = CreateWindowExW(
-            0, L"RMF_StudioOneImportDlg", L"导入工程 (.song / .dawproject)",
+            0, L"RMF_StudioOneImportDlg", L"导入工程",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, w, h,
             owner, nullptr, hi, nullptr);
@@ -3823,8 +3871,10 @@ void ShowImportDialogForSong(const std::wstring& songPath) {
             DwmSetWindowAttribute(g_dlg.hwnd, 20, &dark, sizeof(dark));
             COLORREF cap = RGB(34, 34, 36);
             COLORREF txt = RGB(230, 232, 236);
+            COLORREF border = RGB(66, 68, 74);
             DwmSetWindowAttribute(g_dlg.hwnd, 35, &cap, sizeof(cap));
             DwmSetWindowAttribute(g_dlg.hwnd, 36, &txt, sizeof(txt));
+            DwmSetWindowAttribute(g_dlg.hwnd, 34, &border, sizeof(border));
         }
     }
 
@@ -3842,11 +3892,9 @@ void OpenProjectFilePickerAndShowDialog(int defaultFilterIdx) {
     ofn.hwndOwner = (g_dlg.hwnd && IsWindowVisible(g_dlg.hwnd)) ? g_dlg.hwnd : (GetMainHwnd ? GetMainHwnd() : nullptr);
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuf));
-    ofn.lpstrFilter = L"支持的工程 (*.song; *.dawproject)\0*.song;*.dawproject;*.dawprojects\0Studio One 工程 (*.song)\0*.song\0DAWproject 公开工程 (*.dawproject)\0*.dawproject;*.dawprojects\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFilter = L"工程文件 (*.song; *.dawproject)\0*.song;*.dawproject;*.dawprojects\0Studio One (*.song)\0*.song\0DAWproject (*.dawproject)\0*.dawproject;*.dawprojects\0所有文件 (*.*)\0*.*\0";
     ofn.nFilterIndex = static_cast<DWORD>(std::clamp(defaultFilterIdx, 1, 4));
-    ofn.lpstrTitle = (defaultFilterIdx == 3)
-                         ? L"选择要导入的 DAWproject 公开工程 (.dawproject)"
-                         : L"选择要导入的 Studio One / DAWproject 工程 (.song / .dawproject)";
+    ofn.lpstrTitle = (defaultFilterIdx == 3) ? L"导入 DAWproject 工程" : L"导入工程";
     std::error_code ec;
     const wchar_t* defaultDir = L"D:\\Projects\\Studio One Projects";
     if (std::filesystem::exists(defaultDir, ec)) {
@@ -3863,7 +3911,7 @@ void OpenProjectFilePickerAndShowDialog(int defaultFilterIdx) {
 class StudioOneImportMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "studio-one-import"; }
-    const char* DisplayName() const noexcept override { return "工程导入 (.song / .dawproject)"; }
+    const char* DisplayName() const noexcept override { return "工程导入"; }
     int Priority() const noexcept override { return 32; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {
@@ -3872,28 +3920,27 @@ public:
 
         if (ReaperBridge::RegisterAction(
                 "RMF_S1_IMPORT_SONG",
-                "RMF：导入 Studio One / DAWproject 工程 (.song / .dawproject) — 含 VST 乐器/和弦工作台/歌词/MIDI/音频",
+                "RMF：导入 Studio One / DAWproject 工程",
                 []() { OpenProjectFilePickerAndShowDialog(1); },
-                "📂  导入 Studio One / DAWproject 工程 (.song / .dawproject)...",
-                "工程导入 (.song / .dawproject)",
+                "📂  导入 Studio One / DAWproject...",
+                "📂  工程导入",
                 0) > 0) {
             ++actions;
         }
 
         if (ReaperBridge::RegisterAction(
                 "RMF_DAWPROJECT_IMPORT",
-                "RMF：导入 DAWproject 公开工程 (.dawproject) — 含 VST/CLAP 乐器与预设/MIDI/音频/标记",
+                "RMF：导入 DAWproject 工程",
                 []() { OpenProjectFilePickerAndShowDialog(3); },
-                "🌐  导入 DAWproject 公开工程 (.dawproject)...",
-                "工程导入 (.song / .dawproject)",
+                "🌐  导入 DAWproject...",
+                "📂  工程导入",
                 0) > 0) {
             ++actions;
         }
 
-        // 支持通过工程 ExtState 传入路径直接打开预览或导入（兼容 .song 与 .dawproject）
         if (ReaperBridge::RegisterAction(
                 "RMF_S1_IMPORT_FROM_EXTSTATE",
-                "RMF：导入 ExtState 指定的 .song / .dawproject 工程",
+                "RMF：从 ExtState 导入工程",
                 []() {
                     if (!GetProjExtState) return;
                     char buf[2048] = {};
@@ -3910,10 +3957,10 @@ public:
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
-            "工程导入 (.song / .dawproject)",
-            "原生零依赖解析 Studio One .song 与开放格式 .dawproject 工程：自动加载 VST/VST3/CLAP 乐器与 .vstpreset 音色预设、绑定 RMF 原生和弦轨并联动 5 标签和弦工作台、导入速度/拍号变化、标记与超标记区间、歌词轨、MIDI 音符/延音踏板/CC 包络、文件夹层级与音频轨道。",
+            "工程导入",
+            "",
             []() { OpenProjectFilePickerAndShowDialog(1); },
-            "选择 .song / .dawproject 导入...",
+            "导入...",
         });
 
         res.status = ModHealthStatus::Active;

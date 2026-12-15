@@ -158,18 +158,18 @@ int ClassifyHarmonicTier(const std::string& chordText, int refRoot, bool refMino
 
 const std::vector<ScaleDef>& AllScales() {
     static const std::vector<ScaleDef> kScales = {
-        {"major", "Major", "大调 (Major)", 0x0AB5},
-        {"minor", "Natural Minor", "自然小调 (Aeolian)", 0x05AD},
+        {"major", "Major", "大调", 0x0AB5},
+        {"minor", "Natural Minor", "自然小调", 0x05AD},
         {"harmonic_minor", "Harmonic Minor", "和声小调", 0x09AD},
         {"melodic_minor", "Melodic Minor", "旋律小调", 0x0AAD},
-        {"dorian", "Dorian", "多利亚 (Dorian)", 0x06AD},
-        {"phrygian", "Phrygian", "弗里吉亚 (Phrygian)", 0x05AB},
-        {"lydian", "Lydian", "利底亚 (Lydian)", 0x0AD5},
-        {"mixolydian", "Mixolydian", "混合利底亚 (Mixolydian)", 0x06B5},
-        {"locrian", "Locrian", "洛克里亚 (Locrian)", 0x056B},
+        {"dorian", "Dorian", "多利亚", 0x06AD},
+        {"phrygian", "Phrygian", "弗里吉亚", 0x05AB},
+        {"lydian", "Lydian", "利底亚", 0x0AD5},
+        {"mixolydian", "Mixolydian", "混合利底亚", 0x06B5},
+        {"locrian", "Locrian", "洛克里亚", 0x056B},
         {"pentatonic_major", "Major Pentatonic", "大调五声", 0x0295},
         {"pentatonic_minor", "Minor Pentatonic", "小调五声", 0x04A9},
-        {"blues", "Blues", "布鲁斯 (Blues)", 0x04E9},
+        {"blues", "Blues", "布鲁斯", 0x04E9},
         {"whole_tone", "Whole Tone", "全音阶", 0x0555},
         {"diminished_wh", "Diminished (W-H)", "减音阶 (全-半)", 0x0B6D},
         {"diminished_hw", "Diminished (H-W)", "减音阶 (半-全)", 0x06DB},
@@ -811,8 +811,8 @@ std::vector<ProgressionSlot> BuildProgressionListSlots(
                 if (tr.commonCount < 2) continue;
                 ProgressionSlot s;
                 s.chord = nm;
-                s.formula = "共同音 " + std::to_string(tr.commonCount) + " 个 (" + MaskToNoteList(tr.commonMask, useF) + ")";
-                s.role = "声部步距 " + std::to_string(tr.voiceLeading) + " · " + tr.to.moodZh;
+                s.formula = std::to_string(tr.commonCount) + " 共同音 · " + MaskToNoteList(tr.commonMask, useF);
+                s.role = "步距 " + std::to_string(tr.voiceLeading) + " · " + tr.to.moodZh;
                 s.tier = tr.to.colorTier;
                 s.score = tr.commonCount * 24.0 - tr.voiceLeading * 6.0 - tr.fifthJump * 3.0;
                 candList.push_back(std::move(s));
@@ -825,110 +825,108 @@ std::vector<ProgressionSlot> BuildProgressionListSlots(
     }
 
     if (listMode == 2) {
-        // 流行 / 爵士常用和声进行（24 槽）
         if (!refMinor) {
-            push(C(0, jazz ? "maj7" : ""), "I  主和弦锚定", "稳定主功能");
-            push(C(7, jazz ? "7" : ""), "V → I  正格属解决", "强属解决");
-            push(C(5, jazz ? "maj7" : ""), "IV  温暖下属展开", "下属推进");
-            push(C(9, jazz ? "m7" : "m"), "vi  流行 1-5-6-4 抒情桥", "关系小主");
-            push(C(2, jazz ? "m7" : "m"), "ii → V → I  经典二五一", "爵士前置");
-            push(C(4, jazz ? "m7" : "m"), "iii  柔和过渡中音", "主功能替代");
-            push(C(7, jazz ? "9" : "sus4"), "Vsus4 / V9  悬留蓄力", "属延留");
-            push(C(0, "add9"), "Iadd9  通透现代流行主音", "现代色彩");
-            push(C(5, "m"), "iv  同主音小下属借用", "伤感色彩");
-            push(F(10, jazz ? "9" : ""), "bVII  摇滚/流行下属属音", "混合利底亚");
-            push(F(8, jazz ? "maj7" : ""), "bVI  史诗电影感平行借用", "平行小调");
-            push(C(4, "7"), "V7/vi  强推进入 vi 级", "副属和弦");
-            push(C(9, "7"), "V7/ii  推向 ii-V-I 链条", "副属和弦");
-            push(C(2, "7"), "V7/V  重属提亮色彩", "重属和弦");
-            push(C(0, "7"), "V7/IV  蓝调/福音推向 IV", "副属下属");
-            push(C(5, "maj7#11"), "IVmaj7#11  空灵利底亚悬浮", "爵士色彩");
-            push(C(2, "m9"), "ii9  R&B/Neo-Soul 丝滑二步", "现代爵士");
-            push(C(7, "13"), "V13  饱满高叠属十三", "现代爵士");
-            push(C(11, "m7b5"), "viiø7  半减导音过渡", "导七和弦");
-            push(F(1, "7"), "bII7  三全音替代属七", "三全音替代");
-            push(C(3, "dim7"), "#iio7  经过减七半音上行", "半音经过");
-            push(C(6, "dim7"), "#ivo7  经过减七推向 V", "半音经过");
-            push(C(7, "7b9"), "V7b9  强烈戏剧属张力", "高张变化属");
-            push(C(7, "7#5"), "V7#5  增属扩张解决", "增属和弦");
+            push(C(0, jazz ? "maj7" : ""), "I", "主功能");
+            push(C(7, jazz ? "7" : ""), "V → I", "属解决");
+            push(C(5, jazz ? "maj7" : ""), "IV", "下属");
+            push(C(9, jazz ? "m7" : "m"), "vi", "关系小主");
+            push(C(2, jazz ? "m7" : "m"), "ii → V → I", "二五一");
+            push(C(4, jazz ? "m7" : "m"), "iii", "中音");
+            push(C(7, jazz ? "9" : "sus4"), "Vsus4 / V9", "属延留");
+            push(C(0, "add9"), "Iadd9", "加九主和弦");
+            push(C(5, "m"), "iv", "小下属借用");
+            push(F(10, jazz ? "9" : ""), "bVII", "混合利底亚");
+            push(F(8, jazz ? "maj7" : ""), "bVI", "平行小调");
+            push(C(4, "7"), "V7/vi", "副属");
+            push(C(9, "7"), "V7/ii", "副属");
+            push(C(2, "7"), "V7/V", "重属");
+            push(C(0, "7"), "V7/IV", "副属");
+            push(C(5, "maj7#11"), "IVmaj7#11", "利底亚");
+            push(C(2, "m9"), "ii9", "九和弦");
+            push(C(7, "13"), "V13", "十三属");
+            push(C(11, "m7b5"), "viiø7", "导七");
+            push(F(1, "7"), "bII7", "三全音替代");
+            push(C(3, "dim7"), "#iio7", "半音经过");
+            push(C(6, "dim7"), "#ivo7", "半音经过");
+            push(C(7, "7b9"), "V7b9", "变化属");
+            push(C(7, "7#5"), "V7#5", "增属");
         } else {
-            push(C(0, jazz ? "m7" : "m"), "i  小调主和弦", "稳定小主");
-            push(C(5, jazz ? "m7" : "m"), "iv  深邃小下属", "小调下属");
-            push(C(7, jazz ? "7" : ""), "V(7)  和声小调强属解决", "强属解决");
-            push(C(8, jazz ? "maj7" : ""), "bVI  大调色彩展开", "抒情对比");
-            push(C(10, jazz ? "9" : ""), "bVII  自然小调推进", "史诗推进");
-            push(C(3, jazz ? "maj7" : ""), "bIII  关系大调明亮转折", "关系大主");
-            push(C(2, "m7b5"), "iiø7 → V7 → i  小调二五一", "小调前置");
-            push(C(7, "7b9"), "V7b9 → i  极强小调属张力", "高张解决");
-            push(C(5, jazz ? "9" : ""), "IV  多利亚明朗借用", "Dorian 借用");
-            push(C(7, "m7"), "v7  柔和自然小属", "柔和过渡");
-            push(C(0, "m9"), "i9  氛围小调主音", "现代小主");
-            push(C(0, "m6"), "im6  电影黑色悬疑色彩", "旋律小调");
-            push(F(1, jazz ? "maj7" : ""), "bII  拿波里弗里吉亚色彩", "拿波里和弦");
-            push(C(11, "dim7"), "viio7  和声小调导减七", "导减七");
-            push(C(0, "7"), "V7/iv  副属推入 iv", "副属和弦");
-            push(C(10, "7"), "V7/bIII  副属推入关系大调", "副属和弦");
-            push(C(3, "7"), "V7/bVI  副属推入 bVI", "副属和弦");
-            push(C(2, "7"), "V7/V  重属推入属和弦", "重属和弦");
-            push(C(0, ""), "I  皮卡第大三终止", "皮卡第明亮");
-            push(C(7, "7sus4"), "V7sus4  悬留属准备", "属延留");
-            push(C(7, "7#5"), "V7#5  增属扩张解决", "变化属");
-            push(F(1, "7"), "bII7  三全音替代解决到 i", "三全音替代");
-            push(C(9, "m7b5"), "viø7  多利亚半减过渡", "旋律小调");
-            push(C(5, "m9"), "iv9  细腻 R&B 小下属", "现代爵士");
+            push(C(0, jazz ? "m7" : "m"), "i", "小主");
+            push(C(5, jazz ? "m7" : "m"), "iv", "小下属");
+            push(C(7, jazz ? "7" : ""), "V(7)", "属解决");
+            push(C(8, jazz ? "maj7" : ""), "bVI", "下中音");
+            push(C(10, jazz ? "9" : ""), "bVII", "自然导音");
+            push(C(3, jazz ? "maj7" : ""), "bIII", "关系大主");
+            push(C(2, "m7b5"), "iiø7 → V7 → i", "小调二五一");
+            push(C(7, "7b9"), "V7b9 → i", "变化属");
+            push(C(5, jazz ? "9" : ""), "IV", "多利亚");
+            push(C(7, "m7"), "v7", "自然小属");
+            push(C(0, "m9"), "i9", "小九主");
+            push(C(0, "m6"), "im6", "旋律小调");
+            push(F(1, jazz ? "maj7" : ""), "bII", "拿波里");
+            push(C(11, "dim7"), "viio7", "导减七");
+            push(C(0, "7"), "V7/iv", "副属");
+            push(C(10, "7"), "V7/bIII", "副属");
+            push(C(3, "7"), "V7/bVI", "副属");
+            push(C(2, "7"), "V7/V", "重属");
+            push(C(0, ""), "I", "皮卡第");
+            push(C(7, "7sus4"), "V7sus4", "属延留");
+            push(C(7, "7#5"), "V7#5", "增属");
+            push(F(1, "7"), "bII7", "三全音替代");
+            push(C(9, "m7b5"), "viø7", "旋律小调");
+            push(C(5, "m9"), "iv9", "小九下属");
         }
     } else {
-        // 终止式 / 经典和声进行列表（24 槽，对齐 Cubase 风格终止反推）
         if (!refMinor) {
-            push(C(7, jazz ? "7" : ""), "V → I  正格全终止", "完全终止");
-            push(C(2, jazz ? "m7" : "m"), "ii → V → I  前置下属", "全终止链");
-            push(C(5, jazz ? "maj7" : ""), "IV → I  变格宗教终止", "变格终止");
-            push(C(9, jazz ? "m7" : "m"), "V → vi  经典阻碍终止", "阻碍终止");
-            push(C(0, jazz ? "maj7" : ""), "I  回归主和弦", "主和弦");
-            push(C(4, jazz ? "m7" : "m"), "iii → vi  下行五度链", "模进链");
-            push(C(7, "sus4"), "Vsus4 → V  延留半终止", "半终止");
-            push(C(5, "m"), "iv → I  小变格抒情终止", "小变格");
-            push(F(10, ""), "bVII → I  后门/摇滚终止", "后门终止");
-            push(F(10, "7"), "bVII7 → I  爵士后门终止", "爵士后门");
-            push(F(8, "maj7"), "bVI → bVII → I  马里奥终止", "史诗终止");
-            push(C(2, "7"), "II7 → V  重属半终止", "重属准备");
-            push(C(11, "m7b5"), "viiø7 → I  导音解决", "导音终止");
-            push(C(0, "", 4), "I/3  第一转位平滑低音", "转位连接");
-            push(C(7, "", 11), "V/7  导音低音上行至 I", "转位解决");
-            push(C(5, "", 9), "IV/6  低音下行过渡", "低音线条");
-            push(C(4, "7"), "III7 → vi  副属阻碍准备", "副属进行");
-            push(C(9, "7"), "VI7 → ii  属链循环起点", "五度链");
-            push(F(1, "7"), "bII7 → I  半音下行替代终止", "三全音解决");
-            push(C(7, "13"), "V13 → Imaj9  饱满爵士解决", "爵士终止");
-            push(C(2, "m7b5"), "iiø7 → V7b9 → I  借用二五一", "小调借用");
-            push(C(7, "7b9"), "V7b9 → I  戏剧高张解决", "高张终止");
-            push(C(6, "dim7"), "#ivo7 → V  半音逼近属音", "半音逼近");
-            push(C(0, "6"), "I6  温暖爵士结束和弦", "稳定落脚");
+            push(C(7, jazz ? "7" : ""), "V → I", "完全终止");
+            push(C(2, jazz ? "m7" : "m"), "ii → V → I", "全终止链");
+            push(C(5, jazz ? "maj7" : ""), "IV → I", "变格终止");
+            push(C(9, jazz ? "m7" : "m"), "V → vi", "阻碍终止");
+            push(C(0, jazz ? "maj7" : ""), "I", "主和弦");
+            push(C(4, jazz ? "m7" : "m"), "iii → vi", "下行五度");
+            push(C(7, "sus4"), "Vsus4 → V", "半终止");
+            push(C(5, "m"), "iv → I", "小变格");
+            push(F(10, ""), "bVII → I", "后门终止");
+            push(F(10, "7"), "bVII7 → I", "爵士后门");
+            push(F(8, "maj7"), "bVI → bVII → I", "平小终止");
+            push(C(2, "7"), "II7 → V", "重属半终止");
+            push(C(11, "m7b5"), "viiø7 → I", "导音终止");
+            push(C(0, "", 4), "I/3", "第一转位");
+            push(C(7, "", 11), "V/7", "导音低音");
+            push(C(5, "", 9), "IV/6", "转位连接");
+            push(C(4, "7"), "III7 → vi", "副属进行");
+            push(C(9, "7"), "VI7 → ii", "五度链");
+            push(F(1, "7"), "bII7 → I", "三全音解决");
+            push(C(7, "13"), "V13 → Imaj9", "爵士终止");
+            push(C(2, "m7b5"), "iiø7 → V7b9 → I", "借用二五一");
+            push(C(7, "7b9"), "V7b9 → I", "变化属终止");
+            push(C(6, "dim7"), "#ivo7 → V", "半音逼近");
+            push(C(0, "6"), "I6", "六和弦");
         } else {
-            push(C(7, "7"), "V7 → i  和声小调全终止", "完全终止");
-            push(C(2, "m7b5"), "iiø7 → V7 → i  小调二五一", "全终止链");
-            push(C(5, jazz ? "m7" : "m"), "iv → i  小调变格终止", "变格终止");
-            push(C(8, jazz ? "maj7" : ""), "V7 → bVI  小调阻碍终止", "阻碍终止");
-            push(C(0, jazz ? "m7" : "m"), "i  小调主和弦", "主和弦");
-            push(C(10, ""), "bVII → i  自然小调终止", "自然终止");
-            push(C(3, jazz ? "maj7" : ""), "bIII  转向关系大调", "调性转换");
-            push(F(1, "maj7"), "bII → V7 → i  拿波里终止", "拿波里");
-            push(C(7, "7b9"), "V7b9 → i  高张属解决", "高张终止");
-            push(C(11, "dim7"), "viio7 → i  导减七解决", "导音解决");
-            push(C(7, "m"), "v → i  柔和自然小属", "柔和终止");
-            push(C(5, ""), "IV → i  多利亚大下属终止", "多利亚");
-            push(C(0, ""), "I  皮卡第大三终止", "明亮结束");
-            push(C(0, "m", 3), "i/b3  第一转位连接", "转位连接");
-            push(C(5, "m", 8), "iv/b6  低音半音下行至 V", "弗里吉亚半终止");
-            push(C(7, "7sus4"), "V7sus4 → V7  属悬留", "半终止");
-            push(C(2, "7"), "II7 → V7  重属半终止", "重属准备");
-            push(C(10, "7"), "bVII7 → bIII  进入关系大调", "副属进行");
-            push(F(1, "7"), "bII7 → i  三全音替代解决", "三全音解决");
-            push(C(7, "7#5"), "V7#5 → i  增属解决", "增属终止");
-            push(C(0, "m9"), "im9  现代抒情落脚", "现代小主");
-            push(C(0, "m6"), "im6  悬疑爵士落脚", "爵士小主");
-            push(C(9, "m7b5"), "viø7  旋律小调色彩", "旋律小调");
-            push(C(3, "aug"), "bIII+  和声小调增三张力", "增三色彩");
+            push(C(7, "7"), "V7 → i", "完全终止");
+            push(C(2, "m7b5"), "iiø7 → V7 → i", "小调二五一");
+            push(C(5, jazz ? "m7" : "m"), "iv → i", "变格终止");
+            push(C(8, jazz ? "maj7" : ""), "V7 → bVI", "阻碍终止");
+            push(C(0, jazz ? "m7" : "m"), "i", "小主");
+            push(C(10, ""), "bVII → i", "自然终止");
+            push(C(3, jazz ? "maj7" : ""), "bIII", "关系大调");
+            push(F(1, "maj7"), "bII → V7 → i", "拿波里");
+            push(C(7, "7b9"), "V7b9 → i", "变化属终止");
+            push(C(11, "dim7"), "viio7 → i", "导减七");
+            push(C(7, "m"), "v → i", "自然小属");
+            push(C(5, ""), "IV → i", "多利亚");
+            push(C(0, ""), "I", "皮卡第");
+            push(C(0, "m", 3), "i/b3", "第一转位");
+            push(C(5, "m", 8), "iv/b6", "弗里吉亚");
+            push(C(7, "7sus4"), "V7sus4 → V7", "半终止");
+            push(C(2, "7"), "II7 → V7", "重属半终止");
+            push(C(10, "7"), "bVII7 → bIII", "副属进行");
+            push(F(1, "7"), "bII7 → i", "三全音解决");
+            push(C(7, "7#5"), "V7#5 → i", "增属终止");
+            push(C(0, "m9"), "im9", "小九主");
+            push(C(0, "m6"), "im6", "小六主");
+            push(C(9, "m7b5"), "viø7", "旋律小调");
+            push(C(3, "aug"), "bIII+", "增三和弦");
         }
     }
 

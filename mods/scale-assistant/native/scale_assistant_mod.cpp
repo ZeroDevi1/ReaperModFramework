@@ -1099,9 +1099,9 @@ void ShowQuickScalePickerMenu() {
 
     const auto* curSc = theory::FindScaleById(eff.scaleId);
     const std::wstring header = ReaperBridge::Utf8ToWide(
-        std::string("当前调性：") + theory::PitchClassName(eff.root) + " " +
+        std::string(theory::PitchClassName(eff.root)) + " " +
         (curSc ? curSc->nameZh : eff.scaleId) +
-        (eff.fromChord ? ("（跟随和弦 " + eff.chordLabel + "）") : "（独立锁定）"));
+        (eff.fromChord && !eff.chordLabel.empty() ? (" · " + eff.chordLabel) : ""));
     AppendMenuW(rootMenu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, header.c_str());
     AppendMenuW(rootMenu, MF_SEPARATOR, 0, nullptr);
 
@@ -1116,24 +1116,24 @@ void ShowQuickScalePickerMenu() {
                     static_cast<UINT_PTR>(200 + i), lbl.c_str());
     }
 
-    const wchar_t* degNames[4] = {L"关闭标注", L"数字音级 (1 - 7)", L"罗马音级 (I - VII)", L"首调唱名 (Do - Ti)"};
+    const wchar_t* degNames[4] = {L"关闭", L"1 - 7", L"I - VII", L"Do - Ti"};
     for (int d = 0; d < 4; ++d) {
         AppendMenuW(degSub, MF_STRING | (static_cast<int>(st.degreeStyle) == d ? MF_CHECKED : 0),
                     static_cast<UINT_PTR>(300 + d), degNames[d]);
     }
 
-    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(pcSub), L"🎵  选择主音 (Root)");
-    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(scaleSub), L"🎼  选择音阶 / 调式 (Scale)");
-    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(degSub), L"🔢  琴键音级标注样式");
+    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(pcSub), L"🎵  主音");
+    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(scaleSub), L"🎼  音阶");
+    AppendMenuW(rootMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(degSub), L"🔢  音级标注");
     AppendMenuW(rootMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(rootMenu, MF_STRING | (st.mode == ScaleFollowMode::FollowChordTrack ? MF_CHECKED : 0),
-                401, L"🔄  自动跟随和弦轨 (Follow Chord Track)");
+                401, L"🔄  跟随和弦轨");
     AppendMenuW(rootMenu, MF_STRING | (st.enabled ? MF_CHECKED : 0),
-                402, L"🎹  启用钢琴卷帘音阶引导");
+                402, L"🎹  音阶引导");
     AppendMenuW(rootMenu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(rootMenu, MF_STRING, 403, L"🧲  将选中音符吸附到当前音阶");
-    AppendMenuW(rootMenu, MF_STRING, 404, L"🎯  选中所有调外音符");
-    AppendMenuW(rootMenu, MF_STRING, 405, L"🎹  打开 5 标签和弦与色彩和声工作台...");
+    AppendMenuW(rootMenu, MF_STRING, 403, L"🧲  吸附选中音符");
+    AppendMenuW(rootMenu, MF_STRING, 404, L"🎯  选中调外音符");
+    AppendMenuW(rootMenu, MF_STRING, 405, L"🎹  和弦工作台...");
 
     POINT pt = {};
     GetCursorPos(&pt);
@@ -1243,7 +1243,7 @@ public:
                                 std::function<void()> cb,
                                 const std::string& menuLabel,
                                 std::function<int()> toggle = nullptr) {
-            if (ReaperBridge::RegisterAction(idMain, desc, cb, menuLabel, "钢琴卷帘音阶助理", 0, toggle) > 0) {
+            if (ReaperBridge::RegisterAction(idMain, desc, cb, menuLabel, "🎹  音阶助理", 0, toggle) > 0) {
                 ++actions;
             }
             if (ReaperBridge::RegisterAction(idMidi, desc, cb, "", "", 32060, toggle) > 0) {
@@ -1254,13 +1254,13 @@ public:
         registerBoth(
             "RMF_SA_TOGGLE",
             "RMF_SA_MIDI_TOGGLE",
-            "RMF：音阶助理 - 开关钢琴卷帘音阶引导",
+            "RMF：音阶助理 - 启用音阶引导",
             []() {
                 const bool next = !StateStore::GetBool("mod_scale_assistant_enabled", true);
                 StateStore::SetBool("mod_scale_assistant_enabled", next, true);
                 StateStore::NotifyListeners();
             },
-            "🎹  启用钢琴卷帘音阶引导",
+            "🎹  音阶引导",
             []() -> int {
                 return LoadPackedRenderState().enabled ? 1 : 0;
             });
@@ -1268,13 +1268,13 @@ public:
         registerBoth(
             "RMF_SA_TOGGLE_FREE_INPUT",
             "RMF_SA_MIDI_TOGGLE_FREE_INPUT",
-            "RMF：音阶助理 - 仅视觉引导（允许自由输入调外音）",
+            "RMF：音阶助理 - 自由输入调外音",
             []() {
                 const bool next = !StateStore::GetBool("sa_free_input_mode", true);
                 StateStore::SetBool("sa_free_input_mode", next, true);
                 StateStore::NotifyListeners();
             },
-            "✏️  仅视觉引导（允许自由输入调外音）",
+            "✏️  自由输入调外音",
             []() -> int {
                 return LoadPackedRenderState().freeInputMode ? 1 : 0;
             });
@@ -1282,14 +1282,14 @@ public:
         registerBoth(
             "RMF_SA_PICK_SCALE",
             "RMF_SA_MIDI_PICK_SCALE",
-            "RMF：音阶助理 - 弹出快速调性 / 音阶选择器",
+            "RMF：音阶助理 - 选择调性",
             []() { ShowQuickScalePickerMenu(); },
-            "🎼  选择主音与音阶调性...");
+            "🎼  选择调性...");
 
         registerBoth(
             "RMF_SA_CYCLE_MODE",
             "RMF_SA_MIDI_CYCLE_MODE",
-            "RMF：音阶助理 - 切换 独立锁定 / 跟随和弦轨",
+            "RMF：音阶助理 - 跟随和弦轨",
             []() {
                 {
                     std::lock_guard<std::mutex> lock(g_saMutex);
@@ -1301,12 +1301,16 @@ public:
                 SaveProjectScaleState();
                 RepaintAllMidiEditors();
             },
-            "🔄  切换 独立锁定 / 跟随和弦轨");
+            "🔄  跟随和弦轨",
+            []() -> int {
+                std::lock_guard<std::mutex> lock(g_saMutex);
+                return g_saState.mode == ScaleFollowMode::FollowChordTrack ? 1 : 0;
+            });
 
         registerBoth(
             "RMF_SA_CYCLE_DEGREE",
             "RMF_SA_MIDI_CYCLE_DEGREE",
-            "RMF：音阶助理 - 切换琴键音级标注（1-7 / I-VII / 唱名 / 关闭）",
+            "RMF：音阶助理 - 切换音级标注",
             []() {
                 {
                     std::lock_guard<std::mutex> lock(g_saMutex);
@@ -1317,21 +1321,21 @@ public:
                 SaveProjectScaleState();
                 RepaintAllMidiEditors();
             },
-            "🔢  切换琴键音级标注样式");
+            "🔢  切换音级标注");
 
         registerBoth(
             "RMF_SA_SNAP_SELECTED",
             "RMF_SA_MIDI_SNAP_SELECTED",
-            "RMF：音阶助理 - 将选中 MIDI 音符吸附到当前音阶",
+            "RMF：音阶助理 - 吸附选中音符",
             []() { SnapSelectedNotesToCurrentScale(); },
-            "🧲  将选中音符吸附到当前音阶");
+            "🧲  吸附选中音符");
 
         registerBoth(
             "RMF_SA_SELECT_OUT",
             "RMF_SA_MIDI_SELECT_OUT",
-            "RMF：音阶助理 - 选中所有调外 MIDI 音符",
+            "RMF：音阶助理 - 选中调外音符",
             []() { SelectOutOfScaleNotes(); },
-            "🎯  选中所有调外音符");
+            "🎯  选中调外音符");
 
         chordEventToken_ = EventBus::Subscribe("chord_track.active_chord_changed", [](const EventPayload& ev) {
             bool changed = false;
@@ -1381,9 +1385,9 @@ public:
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
             "钢琴卷帘音阶助理",
-            "原生 LICE 离屏底层渲染（位于 MIDI 音符下方，零闪屏、零卡顿、绝不越界到力度栏），保持 Key Snap=Off 自由输入并支持琴键级数标注。",
+            "",
             []() { ShowQuickScalePickerMenu(); },
-            "选择当前调性与音阶...",
+            "选择调性...",
         });
 
         res.status = g_hooksUnavailable.load(std::memory_order_acquire)
