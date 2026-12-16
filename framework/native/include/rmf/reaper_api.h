@@ -75,6 +75,7 @@
 #define REAPERAPI_WANT_MIDI_CountEvts
 #define REAPERAPI_WANT_MIDI_DeleteCC
 #define REAPERAPI_WANT_MIDI_DeleteTextSysexEvt
+#define REAPERAPI_WANT_MIDI_DisableSort
 #define REAPERAPI_WANT_MIDI_GetCC
 #define REAPERAPI_WANT_MIDI_GetNote
 #define REAPERAPI_WANT_MIDI_GetPPQPosFromProjTime
@@ -92,6 +93,7 @@
 #define REAPERAPI_WANT_MIDIEditor_GetTake
 #define REAPERAPI_WANT_MIDIEditor_OnCommand
 #define REAPERAPI_WANT_PCM_Source_CreateFromFile
+#define REAPERAPI_WANT_PreventUIRefresh
 #define REAPERAPI_WANT_ScaleFromEnvelopeMode
 #define REAPERAPI_WANT_ScaleToEnvelopeMode
 #define REAPERAPI_WANT_SetEditCurPos2

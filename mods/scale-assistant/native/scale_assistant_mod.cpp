@@ -189,12 +189,13 @@ constexpr int kCmdActiveItemOnlyNoteNames = 40956; // Options: Display note name
 
 void RepaintAllMidiEditors();
 
-HWND FindAnyOpenMidiEditor() noexcept {
+HWND FindAnyOpenMidiEditor(bool allowEnumWindows = true) noexcept {
     if (MIDIEditor_GetActive) {
         if (HWND active = MIDIEditor_GetActive(); active && IsWindow(active)) {
             return active;
         }
     }
+    if (!allowEnumWindows) return nullptr;
     HWND found = nullptr;
     EnumWindows(
         [](HWND hwnd, LPARAM lp) -> BOOL {
@@ -223,9 +224,9 @@ bool IsMultiTrackNoteNamesEffective() noexcept {
     return g_saState.multiTrackNoteNames;
 }
 
-bool ApplyMultiTrackNoteNamesPreference(bool wantAllTracks, bool force) {
+bool ApplyMultiTrackNoteNamesPreference(bool wantAllTracks, bool force, bool allowEnumWindows = true) {
     if (!GetToggleCommandStateEx || !MIDIEditor_OnCommand) return false;
-    HWND ed = FindAnyOpenMidiEditor();
+    HWND ed = FindAnyOpenMidiEditor(allowEnumWindows);
     if (!ed) return false;
 
     const int activeOnly = GetToggleCommandStateEx(kMidiSectionId, kCmdActiveItemOnlyNoteNames);
@@ -1317,7 +1318,7 @@ void OnLightweightTimerTick() {
             wantAll = g_saState.enabled && g_saState.multiTrackNoteNames;
         }
         if (wantAll) {
-            if (ApplyMultiTrackNoteNamesPreference(true, false)) {
+            if (ApplyMultiTrackNoteNamesPreference(true, false, false)) {
                 g_multiTrackNoteNamesBootSynced = true;
             }
         } else {
