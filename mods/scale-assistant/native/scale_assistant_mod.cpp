@@ -1222,7 +1222,7 @@ void ShowQuickScalePickerMenu() {
     AppendMenuW(rootMenu, MF_STRING | (st.enabled ? MF_CHECKED : 0),
                 402, L"🎹  音阶引导");
     AppendMenuW(rootMenu, MF_STRING | (IsMultiTrackNoteNamesEffective() ? MF_CHECKED : 0),
-                406, L"🏷️  多轨显示全部音符名");
+                406, L"🏷️  多轨显示音符名");
     AppendMenuW(rootMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(rootMenu, MF_STRING, 403, L"🧲  吸附选中音符");
     AppendMenuW(rootMenu, MF_STRING, 404, L"🎯  选中调外音符");
@@ -1399,7 +1399,7 @@ public:
         registerBoth(
             "RMF_SA_MULTITRACK_NOTE_NAMES",
             "RMF_SA_MIDI_MULTITRACK_NOTE_NAMES",
-            "RMF：音阶助理 - 多轨显示全部音符名",
+            "RMF：音阶助理 - 多轨显示音符名",
             []() {
                 const bool next = !IsMultiTrackNoteNamesEffective();
                 StateStore::SetBool("sa_multitrack_note_names", next, true);
@@ -1410,7 +1410,7 @@ public:
                 g_multiTrackNoteNamesBootSynced = true;
                 ApplyMultiTrackNoteNamesPreference(next, true);
             },
-            "🏷️  多轨显示全部音符名",
+            "🏷️  多轨显示音符名",
             []() -> int {
                 return IsMultiTrackNoteNamesEffective() ? 1 : 0;
             });

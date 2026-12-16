@@ -293,7 +293,7 @@ ScoreImportReport ExecuteImportScoreIntoReaper(const ScoreDocument& doc, const S
             }
         } uiGuard;
 
-        ScopedUndoBlock undo("RMF：导入乐谱 (.mscz / MusicXML) 到原生乐谱");
+        ScopedUndoBlock undo("RMF：导入乐谱");
         const int tpq = (std::max)(1, doc.ticksPerQuarter);
 
         // 1. 速度与拍号变化
@@ -700,7 +700,6 @@ void PopulateDialogFromScore(const ScoreDocument& doc) {
     addRow(r++, L"声部 / 音符", std::to_string(doc.parts.size()) + " 声部 (" + partNames + ") · " + std::to_string(totalNotes) + " 音符");
     addRow(r++, L"和弦 / 标记", std::to_string(doc.chordSymbols.size()) + " 个和弦 · " + std::to_string(doc.markers.size()) + " 个段落标记");
     addRow(r++, L"歌词 / 踏板", std::to_string(totalLyrics) + " 个歌词音节 · " + std::to_string(doc.pedalIntervals.size()) + " 段延音踏板");
-    addRow(r++, L"展示引擎", "REAPER 原生乐谱视图 (Musical Notation) · 零额外性能开销");
 }
 
 void LoadAndShowScoreDialog(const std::wstring& path);
@@ -730,8 +729,8 @@ LRESULT CALLBACK ScoreImportDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return c;
             };
 
-            g_dlg.lblHeader = mk(L"STATIC", L"导入乐谱 (支持拖放 .mscz / .musicxml / .mxl)", SS_LEFT | SS_ENDELLIPSIS, 3001, 16, 14, 508, 22, 0, true);
-            g_dlg.lvSummary = mk(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER, 3002, 16, 42, 508, 134, WS_EX_CLIENTEDGE);
+            g_dlg.lblHeader = mk(L"STATIC", L"导入乐谱", SS_LEFT | SS_ENDELLIPSIS, 3001, 16, 14, 508, 22, 0, true);
+            g_dlg.lvSummary = mk(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER, 3002, 16, 42, 508, 118, WS_EX_CLIENTEDGE);
             ListView_SetExtendedListViewStyle(g_dlg.lvSummary, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
             ListView_SetBkColor(g_dlg.lvSummary, RGB(30, 31, 34));
             ListView_SetTextBkColor(g_dlg.lvSummary, RGB(30, 31, 34));
@@ -755,22 +754,22 @@ LRESULT CALLBACK ScoreImportDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return c;
             };
 
-            g_dlg.chkTempo        = mkChk(L"速度与拍号变化", 3101, 18, 188, 236, true);
-            g_dlg.chkMidiNotation = mkChk(L"各声部 MIDI + 原生乐谱记号", 3102, 268, 188, 256, true);
-            g_dlg.chkChords       = mkChk(L"创建 RMF 原生和弦轨", 3103, 18, 214, 236, true);
-            g_dlg.chkPedal        = mkChk(L"写入延音踏板 (CC64 / Ped.)", 3104, 268, 214, 256, true);
-            g_dlg.chkMarkers      = mkChk(L"段落标记 (Rehearsal / System)", 3105, 18, 240, 236, true);
-            g_dlg.chkLyrics       = mkChk(L"生成独立歌词轨", 3106, 268, 240, 256, true);
-            g_dlg.chkOpenNotation = mkChk(L"导入后直接打开原生乐谱视图", 3107, 18, 266, 236, true);
-            g_dlg.chkAutoPlay     = mkChk(L"打开后立即同步播放", 3108, 268, 266, 256, false);
-            g_dlg.chkScale        = mkChk(L"同步锁定音阶助理调性", 3109, 18, 292, 236, true);
-            g_dlg.chkChordWb      = mkChk(L"打开和弦工作台", 3110, 268, 292, 256, false);
-            g_dlg.chkClearOld     = mkChk(L"导入前清空现有标记、速度与和弦", 3111, 18, 322, 496, false);
+            g_dlg.chkTempo        = mkChk(L"速度与拍号", 3101, 18, 174, 236, true);
+            g_dlg.chkMidiNotation = mkChk(L"MIDI 与乐谱记号", 3102, 268, 174, 256, true);
+            g_dlg.chkChords       = mkChk(L"和弦轨道", 3103, 18, 200, 236, true);
+            g_dlg.chkPedal        = mkChk(L"延音踏板 (CC64)", 3104, 268, 200, 256, true);
+            g_dlg.chkMarkers      = mkChk(L"段落标记", 3105, 18, 226, 236, true);
+            g_dlg.chkLyrics       = mkChk(L"歌词轨道", 3106, 268, 226, 256, true);
+            g_dlg.chkOpenNotation = mkChk(L"打开乐谱视图", 3107, 18, 252, 236, true);
+            g_dlg.chkAutoPlay     = mkChk(L"导入后自动播放", 3108, 268, 252, 256, false);
+            g_dlg.chkScale        = mkChk(L"同步音阶调性", 3109, 18, 278, 236, true);
+            g_dlg.chkChordWb      = mkChk(L"打开和弦工作台", 3110, 268, 278, 256, false);
+            g_dlg.chkClearOld     = mkChk(L"导入前清空现有标记、速度与和弦", 3111, 18, 308, 496, false);
 
-            g_dlg.footerY = sc(354);
-            mk(L"BUTTON", L"选择其他乐谱...", BS_PUSHBUTTON | WS_TABSTOP, 3201, 16, 366, 122, 28);
-            mk(L"BUTTON", L"导入并打开原生乐谱", BS_DEFPUSHBUTTON | WS_TABSTOP, 3202, 278, 366, 152, 28, 0, true);
-            mk(L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 3203, 438, 366, 86, 28);
+            g_dlg.footerY = sc(340);
+            mk(L"BUTTON", L"选择文件...", BS_PUSHBUTTON | WS_TABSTOP, 3201, 16, 352, 104, 28);
+            mk(L"BUTTON", L"导入", BS_DEFPUSHBUTTON | WS_TABSTOP, 3202, 342, 352, 88, 28, 0, true);
+            mk(L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 3203, 438, 352, 86, 28);
 
             DragAcceptFiles(hwnd, TRUE);
             return 0;
@@ -882,10 +881,10 @@ void LoadAndShowScoreDialog(const std::wstring& path) {
         }
         HWND owner = ReaperBridge::MainHwnd();
         const double dpi = GetDpiScale(owner);
-        RECT rc{0, 0, static_cast<LONG>(std::lround(540.0 * dpi)), static_cast<LONG>(std::lround(408.0 * dpi))};
+        RECT rc{0, 0, static_cast<LONG>(std::lround(540.0 * dpi)), static_cast<LONG>(std::lround(394.0 * dpi))};
         AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, 0);
         g_dlg.hwnd = CreateWindowExW(
-            0, L"RMF_ScoreNativeImportDlg", L"导入乐谱到 REAPER 原生乐谱",
+            0, L"RMF_ScoreNativeImportDlg", L"导入乐谱",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
             owner, nullptr, hi, nullptr);
@@ -912,7 +911,7 @@ void OpenScorePickerAndShowDialog() {
         L"MusicXML (*.musicxml; *.xml; *.mxl)\0*.musicxml;*.xml;*.mxl\0"
         L"所有文件 (*.*)\0*.*\0";
     ofn.nFilterIndex = 1;
-    ofn.lpstrTitle = L"选择乐谱文件 (MuseScore / MusicXML)";
+    ofn.lpstrTitle = L"导入乐谱";
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return;
     LoadAndShowScoreDialog(buf);
@@ -924,7 +923,7 @@ void OpenScorePickerAndShowDialog() {
 class ScoreSyncMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "score-sync"; }
-    const char* DisplayName() const noexcept override { return "乐谱导入与原生乐谱同步"; }
+    const char* DisplayName() const noexcept override { return "乐谱导入"; }
     int Priority() const noexcept override { return 34; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {
@@ -936,7 +935,7 @@ public:
                            const std::string& desc,
                            std::function<void()> cb,
                            const std::string& menuLabel) {
-            if (ReaperBridge::RegisterAction(idMain, desc, cb, menuLabel, "🎼  乐谱导入与原生乐谱", 0) > 0) {
+            if (ReaperBridge::RegisterAction(idMain, desc, cb, menuLabel, "🎼  乐谱导入", 0) > 0) {
                 ++actions;
             }
             if (ReaperBridge::RegisterAction(idMidi, desc, cb, "", "", 32060) > 0) {
@@ -947,21 +946,21 @@ public:
         regBoth(
             "RMF_SCORE_IMPORT_NATIVE",
             "RMF_SCORE_MIDI_IMPORT_NATIVE",
-            "RMF：导入 MuseScore / MusicXML 到原生乐谱...",
+            "RMF：导入 MuseScore / MusicXML 乐谱",
             []() { OpenScorePickerAndShowDialog(); },
-            "📂  导入 MuseScore / MusicXML 到原生乐谱...");
+            "📂  导入 MuseScore / MusicXML...");
 
         regBoth(
             "RMF_SCORE_OPEN_NATIVE_NOTATION",
             "RMF_SCORE_MIDI_OPEN_NATIVE_NOTATION",
-            "RMF：在 REAPER 原生乐谱视图中打开",
+            "RMF：打开乐谱视图",
             []() { OpenItemsInNativeNotationView({}, false, false); },
-            "🎼  打开 REAPER 原生乐谱视图");
+            "🎼  打开乐谱视图");
 
         regBoth(
             "RMF_SCORE_NATIVE_PLAY_TOGGLE",
             "RMF_SCORE_MIDI_NATIVE_PLAY_TOGGLE",
-            "RMF：原生乐谱同步播放 / 暂停",
+            "RMF：乐谱播放 / 暂停",
             []() {
                 if (MIDIEditor_GetActive && MIDIEditor_OnCommand) {
                     if (HWND ed = MIDIEditor_GetActive(); ed && IsWindow(ed)) {
@@ -970,14 +969,14 @@ public:
                 }
                 if (Main_OnCommandEx) Main_OnCommandEx(kMainCmdPlayStop, 0, nullptr);
             },
-            "▶  原生乐谱同步播放 / 暂停");
+            "▶  乐谱播放 / 暂停");
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
-            "乐谱导入与原生乐谱同步",
+            "乐谱导入",
             "",
             []() { OpenScorePickerAndShowDialog(); },
-            "导入乐谱...",
+            "导入...",
         });
 
         res.status = ModHealthStatus::Active;

@@ -1,10 +1,10 @@
 {
   "id": "score-sync",
-  "displayName": "乐谱导入与原生乐谱同步 (MuseScore / MusicXML)",
+  "displayName": "乐谱导入",
   "version": "2.0.0",
   "priority": 34,
   "enabled": true,
-  "description": "零外部依赖解析 MuseScore (.mscz/.mscx) 与 MusicXML (.musicxml/.xml/.mxl)，无损写入 REAPER 原生乐谱记号（大谱表/谱号/调号/精准左右手分谱/力度/指法/倚音/歌词/延音踏板）、速度拍号、段落标记与 RMF 和弦轨，并直接在 REAPER 原生乐谱视图 (Musical Notation) 中高性能展示与同步播放。",
+  "description": "导入 MuseScore (.mscz/.mscx) 与 MusicXML (.musicxml/.xml/.mxl) 乐谱，写入 REAPER 乐谱记号、速度拍号、标记、歌词与和弦轨，并在乐谱视图中同步播放。",
   "native": {
     "sources": [
       "native/score_parsers.cpp",
