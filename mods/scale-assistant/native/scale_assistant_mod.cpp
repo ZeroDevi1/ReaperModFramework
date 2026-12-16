@@ -93,7 +93,8 @@ struct ScaleRuntimeState {
     bool shadeOutOfScaleRows = true;
     bool highlightTonic = true;
     bool highlightChordTones = true;
-    bool freeInputMode = true; // 开启时即使勾选底部「吸附到调式」也允许自由输入调外音（仅变色不强锁）
+    bool freeInputMode = true;       // 开启时即使勾选底部「吸附到调式」也允许自由输入调外音（仅变色不强锁）
+    bool multiTrackNoteNames = true; // 开启时自动关闭 REAPER「仅活动片段显示音符名」(40956)，多轨视图所有轨道均显示音符名称
 };
 
 struct PackedRenderState {
@@ -181,6 +182,87 @@ std::array<EditorTrackEntry, kEditorRingSize> g_editorTrack = {};
 size_t g_editorTrackNext = 0;
 ReaProject* g_lastProject = nullptr;
 ULONGLONG g_lastTickMs = 0;
+bool g_multiTrackNoteNamesBootSynced = false;
+
+constexpr int kMidiSectionId = 32060;
+constexpr int kCmdActiveItemOnlyNoteNames = 40956; // Options: Display note names and velocity only on the active media item
+
+void RepaintAllMidiEditors();
+
+HWND FindAnyOpenMidiEditor() noexcept {
+    if (MIDIEditor_GetActive) {
+        if (HWND active = MIDIEditor_GetActive(); active && IsWindow(active)) {
+            return active;
+        }
+    }
+    HWND found = nullptr;
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid != GetCurrentProcessId()) return TRUE;
+            const std::wstring cls = ReaperBridge::GetWindowClassWStr(hwnd);
+            if (_wcsicmp(cls.c_str(), L"REAPERmidieditorwnd") == 0) {
+                *reinterpret_cast<HWND*>(lp) = hwnd;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+
+bool IsMultiTrackNoteNamesEffective() noexcept {
+    if (GetToggleCommandStateEx) {
+        const int activeOnly = GetToggleCommandStateEx(kMidiSectionId, kCmdActiveItemOnlyNoteNames);
+        if (activeOnly == 0 || activeOnly == 1) {
+            return activeOnly == 0;
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_saMutex);
+    return g_saState.multiTrackNoteNames;
+}
+
+bool ApplyMultiTrackNoteNamesPreference(bool wantAllTracks, bool force) {
+    if (!GetToggleCommandStateEx || !MIDIEditor_OnCommand) return false;
+    HWND ed = FindAnyOpenMidiEditor();
+    if (!ed) return false;
+
+    const int activeOnly = GetToggleCommandStateEx(kMidiSectionId, kCmdActiveItemOnlyNoteNames);
+    if (activeOnly != 0 && activeOnly != 1) return false;
+
+    const bool currentlyAllTracks = (activeOnly == 0);
+    if (currentlyAllTracks != wantAllTracks) {
+        if (!force && !wantAllTracks) return true;
+        if (MIDIEditor_OnCommand(ed, kCmdActiveItemOnlyNoteNames)) {
+            RepaintAllMidiEditors();
+            Diagnostics::LogFormat(
+                "[ScaleAssistant] 多轨音符名称显示已切换为: %s (MIDI cmd 40956)",
+                wantAllTracks ? "全部可见/可编辑轨道" : "仅活动轨道");
+        }
+    }
+    return true;
+}
+
+std::vector<MediaItem_Take*> CollectEditableMidiTakes(HWND ed) {
+    std::vector<MediaItem_Take*> takes;
+    if (!ed) return takes;
+    if (MIDIEditor_EnumTakes) {
+        for (int idx = 0; idx < 256; ++idx) {
+            MediaItem_Take* tk = MIDIEditor_EnumTakes(ed, idx, true);
+            if (!tk) break;
+            if (std::find(takes.begin(), takes.end(), tk) == takes.end()) {
+                takes.push_back(tk);
+            }
+        }
+    }
+    if (takes.empty() && MIDIEditor_GetTake) {
+        if (MediaItem_Take* tk = MIDIEditor_GetTake(ed)) {
+            takes.push_back(tk);
+        }
+    }
+    return takes;
+}
 
 struct EffectiveScale {
     int root = 0;
@@ -272,8 +354,6 @@ bool LookupEditorNoteBounds(void* editor, int& outTopY, int& outBottomY) noexcep
     }
     return false;
 }
-
-void RepaintAllMidiEditors();
 
 // 自动感应 REAPER MIDI 编辑器底部原生「吸附到调式」的主音与调式变更：
 // 无论用户在底部下拉框改了 F 大调/小调/任意 .ReaScale，还是在 RMF 工作台/菜单里切换，均以最近一次操作为准即时生效
@@ -1011,65 +1091,75 @@ bool TryInstallNativeHooks() {
 // MIDI 音符吸附 / 筛选 + 快捷调性弹出菜单（全简体中文）
 // ============================================================================
 void SnapSelectedNotesToCurrentScale() {
-    if (!MIDIEditor_GetActive || !MIDIEditor_GetTake || !MIDI_CountEvts || !MIDI_GetNote || !MIDI_SetNote) return;
+    if (!MIDIEditor_GetActive || !MIDI_CountEvts || !MIDI_GetNote || !MIDI_SetNote) return;
     HWND ed = MIDIEditor_GetActive();
     if (!ed) return;
-    MediaItem_Take* take = MIDIEditor_GetTake(ed);
-    if (!take) return;
+    const auto takes = CollectEditableMidiTakes(ed);
+    if (takes.empty()) return;
 
     const PackedRenderState eff = LoadPackedRenderState();
 
-    int noteCount = 0, ccCount = 0, textCount = 0;
-    MIDI_CountEvts(take, &noteCount, &ccCount, &textCount);
-    if (noteCount <= 0) return;
-
     ScopedUndoBlock undo("RMF：将选中 MIDI 音符吸附到当前音阶");
-    bool changed = false;
+    bool anyChanged = false;
     const bool noSort = true;
-    for (int i = 0; i < noteCount; ++i) {
-        bool selected = false, muted = false;
-        double s = 0.0, e = 0.0;
-        int ch = 0, pitch = 0, vel = 0;
-        if (MIDI_GetNote(take, i, &selected, &muted, &s, &e, &ch, &pitch, &vel) && selected) {
-            const int snapped = theory::NearestScalePitch(pitch, eff.root, eff.scaleMask);
-            if (snapped != pitch) {
-                MIDI_SetNote(take, i, &selected, &muted, &s, &e, &ch, &snapped, &vel, &noSort);
-                changed = true;
+    for (MediaItem_Take* take : takes) {
+        int noteCount = 0, ccCount = 0, textCount = 0;
+        MIDI_CountEvts(take, &noteCount, &ccCount, &textCount);
+        if (noteCount <= 0) continue;
+
+        bool takeChanged = false;
+        for (int i = 0; i < noteCount; ++i) {
+            bool selected = false, muted = false;
+            double s = 0.0, e = 0.0;
+            int ch = 0, pitch = 0, vel = 0;
+            if (MIDI_GetNote(take, i, &selected, &muted, &s, &e, &ch, &pitch, &vel) && selected) {
+                const int snapped = theory::NearestScalePitch(pitch, eff.root, eff.scaleMask);
+                if (snapped != pitch) {
+                    MIDI_SetNote(take, i, &selected, &muted, &s, &e, &ch, &snapped, &vel, &noSort);
+                    takeChanged = true;
+                }
             }
         }
+        if (takeChanged) {
+            if (MIDI_Sort) MIDI_Sort(take);
+            anyChanged = true;
+        }
     }
-    if (changed && MIDI_Sort) MIDI_Sort(take);
-    if (UpdateArrange) UpdateArrange();
+    if (anyChanged && UpdateArrange) UpdateArrange();
     RepaintAllMidiEditors();
 }
 
 void SelectOutOfScaleNotes() {
-    if (!MIDIEditor_GetActive || !MIDIEditor_GetTake || !MIDI_CountEvts || !MIDI_GetNote || !MIDI_SetNote) return;
+    if (!MIDIEditor_GetActive || !MIDI_CountEvts || !MIDI_GetNote || !MIDI_SetNote) return;
     HWND ed = MIDIEditor_GetActive();
     if (!ed) return;
-    MediaItem_Take* take = MIDIEditor_GetTake(ed);
-    if (!take) return;
+    const auto takes = CollectEditableMidiTakes(ed);
+    if (takes.empty()) return;
 
     const PackedRenderState eff = LoadPackedRenderState();
 
-    int noteCount = 0, ccCount = 0, textCount = 0;
-    MIDI_CountEvts(take, &noteCount, &ccCount, &textCount);
-    if (noteCount <= 0) return;
-
     ScopedUndoBlock undo("RMF：选中调外 MIDI 音符");
     bool noSort = true;
-    for (int i = 0; i < noteCount; ++i) {
-        bool selected = false, muted = false;
-        double s = 0.0, e = 0.0;
-        int ch = 0, pitch = 0, vel = 0;
-        if (MIDI_GetNote(take, i, &selected, &muted, &s, &e, &ch, &pitch, &vel)) {
-            bool wantSel = !theory::IsPitchInScale(pitch, eff.root, eff.scaleMask);
-            if (wantSel != selected) {
-                MIDI_SetNote(take, i, &wantSel, &muted, &s, &e, &ch, &pitch, &vel, &noSort);
+    for (MediaItem_Take* take : takes) {
+        int noteCount = 0, ccCount = 0, textCount = 0;
+        MIDI_CountEvts(take, &noteCount, &ccCount, &textCount);
+        if (noteCount <= 0) continue;
+
+        bool takeChanged = false;
+        for (int i = 0; i < noteCount; ++i) {
+            bool selected = false, muted = false;
+            double s = 0.0, e = 0.0;
+            int ch = 0, pitch = 0, vel = 0;
+            if (MIDI_GetNote(take, i, &selected, &muted, &s, &e, &ch, &pitch, &vel)) {
+                bool wantSel = !theory::IsPitchInScale(pitch, eff.root, eff.scaleMask);
+                if (wantSel != selected) {
+                    MIDI_SetNote(take, i, &wantSel, &muted, &s, &e, &ch, &pitch, &vel, &noSort);
+                    takeChanged = true;
+                }
             }
         }
+        if (takeChanged && MIDI_Sort) MIDI_Sort(take);
     }
-    if (MIDI_Sort) MIDI_Sort(take);
     RepaintAllMidiEditors();
 }
 
@@ -1130,6 +1220,8 @@ void ShowQuickScalePickerMenu() {
                 401, L"🔄  跟随和弦轨");
     AppendMenuW(rootMenu, MF_STRING | (st.enabled ? MF_CHECKED : 0),
                 402, L"🎹  音阶引导");
+    AppendMenuW(rootMenu, MF_STRING | (IsMultiTrackNoteNamesEffective() ? MF_CHECKED : 0),
+                406, L"🏷️  多轨显示全部音符名");
     AppendMenuW(rootMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(rootMenu, MF_STRING, 403, L"🧲  吸附选中音符");
     AppendMenuW(rootMenu, MF_STRING, 404, L"🎯  选中调外音符");
@@ -1196,6 +1288,15 @@ void ShowQuickScalePickerMenu() {
         SelectOutOfScaleNotes();
     } else if (chosen == 405) {
         EventBus::Publish("chord_track.open_workbench");
+    } else if (chosen == 406) {
+        const bool next = !IsMultiTrackNoteNamesEffective();
+        StateStore::SetBool("sa_multitrack_note_names", next, true);
+        {
+            std::lock_guard<std::mutex> lock(g_saMutex);
+            g_saState.multiTrackNoteNames = next;
+        }
+        g_multiTrackNoteNamesBootSynced = true;
+        ApplyMultiTrackNoteNamesPreference(next, true);
     }
 }
 
@@ -1207,6 +1308,21 @@ void OnLightweightTimerTick() {
     if (!g_hooksInstalled.load(std::memory_order_acquire) &&
         !g_hooksUnavailable.load(std::memory_order_acquire)) {
         TryInstallNativeHooks();
+    }
+
+    if (!g_multiTrackNoteNamesBootSynced) {
+        bool wantAll = true;
+        {
+            std::lock_guard<std::mutex> lock(g_saMutex);
+            wantAll = g_saState.enabled && g_saState.multiTrackNoteNames;
+        }
+        if (wantAll) {
+            if (ApplyMultiTrackNoteNamesPreference(true, false)) {
+                g_multiTrackNoteNamesBootSynced = true;
+            }
+        } else {
+            g_multiTrackNoteNamesBootSynced = true;
+        }
     }
 
     if (EnumProjects) {
@@ -1277,6 +1393,25 @@ public:
             "✏️  自由输入调外音",
             []() -> int {
                 return LoadPackedRenderState().freeInputMode ? 1 : 0;
+            });
+
+        registerBoth(
+            "RMF_SA_MULTITRACK_NOTE_NAMES",
+            "RMF_SA_MIDI_MULTITRACK_NOTE_NAMES",
+            "RMF：音阶助理 - 多轨显示全部音符名",
+            []() {
+                const bool next = !IsMultiTrackNoteNamesEffective();
+                StateStore::SetBool("sa_multitrack_note_names", next, true);
+                {
+                    std::lock_guard<std::mutex> lock(g_saMutex);
+                    g_saState.multiTrackNoteNames = next;
+                }
+                g_multiTrackNoteNamesBootSynced = true;
+                ApplyMultiTrackNoteNamesPreference(next, true);
+            },
+            "🏷️  多轨显示全部音符名",
+            []() -> int {
+                return IsMultiTrackNoteNamesEffective() ? 1 : 0;
             });
 
         registerBoth(
@@ -1411,6 +1546,7 @@ public:
             g_saState.highlightTonic = state.GetBool("sa_highlight_tonic", true);
             g_saState.highlightChordTones = state.GetBool("sa_highlight_chord_tones", true);
             g_saState.freeInputMode = state.GetBool("sa_free_input_mode", true);
+            g_saState.multiTrackNoteNames = state.GetBool("sa_multitrack_note_names", true);
             PublishPackedRenderStateLocked();
         }
         RepaintAllMidiEditors();

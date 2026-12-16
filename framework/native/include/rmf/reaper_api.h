@@ -54,6 +54,7 @@
 #define REAPERAPI_WANT_GetSelectedTrack
 #define REAPERAPI_WANT_GetSetEnvelopeInfo_String
 #define REAPERAPI_WANT_GetSet_ArrangeView2
+#define REAPERAPI_WANT_GetSet_LoopTimeRange2
 #define REAPERAPI_WANT_GetSetMediaItemInfo_String
 #define REAPERAPI_WANT_GetSetMediaItemTakeInfo_String
 #define REAPERAPI_WANT_GetSetMediaTrackInfo_String
@@ -65,6 +66,7 @@
 #define REAPERAPI_WANT_GetTrackGUID
 #define REAPERAPI_WANT_GetTrackMediaItem
 #define REAPERAPI_WANT_GetTrackNumSends
+#define REAPERAPI_WANT_GetToggleCommandStateEx
 #define REAPERAPI_WANT_GetTrackSendInfo_Value
 #define REAPERAPI_WANT_guidToString
 #define REAPERAPI_WANT_InsertEnvelopePoint
@@ -84,9 +86,11 @@
 #define REAPERAPI_WANT_MIDI_SetCC
 #define REAPERAPI_WANT_MIDI_SetNote
 #define REAPERAPI_WANT_MIDI_Sort
+#define REAPERAPI_WANT_MIDIEditor_EnumTakes
 #define REAPERAPI_WANT_MIDIEditor_GetActive
 #define REAPERAPI_WANT_MIDIEditor_GetSetting_int
 #define REAPERAPI_WANT_MIDIEditor_GetTake
+#define REAPERAPI_WANT_MIDIEditor_OnCommand
 #define REAPERAPI_WANT_PCM_Source_CreateFromFile
 #define REAPERAPI_WANT_ScaleFromEnvelopeMode
 #define REAPERAPI_WANT_ScaleToEnvelopeMode

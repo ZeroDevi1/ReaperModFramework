@@ -1,0 +1,15 @@
+{
+  "id": "score-sync",
+  "displayName": "乐谱解析与同步播放 (MuseScore / MusicXML)",
+  "version": "1.0.0",
+  "priority": 34,
+  "enabled": true,
+  "description": "零外部依赖解析 MuseScore (.mscz/.mscx) 与 MusicXML (.musicxml/.xml/.mxl)，提供 Direct2D GPU 加速五线谱实时视图、与 REAPER 播放走带双向同步（点击小节/音符跳转、拖拽小节设循环、支持按拍号/按秒对齐偏移），以及一键导入速度/拍号/MIDI/延音踏板/RMF 和弦轨/歌词与标记。",
+  "native": {
+    "sources": [
+      "native/score_parsers.cpp",
+      "native/score_renderer.cpp",
+      "native/score_sync_mod.cpp"
+    ]
+  }
+}
