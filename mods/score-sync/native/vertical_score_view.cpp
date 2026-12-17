@@ -34,10 +34,15 @@ using DWriteCreateFactoryFn = HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnk
 
 constexpr UINT_PTR kMidiViewHookSubclassId = 0x524D5653u; // "RMVS"
 constexpr wchar_t kCanvasWndClass[] = L"RMF_NativeVerticalScoreCanvas";
+constexpr UINT kMsgDpiChanged = 0x02E0u;
 constexpr int kMidiSectionId = 32060;
 constexpr int kMidiCmdModePianoRoll = 40042;
+constexpr int kMidiCmdModeNamedNotes = 40043;
+constexpr int kMidiCmdModeEventList = 40056;
 constexpr int kMidiCmdModeNotation = 40954;
 constexpr int kMainCmdPlayStop = 40044;
+constexpr int kMainCmdOpenMidiEditor = 40153;
+constexpr int kMainCmdUnselectAllItems = 40289;
 
 template <typename T>
 void SafeRelease(T*& p) noexcept {
@@ -89,7 +94,7 @@ constexpr double kTrackStaffGap = 50.0;       // 不同乐器谱表间距
 constexpr double kSystemGap = 54.0;           // 上下两行总谱间距
 constexpr double kPageDeskPad = 24.0;         // 纸张外围桌面留白
 constexpr double kPageGapY = 26.0;            // 分页模式上下页距
-constexpr double kPageMarginLeft = 96.0;      // 左侧留给乐器名称与总谱括号
+constexpr double kPageMarginLeft = 104.0;     // 左侧留给乐器名称、总谱方括号与钢琴大括号
 constexpr double kPageMarginRight = 36.0;
 constexpr double kPageMarginTop = 44.0;
 constexpr double kPageMarginBottom = 42.0;
@@ -137,8 +142,11 @@ std::pair<int, int> SpellMidi(int midi, int keyFifths) noexcept {
 }
 
 // 谱表线位置映射：底线 stepIndex = 0，顶线 stepIndex = 8
-// 高音谱号底线 E4 = 4*7 + 2 = 30；低音谱号底线 G2 = 2*7 + 4 = 18；中音谱号底线 F3 = 3*7 + 3 = 24
+// 高音谱号底线 E4 = 30；G8vb 底线 E3 = 23；G8va 底线 E5 = 37；低音谱号底线 G2 = 18；F8vb 底线 G1 = 11
 int ClefBottomDiatonic(const std::string& clef) noexcept {
+    if (clef == "G8vb" || clef == "G-8" || clef == "treble-8") return 23;
+    if (clef == "G8va" || clef == "G+8" || clef == "treble+8") return 37;
+    if (clef == "F8vb" || clef == "bass-8") return 11;
     if (clef == "F" || clef == "bass") return 18;
     if (clef == "C3" || clef == "alto") return 24;
     if (clef == "C4" || clef == "tenor") return 22;
@@ -178,8 +186,9 @@ struct LiveTrackPart {
     std::string guid;
     MediaTrack* trackPtr = nullptr;
     MediaItem* firstItem = nullptr;
+    std::vector<MediaItem*> items;
     std::string name;
-    std::string clef = "G"; // "G", "F", "C3", "PERC"
+    std::string clef = "G"; // "G", "F", "C3", "C4", "PERC"
     bool isGrandStaff = false;
     bool hiddenByUser = false;
     uint32_t accentRgb = 0x355C8C;
@@ -267,7 +276,29 @@ bool NameSuggestsDrums(const std::string& name) {
            lo.find("perc") != std::string::npos;
 }
 
-// 解析 REAPER 原生 NOTE / TRAC / KSIG 记号
+bool NameSuggestsMelodyOrVocal(const std::string& name) {
+    std::string lo = name;
+    std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name.find("旋律") != std::string::npos ||
+           name.find("人声") != std::string::npos ||
+           name.find("主唱") != std::string::npos ||
+           name.find("男声") != std::string::npos ||
+           lo.find("vocal") != std::string::npos ||
+           lo.find("voice") != std::string::npos ||
+           lo.find("melody") != std::string::npos ||
+           lo.find("tenor") != std::string::npos ||
+           lo.find("guitar") != std::string::npos;
+}
+
+// 按 Take 内部原始 PPQ 解析 REAPER 原生 NOTE / TRAC / KSIG 记号（消除 secToTick 边界误差与跨 Item 键冲突）
+inline int64_t PpqBucket(double ppq) noexcept {
+    return static_cast<int64_t>(std::llround(ppq / 8.0));
+}
+
+inline int64_t MakePpqPitchKey(int64_t bucket, int pitch) noexcept {
+    return (bucket << 8) | static_cast<int64_t>(pitch & 0xFF);
+}
+
 void ParseTakeNotationEvents(MediaItem_Take* take,
                              LiveTrackPart& part,
                              int& outKeyFifths,
@@ -275,7 +306,7 @@ void ParseTakeNotationEvents(MediaItem_Take* take,
                              std::unordered_map<int64_t, int>& outNoteStaffMap,
                              std::unordered_map<int64_t, std::string>& outNoteFingerMap,
                              std::unordered_set<int64_t>& outGraceSet,
-                             std::unordered_map<int64_t, std::string>& outLyricByTick,
+                             std::unordered_map<int64_t, std::string>& outLyricByPpq,
                              std::vector<ScoreChordSymbol>& outNotationChords,
                              const std::function<int(double)>& secToTick) {
     if (!take || !MIDI_CountEvts || !MIDI_GetTextSysexEvt || !MIDI_GetProjTimeFromPPQPos) return;
@@ -296,9 +327,10 @@ void ParseTakeNotationEvents(MediaItem_Take* take,
         std::string msg(buf);
         const double sec = MIDI_GetProjTimeFromPPQPos(take, ppq);
         const int tick = secToTick(sec);
+        const int64_t bucket = PpqBucket(ppq);
 
         if (type == 5) { // MIDI Lyric
-            if (!msg.empty()) outLyricByTick[static_cast<int64_t>(tick / 15)] = msg;
+            if (!msg.empty()) outLyricByPpq[bucket] = msg;
             continue;
         }
         if (type != 15) continue;
@@ -307,10 +339,18 @@ void ParseTakeNotationEvents(MediaItem_Take* take,
             if (msg.find("clef treble+bass") != std::string::npos) {
                 part.isGrandStaff = true;
                 part.clef = "G";
+            } else if (msg.find("clef treble-8") != std::string::npos) {
+                part.clef = "G8vb";
+            } else if (msg.find("clef treble+8") != std::string::npos) {
+                part.clef = "G8va";
+            } else if (msg.find("clef bass-8") != std::string::npos) {
+                part.clef = "F8vb";
             } else if (msg.find("clef bass") != std::string::npos) {
                 part.clef = "F";
             } else if (msg.find("clef alto") != std::string::npos) {
                 part.clef = "C3";
+            } else if (msg.find("clef tenor") != std::string::npos) {
+                part.clef = "C4";
             } else if (msg.find("clef percussion") != std::string::npos) {
                 part.clef = "PERC";
             } else if (auto dp = msg.find("dynamic "); dp != std::string::npos) {
@@ -342,7 +382,7 @@ void ParseTakeNotationEvents(MediaItem_Take* take,
         } else if (msg.rfind("NOTE ", 0) == 0) {
             int ch = 0, pitch = -1;
             if (sscanf_s(msg.c_str() + 5, "%d %d", &ch, &pitch) == 2 && pitch >= 0 && pitch <= 127) {
-                const int64_t key = (static_cast<int64_t>(tick / 15) << 8) | static_cast<int64_t>(pitch);
+                const int64_t key = MakePpqPitchKey(bucket, pitch);
                 if (msg.find("staff 2") != std::string::npos) {
                     outNoteStaffMap[key] = 1;
                     part.isGrandStaff = true;
@@ -438,45 +478,81 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(const std::unordered_set<std::string>
     if (rawTracks.empty()) return doc;
     if (maxEndSec < 2.0) maxEndSec = 8.0;
 
-    // 2. 基于 REAPER 速度/拍号图构造精确小节时间轴
+    // 2. 基于 REAPER 速度/拍号图构造精确小节时间轴（优先 TimeMap_GetMeasureInfo 以准确处理不完整小节与变速）
     int mIdx = 0;
     int curTick = 0;
     double curSec = 0.0;
-    const int kMaxMeasures = 600;
-    while (curSec < maxEndSec + 0.05 && mIdx < kMaxMeasures) {
-        int num = 4, den = 4;
-        double bpm = 120.0;
-        if (TimeMap_GetTimeSigAtTime) {
-            TimeMap_GetTimeSigAtTime(proj, curSec + 0.001, &num, &den, &bpm);
+    constexpr int kMaxMeasures = 2000;
+    if (TimeMap_GetMeasureInfo && TimeMap2_QNToTime) {
+        while (curSec < maxEndSec + 0.05 && mIdx < kMaxMeasures) {
+            double qnStart = 0.0, qnEnd = 4.0, bpm = 120.0;
+            int num = 4, den = 4;
+            const double startSec = TimeMap_GetMeasureInfo(proj, mIdx, &qnStart, &qnEnd, &num, &den, &bpm);
+            if (num <= 0) num = 4;
+            if (den <= 0) den = 4;
+            if (bpm <= 1.0) bpm = 120.0;
+            if (mIdx == 0) doc.initialBpm = bpm;
+
+            const double measureQn = (qnEnd > qnStart + 1e-4)
+                                         ? (qnEnd - qnStart)
+                                         : (static_cast<double>(num) * (4.0 / static_cast<double>(den)));
+            double endSec = TimeMap2_QNToTime(proj, qnStart + measureQn);
+            if (endSec <= startSec + 0.02) {
+                endSec = startSec + measureQn * (60.0 / bpm);
+            }
+            const int measureTicks = (std::max)(kTPQ / 4, static_cast<int>(std::llround(measureQn * kTPQ)));
+
+            LiveMeasure m;
+            m.index = mIdx;
+            m.startTick = curTick;
+            m.endTick = curTick + measureTicks;
+            m.startSec = startSec;
+            m.endSec = endSec;
+            m.num = num;
+            m.den = den;
+            m.bpm = bpm;
+            doc.measures.push_back(m);
+
+            curTick = m.endTick;
+            curSec = endSec;
+            ++mIdx;
         }
-        if (num <= 0) num = 4;
-        if (den <= 0) den = 4;
-        if (bpm <= 1.0) bpm = 120.0;
-        if (mIdx == 0) doc.initialBpm = bpm;
+    } else {
+        while (curSec < maxEndSec + 0.05 && mIdx < kMaxMeasures) {
+            int num = 4, den = 4;
+            double bpm = 120.0;
+            if (TimeMap_GetTimeSigAtTime) {
+                TimeMap_GetTimeSigAtTime(proj, curSec + 0.001, &num, &den, &bpm);
+            }
+            if (num <= 0) num = 4;
+            if (den <= 0) den = 4;
+            if (bpm <= 1.0) bpm = 120.0;
+            if (mIdx == 0) doc.initialBpm = bpm;
 
-        const double measureQn = static_cast<double>(num) * (4.0 / static_cast<double>(den));
-        const int measureTicks = (std::max)(kTPQ / 2, static_cast<int>(std::llround(measureQn * kTPQ)));
-        double nextSec = curSec + measureQn * (60.0 / bpm);
-        if (TimeMap2_timeToQN && TimeMap2_QNToTime) {
-            const double q0 = TimeMap2_timeToQN(proj, curSec);
-            const double s1 = TimeMap2_QNToTime(proj, q0 + measureQn);
-            if (s1 > curSec + 0.05) nextSec = s1;
+            const double measureQn = static_cast<double>(num) * (4.0 / static_cast<double>(den));
+            const int measureTicks = (std::max)(kTPQ / 2, static_cast<int>(std::llround(measureQn * kTPQ)));
+            double nextSec = curSec + measureQn * (60.0 / bpm);
+            if (TimeMap2_timeToQN && TimeMap2_QNToTime) {
+                const double q0 = TimeMap2_timeToQN(proj, curSec);
+                const double s1 = TimeMap2_QNToTime(proj, q0 + measureQn);
+                if (s1 > curSec + 0.05) nextSec = s1;
+            }
+
+            LiveMeasure m;
+            m.index = mIdx;
+            m.startTick = curTick;
+            m.endTick = curTick + measureTicks;
+            m.startSec = curSec;
+            m.endSec = nextSec;
+            m.num = num;
+            m.den = den;
+            m.bpm = bpm;
+            doc.measures.push_back(m);
+
+            curTick = m.endTick;
+            curSec = nextSec;
+            ++mIdx;
         }
-
-        LiveMeasure m;
-        m.index = mIdx;
-        m.startTick = curTick;
-        m.endTick = curTick + measureTicks;
-        m.startSec = curSec;
-        m.endSec = nextSec;
-        m.num = num;
-        m.den = den;
-        m.bpm = bpm;
-        doc.measures.push_back(m);
-
-        curTick = m.endTick;
-        curSec = nextSec;
-        ++mIdx;
     }
 
     auto secToTick = [&](double s) -> int { return doc.SecToTick(s); };
@@ -491,15 +567,11 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(const std::unordered_set<std::string>
         part.guid = rt.guid;
         part.trackPtr = rt.tr;
         part.firstItem = rt.items.front();
+        part.items = rt.items;
         part.name = rt.name;
         part.accentRgb = rt.rgb;
         part.hiddenByUser = (hiddenGuids.count(rt.guid) > 0);
         if (NameSuggestsDrums(rt.name)) part.clef = "PERC";
-
-        std::unordered_map<int64_t, int> staffMap;
-        std::unordered_map<int64_t, std::string> fingerMap;
-        std::unordered_set<int64_t> graceSet;
-        std::unordered_map<int64_t, std::string> lyricByTick;
 
         int minPitch = 127, maxPitch = 0;
         long long pitchSum = 0;
@@ -508,14 +580,54 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(const std::unordered_set<std::string>
             MediaItem_Take* take = GetActiveTake ? GetActiveTake(item) : nullptr;
             if (!take) continue;
 
+            // 每个 Take 独立按原始 PPQ 建表，避免跨 Item 冲突与 secToTick 舍入边界失配
+            std::unordered_map<int64_t, int> staffMap;
+            std::unordered_map<int64_t, std::string> fingerMap;
+            std::unordered_set<int64_t> graceSet;
+            std::unordered_map<int64_t, std::string> lyricByPpq;
+
             ParseTakeNotationEvents(take, part, ksigFifths, hasKeyFromKsig,
-                                    staffMap, fingerMap, graceSet, lyricByTick, notationChords, secToTick);
+                                    staffMap, fingerMap, graceSet, lyricByPpq, notationChords, secToTick);
 
             if (MIDI_CountEvts && MIDI_GetNote && MIDI_GetProjTimeFromPPQPos) {
                 int nc = 0, cc = 0, tc = 0;
                 MIDI_CountEvts(take, &nc, &cc, &tc);
                 const double itemPos = GetMediaItemInfo_Value ? GetMediaItemInfo_Value(item, "D_POSITION") : 0.0;
                 const double itemEnd = itemPos + (GetMediaItemInfo_Value ? GetMediaItemInfo_Value(item, "D_LENGTH") : 1e6);
+
+                auto lookupStaff = [&](int64_t b, int p) -> int {
+                    for (int64_t d = 0; d <= 1; ++d) {
+                        if (auto it = staffMap.find(MakePpqPitchKey(b + d, p)); it != staffMap.end()) return it->second;
+                        if (d > 0) {
+                            if (auto it = staffMap.find(MakePpqPitchKey(b - d, p)); it != staffMap.end()) return it->second;
+                        }
+                    }
+                    return -1;
+                };
+                auto lookupFinger = [&](int64_t b, int p) -> std::string {
+                    for (int64_t d = 0; d <= 1; ++d) {
+                        if (auto it = fingerMap.find(MakePpqPitchKey(b + d, p)); it != fingerMap.end()) return it->second;
+                        if (d > 0) {
+                            if (auto it = fingerMap.find(MakePpqPitchKey(b - d, p)); it != fingerMap.end()) return it->second;
+                        }
+                    }
+                    return {};
+                };
+                auto lookupGrace = [&](int64_t b, int p) -> bool {
+                    return graceSet.count(MakePpqPitchKey(b, p)) > 0 ||
+                           graceSet.count(MakePpqPitchKey(b - 1, p)) > 0 ||
+                           graceSet.count(MakePpqPitchKey(b + 1, p)) > 0;
+                };
+                auto takeLyric = [&](int64_t b) -> std::string {
+                    for (int64_t off : {int64_t{0}, int64_t{-1}, int64_t{1}}) {
+                        if (auto it = lyricByPpq.find(b + off); it != lyricByPpq.end()) {
+                            std::string out = std::move(it->second);
+                            lyricByPpq.erase(it);
+                            return out;
+                        }
+                    }
+                    return {};
+                };
 
                 for (int ni = 0; ni < nc; ++ni) {
                     bool sel = false, muted = false;
@@ -529,7 +641,7 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(const std::unordered_set<std::string>
 
                     const int sTick = secToTick(sSec);
                     const int eTick = (std::max)(sTick + kTPQ / 16, secToTick(eSec));
-                    const int64_t nKey = (static_cast<int64_t>(sTick / 15) << 8) | static_cast<int64_t>(pitch);
+                    const int64_t bucket = PpqBucket(sp);
 
                     LiveStaffNote ln;
                     ln.onsetTick = sTick;
@@ -539,17 +651,10 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(const std::unordered_set<std::string>
                     ln.midi = std::clamp(pitch, 0, 127);
                     ln.velocity = std::clamp(vel, 1, 127);
                     ln.measureIndex = doc.FindMeasureAtSec(sSec);
-                    if (auto sit = staffMap.find(nKey); sit != staffMap.end()) {
-                        ln.staff = sit->second;
-                    } else {
-                        ln.staff = -1; // 待自动分配
-                    }
-                    if (auto fit = fingerMap.find(nKey); fit != fingerMap.end()) ln.finger = fit->second;
-                    if (graceSet.count(nKey) > 0) ln.isGrace = true;
-                    if (auto lit = lyricByTick.find(static_cast<int64_t>(sTick / 15)); lit != lyricByTick.end()) {
-                        ln.lyric = lit->second;
-                        lyricByTick.erase(lit);
-                    }
+                    ln.staff = lookupStaff(bucket, ln.midi);
+                    ln.finger = lookupFinger(bucket, ln.midi);
+                    ln.isGrace = lookupGrace(bucket, ln.midi);
+                    ln.lyric = takeLyric(bucket);
 
                     minPitch = (std::min)(minPitch, ln.midi);
                     maxPitch = (std::max)(maxPitch, ln.midi);
@@ -586,6 +691,9 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(const std::unordered_set<std::string>
             if (NameSuggestsPiano(part.name) && minPitch < 55 && maxPitch > 64) {
                 part.isGrandStaff = true;
                 part.clef = "G";
+            } else if (part.clef == "G" && NameSuggestsMelodyOrVocal(part.name) && avgPitch < 60.0 && maxPitch < 76) {
+                // 男声/吉他等低八度旋律轨使用 G8vb 高音谱号，避免音符落到下加 3-4 线
+                part.clef = "G8vb";
             } else if (part.clef == "G" && avgPitch < 54.0 && maxPitch < 68) {
                 part.clef = "F";
             }
@@ -622,6 +730,11 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(const std::unordered_set<std::string>
             });
         }
     } else {
+        for (auto& c : notationChords) {
+            c.measureIndex = doc.FindMeasureAtSec(c.sec);
+        }
+        std::sort(notationChords.begin(), notationChords.end(),
+                  [](const ScoreChordSymbol& a, const ScoreChordSymbol& b) { return a.tick < b.tick; });
         doc.chords = std::move(notationChords);
     }
 
@@ -654,28 +767,44 @@ public:
 
     bool Initialize(HWND hwnd) {
         hwnd_ = hwnd;
+        dpiScale_ = NativeUi::GetDpiScale(hwnd);
+        if (dpiScale_ < 0.75 || dpiScale_ > 4.0) dpiScale_ = 1.0;
+
         d2dMod_ = LoadLibraryW(L"d2d1.dll");
         dwriteMod_ = LoadLibraryW(L"dwrite.dll");
-        if (!d2dMod_ || !dwriteMod_) return false;
+        if (!d2dMod_ || !dwriteMod_) {
+            Shutdown();
+            return false;
+        }
 
         auto d2dCreate = reinterpret_cast<D2D1CreateFactoryFn>(GetProcAddress(d2dMod_, "D2D1CreateFactory"));
         auto dwCreate = reinterpret_cast<DWriteCreateFactoryFn>(GetProcAddress(dwriteMod_, "DWriteCreateFactory"));
-        if (!d2dCreate || !dwCreate) return false;
+        if (!d2dCreate || !dwCreate) {
+            Shutdown();
+            return false;
+        }
 
         if (FAILED(d2dCreate(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr,
                              reinterpret_cast<void**>(&d2dFactory_)))) {
+            Shutdown();
             return false;
         }
         if (FAILED(dwCreate(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                             reinterpret_cast<IUnknown**>(&dwriteFactory_)))) {
+            Shutdown();
             return false;
         }
         DetectSmuflFont();
-        return EnsureDeviceResources();
+        if (!EnsureDeviceResources()) {
+            Shutdown();
+            return false;
+        }
+        return true;
     }
 
     void Shutdown() {
         ClearBuckets();
+        ClearGlyphLayouts();
         for (auto& [_, fmt] : fmtCache_) SafeRelease(fmt);
         fmtCache_.clear();
         DiscardDeviceResources();
@@ -686,16 +815,35 @@ public:
         hwnd_ = nullptr;
     }
 
+    bool UpdateDpiScale() {
+        if (!hwnd_ || !IsWindow(hwnd_)) return false;
+        const double nextDpi = NativeUi::GetDpiScale(hwnd_);
+        if (nextDpi >= 0.75 && nextDpi <= 4.0 && std::abs(nextDpi - dpiScale_) > 0.01) {
+            dpiScale_ = nextDpi;
+            ClearGlyphLayouts();
+            if (doc_ && !doc_->Empty()) {
+                RebuildLayout();
+            }
+            return true;
+        }
+        return false;
+    }
+
     void Resize(int w, int h) {
         if (w <= 0 || h <= 0) return;
+        const bool dpiChanged = UpdateDpiScale();
         const bool widthChanged = std::abs(static_cast<float>(w) - viewW_) > 6.0f;
         viewW_ = static_cast<float>(w);
         viewH_ = static_cast<float>(h);
         if (rt_) {
             D2D1_SIZE_U sz = D2D1::SizeU(static_cast<UINT32>(w), static_cast<UINT32>(h));
-            if (FAILED(rt_->Resize(sz))) DiscardDeviceResources();
+            if (FAILED(rt_->Resize(sz))) {
+                DiscardDeviceResources();
+            } else {
+                rt_->SetDpi(96.0f, 96.0f);
+            }
         }
-        if (widthChanged && doc_ && !doc_->Empty()) {
+        if ((widthChanged || dpiChanged) && doc_ && !doc_->Empty()) {
             RebuildLayout();
         }
     }
@@ -710,6 +858,41 @@ public:
         scrollX_ = sx;
         scrollY_ = sy;
     }
+
+    void SetScrollbarState(bool hovered, bool dragging) noexcept {
+        scrollHovered_ = hovered;
+        scrollDragging_ = dragging;
+    }
+
+    struct ScrollbarMetrics {
+        bool visible = false;
+        D2D1_RECT_F track{};
+        D2D1_RECT_F thumb{};
+        float maxScrollY = 0.0f;
+    };
+
+    ScrollbarMetrics ComputeScrollbar() const noexcept {
+        ScrollbarMetrics sm;
+        const float maxY = docH_ - viewH_;
+        if (maxY <= 2.0f || viewW_ < 80.0f || viewH_ < 60.0f) return sm;
+        sm.visible = true;
+        sm.maxScrollY = maxY;
+        const float dpi = static_cast<float>(dpiScale_);
+        const float margin = 4.0f * dpi;
+        const float barW = (scrollHovered_ || scrollDragging_) ? (10.0f * dpi) : (7.0f * dpi);
+        const float top = 8.0f * dpi;
+        const float bot = viewH_ - 8.0f * dpi;
+        const float trackH = (std::max)(24.0f * dpi, bot - top);
+        const float thumbH = std::clamp(trackH * (viewH_ / (std::max)(viewH_, docH_)), 28.0f * dpi, trackH);
+        const float ratio = std::clamp(scrollY_ / maxY, 0.0f, 1.0f);
+        const float thumbTop = top + ratio * (trackH - thumbH);
+
+        sm.track = D2D1::RectF(viewW_ - margin - barW - 4.0f * dpi, top, viewW_ - margin + 2.0f * dpi, bot);
+        sm.thumb = D2D1::RectF(viewW_ - margin - barW, thumbTop, viewW_ - margin, thumbTop + thumbH);
+        return sm;
+    }
+
+    float DpiScale() const noexcept { return static_cast<float>(dpiScale_); }
 
     void UpdatePlayhead(double posSec, bool playing) noexcept {
         playPosSec_ = posSec;
@@ -749,18 +932,19 @@ public:
         auto it = measureBoxes_.find(measureIndex);
         if (it == measureBoxes_.end()) return scrollY_;
         const auto& mb = it->second;
+        const float dpi = static_cast<float>(dpiScale_);
         if (prefs_.layout == VerticalScoreLayout::PagedDorico) {
             for (const auto& pg : pages_) {
-                if (mb.sysTop >= pg.top - 4.0f && mb.sysTop <= pg.bottom + 4.0f) {
+                if (mb.sysTop >= pg.top - 4.0f * dpi && mb.sysTop <= pg.bottom + 4.0f * dpi) {
                     // 若当前页已大部分可见则微调系统位置，翻页时对齐页顶
-                    if (mb.sysTop < scrollY_ + 24.0f || mb.sysBottom > scrollY_ + viewH - 24.0f) {
-                        return (std::max)(0.0f, (mb.sysBottom - pg.top < viewH * 0.9f) ? (pg.top - 16.0f) : (mb.sysTop - 48.0f));
+                    if (mb.sysTop < scrollY_ + 24.0f * dpi || mb.sysBottom > scrollY_ + viewH - 24.0f * dpi) {
+                        return (std::max)(0.0f, (mb.sysBottom - pg.top < viewH * 0.9f) ? (pg.top - 16.0f * dpi) : (mb.sysTop - 48.0f * dpi));
                     }
                     return scrollY_;
                 }
             }
         }
-        if (mb.sysTop < scrollY_ + 40.0f || mb.sysBottom > scrollY_ + viewH - 40.0f) {
+        if (mb.sysTop < scrollY_ + 40.0f * dpi || mb.sysBottom > scrollY_ + viewH - 40.0f * dpi) {
             return (std::max)(0.0f, mb.sysTop - viewH * 0.22f);
         }
         return scrollY_;
@@ -780,9 +964,12 @@ public:
         const float docX = clientX - centerOffsetX_ + scrollX_;
         const float docY = clientY + scrollY_;
 
+        const float padY = 16.0f * static_cast<float>(dpiScale_);
+        const float padX = 4.0f * static_cast<float>(dpiScale_);
+        const float bandPad = 12.0f * static_cast<float>(dpiScale_);
         for (const auto& [mi, mb] : measureBoxes_) {
-            if (docY >= mb.sysTop - 16.0f && docY <= mb.sysBottom + 16.0f &&
-                docX >= mb.left - 4.0f && docX <= mb.right + 4.0f) {
+            if (docY >= mb.sysTop - padY && docY <= mb.sysBottom + padY &&
+                docX >= mb.left - padX && docX <= mb.right + padX) {
                 out.hit = true;
                 out.measureIndex = mi;
                 const auto& m = doc_->measures[static_cast<size_t>(mi)];
@@ -792,7 +979,7 @@ public:
                 out.sec = m.startSec + u * (m.endSec - m.startSec);
                 // 识别双击或点击落在哪条乐器谱表上
                 for (const auto& st : mb.staffBands) {
-                    if (docY >= st.top - 12.0f && docY <= st.bottom + 12.0f) {
+                    if (docY >= st.top - bandPad && docY <= st.bottom + bandPad) {
                         out.trackPtr = st.trackPtr;
                         out.firstItem = st.firstItem;
                         break;
@@ -804,10 +991,12 @@ public:
         return out;
     }
 
-    void Render() {
-        if (!EnsureDeviceResources() || !rt_ || !brush_) return;
+    bool Render() {
+        if (!EnsureDeviceResources() || !rt_ || !brush_) return false;
 
         const Palette pal = GetPalette();
+        const float sc = static_cast<float>(scale_);
+        const float dpi = static_cast<float>(dpiScale_);
         centerOffsetX_ = (viewW_ > docW_) ? std::floor((viewW_ - docW_) * 0.5f) : 0.0f;
 
         rt_->BeginDraw();
@@ -817,11 +1006,11 @@ public:
         if (!doc_ || doc_->Empty()) {
             DrawEmptyCanvas(pal);
             if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) DiscardDeviceResources();
-            return;
+            return true;
         }
 
-        const float visTop = scrollY_ - 80.0f;
-        const float visBot = scrollY_ + viewH_ + 80.0f;
+        const float visTop = scrollY_ - 80.0f * dpi;
+        const float visBot = scrollY_ + viewH_ + 80.0f * dpi;
 
         rt_->SetTransform(MakeTranslation(centerOffsetX_ - scrollX_, -scrollY_));
 
@@ -830,33 +1019,33 @@ public:
             if (pg.bottom < visTop || pg.top > visBot) continue;
             // 柔和双层阴影
             brush_->SetColor(pal.shadowOuter);
-            rt_->FillRectangle(D2D1::RectF(pg.left + 4.0f, pg.top + 6.0f, pg.right + 6.0f, pg.bottom + 8.0f), brush_);
+            rt_->FillRectangle(D2D1::RectF(pg.left + 4.0f * dpi, pg.top + 6.0f * dpi, pg.right + 6.0f * dpi, pg.bottom + 8.0f * dpi), brush_);
             brush_->SetColor(pal.shadowInner);
-            rt_->FillRectangle(D2D1::RectF(pg.left + 1.0f, pg.top + 2.0f, pg.right + 2.5f, pg.bottom + 3.5f), brush_);
+            rt_->FillRectangle(D2D1::RectF(pg.left + 1.0f * dpi, pg.top + 2.0f * dpi, pg.right + 2.5f * dpi, pg.bottom + 3.5f * dpi), brush_);
             // 纸面
             brush_->SetColor(pal.paperBg);
             rt_->FillRectangle(D2D1::RectF(pg.left, pg.top, pg.right, pg.bottom), brush_);
             brush_->SetColor(pal.paperBorder);
-            rt_->DrawRectangle(D2D1::RectF(pg.left, pg.top, pg.right, pg.bottom), brush_, 1.0f);
+            rt_->DrawRectangle(D2D1::RectF(pg.left, pg.top, pg.right, pg.bottom), brush_, (std::max)(1.0f, dpi));
 
             // 页眉 / 页码
             if (pg.pageNum == 1 && !titleW_.empty()) {
-                if (auto* fmt = GetFormat(L"Georgia", static_cast<float>(20.0 * zoom_), true, false, 1)) {
+                if (auto* fmt = GetFormat(L"Georgia", 20.0f * sc, true, false, 1)) {
                     brush_->SetColor(pal.ink);
-                    const float hdrTop = pg.top + static_cast<float>(16.0 * zoom_);
+                    const float hdrTop = pg.top + 16.0f * sc;
                     rt_->DrawTextW(titleW_.c_str(), static_cast<UINT32>(titleW_.size()), fmt,
-                                   D2D1::RectF(pg.left + 20.0f, hdrTop, pg.right - 20.0f, hdrTop + static_cast<float>(34.0 * zoom_)),
+                                   D2D1::RectF(pg.left + 20.0f * sc, hdrTop, pg.right - 20.0f * sc, hdrTop + 34.0f * sc),
                                    brush_);
                 }
             }
             if (prefs_.layout == VerticalScoreLayout::PagedDorico) {
                 wchar_t pnum[32] = {};
                 std::swprintf(pnum, 32, L"%d / %d", pg.pageNum, static_cast<int>(pages_.size()));
-                if (auto* fmt = GetFormat(L"Segoe UI", static_cast<float>(10.5 * zoom_), false, false, 2)) {
+                if (auto* fmt = GetFormat(L"Segoe UI", 10.5f * sc, false, false, 2)) {
                     brush_->SetColor(pal.muted);
                     rt_->DrawTextW(pnum, static_cast<UINT32>(wcslen(pnum)), fmt,
-                                   D2D1::RectF(pg.left, pg.top + static_cast<float>(12.0 * zoom_),
-                                               pg.right - static_cast<float>(24.0 * zoom_), pg.top + static_cast<float>(30.0 * zoom_)),
+                                   D2D1::RectF(pg.left, pg.top + 12.0f * sc,
+                                               pg.right - 24.0f * sc, pg.top + 30.0f * sc),
                                    brush_);
                 }
             }
@@ -872,7 +1061,7 @@ public:
                 const double span = (std::max)(1e-6, m.endSec - m.startSec);
                 const float x1 = mb.noteLeft + static_cast<float>(std::clamp((loopStartSec_ - m.startSec) / span, 0.0, 1.0)) * (mb.right - mb.noteLeft);
                 const float x2 = mb.noteLeft + static_cast<float>(std::clamp((loopEndSec_ - m.startSec) / span, 0.0, 1.0)) * (mb.right - mb.noteLeft);
-                rt_->FillRectangle(D2D1::RectF(x1, mb.sysTop - 6.0f, x2, mb.sysBottom + 6.0f), brush_);
+                rt_->FillRectangle(D2D1::RectF(x1, mb.sysTop - 6.0f * sc, x2, mb.sysBottom + 6.0f * sc), brush_);
             }
         }
 
@@ -882,7 +1071,7 @@ public:
                 const auto& mb = it->second;
                 if (mb.sysBottom >= visTop && mb.sysTop <= visBot) {
                     brush_->SetColor(pal.activeMeasureWash);
-                    rt_->FillRectangle(D2D1::RectF(mb.left, mb.sysTop - 8.0f, mb.right, mb.sysBottom + 8.0f), brush_);
+                    rt_->FillRectangle(D2D1::RectF(mb.left, mb.sysTop - 8.0f * sc, mb.right, mb.sysBottom + 8.0f * sc), brush_);
                 }
             }
         }
@@ -896,14 +1085,29 @@ public:
         // 5. 播放指针
         if (playheadValid_ && playheadBot_ >= visTop && playheadTop_ <= visBot) {
             brush_->SetColor(isPlaying_ ? pal.playheadActive : pal.playheadIdle);
+            const float halfW = (std::max)(1.4f, 1.4f * dpi);
             rt_->FillRectangle(
-                D2D1::RectF(playheadX_ - 1.4f, playheadTop_ - 10.0f, playheadX_ + 1.4f, playheadBot_ + 10.0f),
+                D2D1::RectF(playheadX_ - halfW, playheadTop_ - 10.0f * sc, playheadX_ + halfW, playheadBot_ + 10.0f * sc),
                 brush_);
+        }
+
+        // 6. 视口右侧极简自绘滚动条（物理像素空间，零偏移、适配深浅主题）
+        rt_->SetTransform(MakeIdentity());
+        const ScrollbarMetrics sb = ComputeScrollbar();
+        if (sb.visible) {
+            const float radius = (sb.thumb.right - sb.thumb.left) * 0.5f;
+            if (scrollHovered_ || scrollDragging_) {
+                brush_->SetColor(pal.scrollTrack);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(sb.track, radius, radius), brush_);
+            }
+            brush_->SetColor((scrollHovered_ || scrollDragging_) ? pal.scrollThumbHover : pal.scrollThumb);
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(sb.thumb, radius, radius), brush_);
         }
 
         if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
             DiscardDeviceResources();
         }
+        return true;
     }
 
 private:
@@ -924,6 +1128,9 @@ private:
         D2D1_COLOR_F loopFill;
         D2D1_COLOR_F playheadActive;
         D2D1_COLOR_F playheadIdle;
+        D2D1_COLOR_F scrollTrack;
+        D2D1_COLOR_F scrollThumb;
+        D2D1_COLOR_F scrollThumbHover;
     };
 
     struct PageRect {
@@ -988,6 +1195,7 @@ private:
         std::vector<BraceItem> braces;
         std::vector<BracketItem> brackets;
         ID2D1PathGeometry* beamGeo = nullptr;
+        ID2D1PathGeometry* braceGeo = nullptr;
     };
     struct FmtKey {
         std::wstring family;
@@ -1002,6 +1210,21 @@ private:
             if (align != o.align) return align < o.align;
             return family < o.family;
         }
+    };
+    struct GlyphLayoutKey {
+        std::wstring family;
+        std::wstring glyph;
+        int sizeT = 120;
+        bool operator<(const GlyphLayoutKey& o) const noexcept {
+            if (sizeT != o.sizeT) return sizeT < o.sizeT;
+            if (glyph != o.glyph) return glyph < o.glyph;
+            return family < o.family;
+        }
+    };
+    struct GlyphLayoutEntry {
+        IDWriteTextLayout* layout = nullptr;
+        float baseline = 0.0f;
+        float width = 0.0f;
     };
 
     Palette GetPalette() const noexcept {
@@ -1023,6 +1246,9 @@ private:
                 Rgba(74, 160, 255, 42),
                 Rgba(255, 168, 56, 235),
                 Rgba(110, 182, 255, 210),
+                Rgba(255, 255, 255, 18),
+                Rgba(190, 198, 214, 96),
+                Rgba(210, 218, 235, 168),
             };
         }
         return Palette{
@@ -1042,6 +1268,9 @@ private:
             Rgba(52, 134, 235, 38),
             Rgba(228, 112, 28, 225),
             Rgba(36, 114, 220, 210),
+            Rgba(30, 36, 46, 20),
+            Rgba(70, 78, 92, 92),
+            Rgba(52, 60, 76, 168),
         };
     }
 
@@ -1054,11 +1283,14 @@ private:
         const UINT32 h = static_cast<UINT32>((std::max)(1L, rc.bottom - rc.top));
         viewW_ = static_cast<float>(w);
         viewH_ = static_cast<float>(h);
-        D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties();
+        // 强制 96 DPI 使 D2D 坐标 1:1 等于物理像素，所有逻辑尺寸统一乘以 (zoom_ * dpiScale_)
+        D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(), 96.0f, 96.0f);
         D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(hwnd_, D2D1::SizeU(w, h));
         if (FAILED(d2dFactory_->CreateHwndRenderTarget(rtProps, hwndProps, &rt_))) {
             return false;
         }
+        rt_->SetDpi(96.0f, 96.0f);
         rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
         if (FAILED(rt_->CreateSolidColorBrush(Rgba(0, 0, 0), &brush_))) {
@@ -1073,8 +1305,18 @@ private:
         SafeRelease(rt_);
     }
 
+    void ClearGlyphLayouts() noexcept {
+        for (auto& [_, entry] : glyphLayoutCache_) {
+            SafeRelease(entry.layout);
+        }
+        glyphLayoutCache_.clear();
+    }
+
     void ClearBuckets() noexcept {
-        for (auto& s : systems_) SafeRelease(s.beamGeo);
+        for (auto& s : systems_) {
+            SafeRelease(s.beamGeo);
+            SafeRelease(s.braceGeo);
+        }
         systems_.clear();
         pages_.clear();
         measureBoxes_.clear();
@@ -1118,8 +1360,37 @@ private:
         return fmt;
     }
 
+    const GlyphLayoutEntry* GetGlyphLayout(const std::wstring& family, const std::wstring& glyph, float sizePx) {
+        if (!dwriteFactory_ || family.empty() || glyph.empty()) return nullptr;
+        GlyphLayoutKey key{family, glyph, static_cast<int>(std::lround(sizePx * 10.0f))};
+        if (auto it = glyphLayoutCache_.find(key); it != glyphLayoutCache_.end()) {
+            return &it->second;
+        }
+        IDWriteTextFormat* fmt = GetFormat(family, sizePx, false, false, 0);
+        if (!fmt) return nullptr;
+        IDWriteTextLayout* layout = nullptr;
+        const float box = (std::max)(64.0f, sizePx * 6.0f);
+        if (FAILED(dwriteFactory_->CreateTextLayout(
+                glyph.c_str(), static_cast<UINT32>(glyph.size()), fmt, box, box, &layout)) || !layout) {
+            return nullptr;
+        }
+        DWRITE_LINE_METRICS lm{};
+        UINT32 lineCnt = 0;
+        float baseline = sizePx;
+        if (SUCCEEDED(layout->GetLineMetrics(&lm, 1, &lineCnt)) && lineCnt > 0) {
+            baseline = lm.baseline;
+        }
+        DWRITE_TEXT_METRICS tm{};
+        float width = sizePx * 0.6f;
+        if (SUCCEEDED(layout->GetMetrics(&tm))) {
+            width = tm.widthIncludingTrailingWhitespace;
+        }
+        auto [it, _] = glyphLayoutCache_.emplace(std::move(key), GlyphLayoutEntry{layout, baseline, width});
+        return &it->second;
+    }
+
     void DrawEmptyCanvas(const Palette& pal) {
-        if (auto* fmt = GetFormat(L"Microsoft YaHei UI", 15.0f, false, false, 1)) {
+        if (auto* fmt = GetFormat(L"Microsoft YaHei UI", static_cast<float>(15.0 * dpiScale_), false, false, 1)) {
             brush_->SetColor(pal.muted);
             const wchar_t* msg = L"无音符";
             rt_->DrawTextW(msg, static_cast<UINT32>(wcslen(msg)), fmt,
@@ -1127,66 +1398,29 @@ private:
         }
     }
 
-    // 绘制大括号（钢琴大谱表）
-    void DrawCurlyBrace(const BraceItem& br, const Palette& pal) {
-        if (!d2dFactory_) return;
-        ID2D1PathGeometry* geo = nullptr;
-        if (FAILED(d2dFactory_->CreatePathGeometry(&geo)) || !geo) return;
-        ID2D1GeometrySink* sink = nullptr;
-        if (SUCCEEDED(geo->Open(&sink)) && sink) {
-            const float midY = (br.topY + br.botY) * 0.5f;
-            const float h = br.botY - br.topY;
-            const float w = (std::max)(6.0f, static_cast<float>(9.5 * zoom_));
-            const float x0 = br.x;
-            sink->BeginFigure(D2D1::Point2F(x0, br.topY), D2D1_FIGURE_BEGIN_FILLED);
-            sink->AddBezier(D2D1::BezierSegment(
-                D2D1::Point2F(x0 - w * 1.05f, br.topY + h * 0.08f),
-                D2D1::Point2F(x0 - w * 0.15f, midY - h * 0.08f),
-                D2D1::Point2F(x0 - w * 1.15f, midY)));
-            sink->AddBezier(D2D1::BezierSegment(
-                D2D1::Point2F(x0 - w * 0.15f, midY + h * 0.08f),
-                D2D1::Point2F(x0 - w * 1.05f, br.botY - h * 0.08f),
-                D2D1::Point2F(x0, br.botY)));
-            sink->AddBezier(D2D1::BezierSegment(
-                D2D1::Point2F(x0 - w * 0.65f, br.botY - h * 0.10f),
-                D2D1::Point2F(x0 + w * 0.10f, midY + h * 0.09f),
-                D2D1::Point2F(x0 - w * 0.72f, midY)));
-            sink->AddBezier(D2D1::BezierSegment(
-                D2D1::Point2F(x0 + w * 0.10f, midY - h * 0.09f),
-                D2D1::Point2F(x0 - w * 0.65f, br.topY + h * 0.10f),
-                D2D1::Point2F(x0, br.topY)));
-            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink->Close();
-            sink->Release();
-            brush_->SetColor(pal.ink);
-            rt_->FillGeometry(geo, brush_);
-        }
-        geo->Release();
-    }
-
     // 绘制多轨总谱左括号 [
     void DrawSystemBracket(const BracketItem& bk, const Palette& pal) {
-        const float thick = (std::max)(2.2f, static_cast<float>(3.0 * zoom_));
-        const float hook = static_cast<float>(7.0 * zoom_);
+        const float thick = (std::max)(2.2f, static_cast<float>(3.0 * scale_));
+        const float hook = static_cast<float>(7.0 * scale_);
+        const float pad = static_cast<float>(2.0 * scale_);
+        const float hookY = static_cast<float>(6.0 * scale_);
         brush_->SetColor(pal.ink);
-        rt_->FillRectangle(D2D1::RectF(bk.x - thick, bk.topY - 2.0f, bk.x, bk.botY + 2.0f), brush_);
-        rt_->DrawLine(D2D1::Point2F(bk.x - thick * 0.5f, bk.topY - 2.0f),
-                      D2D1::Point2F(bk.x + hook, bk.topY - 6.0f), brush_, thick * 0.7f);
-        rt_->DrawLine(D2D1::Point2F(bk.x - thick * 0.5f, bk.botY + 2.0f),
-                      D2D1::Point2F(bk.x + hook, bk.botY + 6.0f), brush_, thick * 0.7f);
+        rt_->FillRectangle(D2D1::RectF(bk.x - thick, bk.topY - pad, bk.x, bk.botY + pad), brush_);
+        rt_->DrawLine(D2D1::Point2F(bk.x - thick * 0.5f, bk.topY - pad),
+                      D2D1::Point2F(bk.x + hook, bk.topY - hookY), brush_, thick * 0.7f);
+        rt_->DrawLine(D2D1::Point2F(bk.x - thick * 0.5f, bk.botY + pad),
+                      D2D1::Point2F(bk.x + hook, bk.botY + hookY), brush_, thick * 0.7f);
     }
 
     // 无 SMuFL 字体时的精致矢量谱号绘制
     void DrawFallbackClef(const std::wstring& tag, float x, float staffTopY, float lineGap, const Palette& pal) {
         brush_->SetColor(pal.ink);
         const float staffH = lineGap * 4.0f;
-        if (tag == L"CLEF_G") {
+        if (tag == L"CLEF_G" || tag == L"CLEF_G8vb" || tag == L"CLEF_G8va") {
             const float gLineY = staffTopY + lineGap * 3.0f;
             const float cx = x + lineGap * 1.15f;
-            // 竖轴
             rt_->DrawLine(D2D1::Point2F(cx, staffTopY - lineGap * 1.15f),
                           D2D1::Point2F(cx, staffTopY + staffH + lineGap * 1.1f), brush_, (std::max)(1.3f, lineGap * 0.16f));
-            // 顶部细环与 G 线圆涡
             rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, gLineY), lineGap * 0.92f, lineGap * 0.98f),
                              brush_, (std::max)(1.4f, lineGap * 0.18f));
             rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx + lineGap * 0.18f, staffTopY + lineGap * 0.25f),
@@ -1195,18 +1429,40 @@ private:
             rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - lineGap * 0.35f, staffTopY + staffH + lineGap * 1.05f),
                                            lineGap * 0.28f, lineGap * 0.28f),
                              brush_);
-        } else if (tag == L"CLEF_F") {
+            if (tag == L"CLEF_G8vb" || tag == L"CLEF_G8va") {
+                if (auto* fmt = GetFormat(L"Georgia", (std::max)(8.0f, lineGap * 1.05f), false, true, 1)) {
+                    const float oy = (tag == L"CLEF_G8vb") ? (staffTopY + staffH + lineGap * 1.1f) : (staffTopY - lineGap * 2.25f);
+                    rt_->DrawTextW(L"8", 1, fmt, D2D1::RectF(cx - lineGap, oy, cx + lineGap, oy + lineGap * 1.5f), brush_);
+                }
+            }
+        } else if (tag == L"CLEF_F" || tag == L"CLEF_F8vb") {
             const float fLineY = staffTopY + lineGap * 1.0f;
             const float cx = x + lineGap * 1.05f;
             rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - lineGap * 0.45f, fLineY), lineGap * 0.34f, lineGap * 0.34f), brush_);
             rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx - lineGap * 0.05f, fLineY + lineGap * 0.45f),
                                            lineGap * 0.85f, lineGap * 1.15f),
                              brush_, (std::max)(1.6f, lineGap * 0.22f));
-            // 右侧两点
             rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + lineGap * 1.25f, staffTopY + lineGap * 0.55f),
                                            lineGap * 0.22f, lineGap * 0.22f), brush_);
             rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + lineGap * 1.25f, staffTopY + lineGap * 1.45f),
                                            lineGap * 0.22f, lineGap * 0.22f), brush_);
+            if (tag == L"CLEF_F8vb") {
+                if (auto* fmt = GetFormat(L"Georgia", (std::max)(8.0f, lineGap * 1.05f), false, true, 1)) {
+                    const float oy = staffTopY + staffH + lineGap * 0.3f;
+                    rt_->DrawTextW(L"8", 1, fmt, D2D1::RectF(cx - lineGap, oy, cx + lineGap, oy + lineGap * 1.5f), brush_);
+                }
+            }
+        } else if (tag == L"CLEF_C3" || tag == L"CLEF_C4") {
+            // 中音 / 次中音 C 谱号
+            const float midY = (tag == L"CLEF_C4") ? (staffTopY + lineGap * 1.0f) : (staffTopY + lineGap * 2.0f);
+            const float lx = x + lineGap * 0.55f;
+            rt_->FillRectangle(D2D1::RectF(lx, staffTopY, lx + lineGap * 0.38f, staffTopY + staffH), brush_);
+            rt_->DrawLine(D2D1::Point2F(lx + lineGap * 0.62f, staffTopY),
+                          D2D1::Point2F(lx + lineGap * 0.62f, staffTopY + staffH), brush_, (std::max)(1.1f, lineGap * 0.14f));
+            rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(lx + lineGap * 1.15f, midY - lineGap * 0.85f),
+                                           lineGap * 0.55f, lineGap * 0.72f), brush_, (std::max)(1.3f, lineGap * 0.18f));
+            rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(lx + lineGap * 1.15f, midY + lineGap * 0.85f),
+                                           lineGap * 0.55f, lineGap * 0.72f), brush_, (std::max)(1.3f, lineGap * 0.18f));
         } else {
             // 打击乐谱号
             const float rx = x + lineGap * 0.7f;
@@ -1222,9 +1478,12 @@ private:
             rt_->DrawLine(D2D1::Point2F(l.x1, l.y1), D2D1::Point2F(l.x2, l.y2), brush_, l.thickness);
         }
 
-        // 2. 总谱方括号 & 钢琴大括号
+        // 2. 总谱方括号 & 预编译钢琴大括号
         for (const auto& bk : sys.brackets) DrawSystemBracket(bk, pal);
-        for (const auto& br : sys.braces) DrawCurlyBrace(br, pal);
+        if (sys.braceGeo) {
+            brush_->SetColor(pal.ink);
+            rt_->FillGeometry(sys.braceGeo, brush_);
+        }
 
         // 3. 预编译连杠几何
         if (sys.beamGeo) {
@@ -1248,20 +1507,19 @@ private:
         }
         rt_->SetTransform(baseTf);
 
-        // 5. 谱号 / 记号字形
+        // 5. 谱号 / 记号字形（SMuFL 经 IDWriteTextLayout 精确对齐真实 baseline，杜绝垂直错位与裁切）
         for (const auto& g : sys.glyphs) {
             if (g.glyph.rfind(L"CLEF_", 0) == 0) {
-                DrawFallbackClef(g.glyph, g.x, g.baselineY, static_cast<float>(kLineGap * zoom_), pal);
+                DrawFallbackClef(g.glyph, g.x, g.baselineY, static_cast<float>(kLineGap * scale_), pal);
                 continue;
             }
-            const std::wstring& fam = smuflFont_.empty() ? L"Segoe UI Symbol" : smuflFont_;
-            if (auto* fmt = GetFormat(fam, g.size, false, false, g.center ? 1 : 0)) {
-                brush_->SetColor(g.muted ? pal.muted : pal.ink);
-                const float halfW = g.size * 1.4f;
-                D2D1_RECT_F rc = g.center
-                                     ? D2D1::RectF(g.x - halfW, g.baselineY - g.size * 0.85f, g.x + halfW, g.baselineY + g.size * 0.85f)
-                                     : D2D1::RectF(g.x, g.baselineY - g.size * 0.85f, g.x + g.size * 2.5f, g.baselineY + g.size * 0.85f);
-                rt_->DrawTextW(g.glyph.c_str(), static_cast<UINT32>(g.glyph.size()), fmt, rc, brush_);
+            if (!smuflFont_.empty()) {
+                if (const auto* entry = GetGlyphLayout(smuflFont_, g.glyph, g.size)) {
+                    brush_->SetColor(g.muted ? pal.muted : pal.ink);
+                    const float dx = g.center ? (g.x - entry->width * 0.5f) : g.x;
+                    const float dy = g.baselineY - entry->baseline;
+                    rt_->DrawTextLayout(D2D1::Point2F(dx, dy), entry->layout, brush_, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
             }
         }
 
@@ -1280,23 +1538,63 @@ private:
     }
 
     void CompileSystemGeometries(SystemBucket& sys) {
-        if (!d2dFactory_ || sys.beams.empty()) return;
-        ID2D1PathGeometry* geo = nullptr;
-        if (FAILED(d2dFactory_->CreatePathGeometry(&geo)) || !geo) return;
-        ID2D1GeometrySink* sink = nullptr;
-        if (SUCCEEDED(geo->Open(&sink)) && sink) {
-            for (const auto& q : sys.beams) {
-                sink->BeginFigure(q.p0, D2D1_FIGURE_BEGIN_FILLED);
-                sink->AddLine(q.p1);
-                sink->AddLine(q.p2);
-                sink->AddLine(q.p3);
-                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        if (!d2dFactory_) return;
+        if (!sys.beams.empty()) {
+            ID2D1PathGeometry* geo = nullptr;
+            if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo)) && geo) {
+                ID2D1GeometrySink* sink = nullptr;
+                if (SUCCEEDED(geo->Open(&sink)) && sink) {
+                    for (const auto& q : sys.beams) {
+                        sink->BeginFigure(q.p0, D2D1_FIGURE_BEGIN_FILLED);
+                        sink->AddLine(q.p1);
+                        sink->AddLine(q.p2);
+                        sink->AddLine(q.p3);
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    }
+                    sink->Close();
+                    sink->Release();
+                    sys.beamGeo = geo;
+                } else {
+                    geo->Release();
+                }
             }
-            sink->Close();
-            sink->Release();
-            sys.beamGeo = geo;
-        } else {
-            geo->Release();
+        }
+        if (!sys.braces.empty()) {
+            ID2D1PathGeometry* geo = nullptr;
+            if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&geo)) && geo) {
+                ID2D1GeometrySink* sink = nullptr;
+                if (SUCCEEDED(geo->Open(&sink)) && sink) {
+                    const float w = (std::max)(6.0f, static_cast<float>(9.5 * scale_));
+                    for (const auto& br : sys.braces) {
+                        const float midY = (br.topY + br.botY) * 0.5f;
+                        const float h = br.botY - br.topY;
+                        const float x0 = br.x;
+                        sink->BeginFigure(D2D1::Point2F(x0, br.topY), D2D1_FIGURE_BEGIN_FILLED);
+                        sink->AddBezier(D2D1::BezierSegment(
+                            D2D1::Point2F(x0 - w * 1.05f, br.topY + h * 0.08f),
+                            D2D1::Point2F(x0 - w * 0.15f, midY - h * 0.08f),
+                            D2D1::Point2F(x0 - w * 1.15f, midY)));
+                        sink->AddBezier(D2D1::BezierSegment(
+                            D2D1::Point2F(x0 - w * 0.15f, midY + h * 0.08f),
+                            D2D1::Point2F(x0 - w * 1.05f, br.botY - h * 0.08f),
+                            D2D1::Point2F(x0, br.botY)));
+                        sink->AddBezier(D2D1::BezierSegment(
+                            D2D1::Point2F(x0 - w * 0.65f, br.botY - h * 0.10f),
+                            D2D1::Point2F(x0 + w * 0.10f, midY + h * 0.09f),
+                            D2D1::Point2F(x0 - w * 0.72f, midY)));
+                        sink->AddBezier(D2D1::BezierSegment(
+                            D2D1::Point2F(x0 + w * 0.10f, midY - h * 0.09f),
+                            D2D1::Point2F(x0 - w * 0.65f, br.topY + h * 0.10f),
+                            D2D1::Point2F(x0, br.topY)));
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    }
+                    sink->Close();
+                    sink->Release();
+                    sys.braceGeo = geo;
+                } else {
+                    geo->Release();
+                }
+            }
         }
     }
 
@@ -1309,6 +1607,8 @@ private:
         }
 
         zoom_ = std::clamp(prefs_.zoom, 0.55, 1.85);
+        if (dpiScale_ < 0.75 || dpiScale_ > 4.0) dpiScale_ = 1.0;
+        scale_ = zoom_ * dpiScale_;
         titleW_ = ReaperBridge::Utf8ToWide(doc_->title);
 
         // 收集可见乐器轨
@@ -1320,20 +1620,96 @@ private:
             for (const auto& t : doc_->tracks) activeTracks.push_back(&t);
         }
 
-        // 计算每条乐器在系统内的相对 Y 布局
+        // 计算每条乐器在系统内的相对 Y 布局（结合极端上下加线/向上符干/歌词/踏板动态分层，彻底消除文本遮挡）
         struct TrackSlotLayout {
             const LiveTrackPart* track = nullptr;
             double topOff = 0.0;
             double bottomOff = 0.0;
             double staff0Off = 0.0;
             double staff1Off = 0.0; // 仅 isGrandStaff 有效
+            double lyricOff = 0.0;
+            double dynamicOff = 0.0;
+            double pedalOff = 0.0;
         };
         std::vector<TrackSlotLayout> slots;
-        double curOff = 0.0;
-        if (prefs_.showChords && !doc_->chords.empty()) curOff += 22.0;
+        const bool hasChords = prefs_.showChords && !doc_->chords.empty();
+        const bool hasMarkers = !doc_->markers.empty();
+
+        // 预扫描第 0 轨向上伸出高度（上加线 + 向上连杠/符干），决定和弦与段落标记的安全高度
+        double topTrackUpReach = 14.0;
+        if (!activeTracks.empty()) {
+            const auto* tr0 = activeTracks.front();
+            const std::string topClef0 = tr0->isGrandStaff ? "G" : tr0->clef;
+            const double midRelY = kLineGap * 2.0;
+            for (const auto& n : tr0->notes) {
+                if (n.staff != 0 || topClef0 == "PERC") continue;
+                const auto [dia, _alt] = SpellMidi(n.midi, doc_->keyFifths);
+                const double relY = DiatonicToStaffY(dia, topClef0, 0.0);
+                if (relY < 0.0) {
+                    topTrackUpReach = (std::max)(topTrackUpReach, -relY + 10.0);
+                }
+                // 中线以下音符符干向上，或复音/短音符连杠向上可伸出顶线
+                if (relY > midRelY + 0.5) {
+                    const double stemTopRel = relY - 26.0;
+                    if (stemTopRel < 0.0) {
+                        topTrackUpReach = (std::max)(topTrackUpReach, -stemTopRel + 4.0);
+                    }
+                } else if (n.durTick <= static_cast<int>(kTPQ * 0.62) && relY >= kLineGap * 0.5) {
+                    // 短音符编组可能被同组低音拖成向上连杠，预留安全高度
+                    const double estBeamTop = relY - 24.0;
+                    if (estBeamTop < 0.0) {
+                        topTrackUpReach = (std::max)(topTrackUpReach, -estBeamTop + 4.0);
+                    }
+                }
+            }
+        }
+        topTrackUpReach = std::clamp(topTrackUpReach, 14.0, 34.0);
+        const double chordAboveStaff = topTrackUpReach + 16.0;
+        const double markerAboveStaff = chordAboveStaff + (hasChords ? 17.0 : 4.0);
+
+        double curOff = (hasChords || hasMarkers)
+                            ? (markerAboveStaff + 6.0)
+                            : (topTrackUpReach + 16.0);
+        bool anyGrandStaff = false;
 
         for (size_t i = 0; i < activeTracks.size(); ++i) {
             const auto* tr = activeTracks[i];
+            if (tr->isGrandStaff) anyGrandStaff = true;
+
+            // 预扫描轨道上下加线极值与歌词/踏板占用，确保上下轨之间也留足安全空白
+            double maxAboveTopStaff = 0.0;
+            double maxBelowBottomStaff = 0.0;
+            bool trHasLyrics = false;
+            const std::string topClef = tr->isGrandStaff ? "G" : tr->clef;
+            const std::string botClef = tr->isGrandStaff ? "F" : tr->clef;
+            const int botStaffIdx = tr->isGrandStaff ? 1 : 0;
+            for (const auto& n : tr->notes) {
+                if (prefs_.showLyrics && !n.lyric.empty()) trHasLyrics = true;
+                if (n.staff == 0 && topClef != "PERC") {
+                    const auto [dia, _alt] = SpellMidi(n.midi, doc_->keyFifths);
+                    const double relY = DiatonicToStaffY(dia, topClef, 0.0);
+                    if (relY < 0.0) {
+                        maxAboveTopStaff = (std::max)(maxAboveTopStaff, -relY);
+                    }
+                }
+                if (n.staff == botStaffIdx && botClef != "PERC") {
+                    const auto [dia, _alt] = SpellMidi(n.midi, doc_->keyFifths);
+                    const double relY = DiatonicToStaffY(dia, botClef, 0.0);
+                    if (relY > kStaffH) {
+                        maxBelowBottomStaff = (std::max)(maxBelowBottomStaff, relY - kStaffH);
+                    }
+                }
+            }
+            if (i > 0) {
+                const double extraHigh = std::clamp(maxAboveTopStaff, 0.0, 26.0);
+                if (extraHigh > 8.0) {
+                    curOff += (extraHigh - 8.0);
+                }
+            }
+            const double extraLow = std::clamp(maxBelowBottomStaff, 0.0, 38.0);
+            const bool trHasPedals = prefs_.showPedals && !tr->pedals.empty();
+            const bool trHasDynamics = prefs_.showDynamics && !tr->dynamics.empty();
+
             TrackSlotLayout sl;
             sl.track = tr;
             sl.topOff = curOff;
@@ -1341,23 +1717,42 @@ private:
             if (tr->isGrandStaff) {
                 sl.staff1Off = curOff + kStaffH + kGrandInnerGap;
                 sl.bottomOff = sl.staff1Off + kStaffH;
+                // 钢琴大谱表力度按出版规范居中排在高低音谱表之间，远离左手低音与踏板
+                sl.dynamicOff = sl.staff0Off + kStaffH + (kGrandInnerGap - 14.0) * 0.5;
             } else {
                 sl.bottomOff = sl.staff0Off + kStaffH;
+                sl.dynamicOff = sl.bottomOff + (std::max)(8.0, extraLow + 6.0);
             }
+
+            double nextBelow = sl.bottomOff + (std::max)(12.0, extraLow + 8.0);
+            if (!tr->isGrandStaff && trHasDynamics) {
+                sl.dynamicOff = nextBelow;
+                nextBelow += 16.0;
+            }
+            sl.lyricOff = nextBelow;
+            if (trHasLyrics) {
+                nextBelow += 18.0;
+            }
+            sl.pedalOff = nextBelow;
+            if (trHasPedals) {
+                nextBelow += 16.0;
+            }
+
             slots.push_back(sl);
-            curOff = sl.bottomOff + kTrackStaffGap;
+            curOff = (std::max)(sl.bottomOff + kTrackStaffGap, nextBelow + 24.0);
         }
         const double sysInnerH = slots.empty() ? kStaffH : (slots.back().bottomOff - slots.front().topOff);
-        const double sysTotalH = slots.empty() ? 100.0 : (slots.back().bottomOff + 28.0);
+        const double sysTotalH = slots.empty() ? 100.0 : (curOff - 6.0);
 
-        // 估算纸张逻辑宽度（适应视口宽，保持优雅出版比例）
-        const double availLogicW = (std::max)(740.0, (static_cast<double>(viewW_) - kPageDeskPad * 2.0) / zoom_);
+        // 估算纸张逻辑宽度（先按 dpiScale_ 折算为逻辑像素，杜绝高分屏双重放大）
+        const double viewLogicW = static_cast<double>(viewW_) / dpiScale_;
+        const double availLogicW = (std::max)(740.0, (viewLogicW - kPageDeskPad * 2.0 - 14.0) / zoom_);
         const double pageLogicW = (prefs_.layout == VerticalScoreLayout::PagedDorico)
                                       ? std::clamp(availLogicW, 820.0, 1180.0)
                                       : std::clamp(availLogicW, 820.0, 1400.0);
         const double contentW = pageLogicW - kPageMarginLeft - kPageMarginRight;
         const double pageLogicH = (prefs_.layout == VerticalScoreLayout::PagedDorico)
-                                      ? (std::max)(pageLogicW * 1.28, sysTotalH + kPageMarginTop + kPageMarginBottom + 70.0)
+                                      ? (std::max)(pageLogicW * 1.28, sysTotalH + kPageMarginTop + kPageMarginBottom + 76.0)
                                       : 1e9;
 
         // 按小节密度估算每小节所需最小逻辑宽度并自动换行成系统（每行 3..6 小节，类似 Dorico/forScore）
@@ -1371,8 +1766,22 @@ private:
             }
         }
 
+        std::vector<bool> measureShowsTs(static_cast<size_t>(numMeasures), false);
+        for (int mi = 0; mi < numMeasures; ++mi) {
+            measureShowsTs[static_cast<size_t>(mi)] =
+                (mi == 0) ||
+                (doc_->measures[static_cast<size_t>(mi)].num != doc_->measures[static_cast<size_t>(mi - 1)].num ||
+                 doc_->measures[static_cast<size_t>(mi)].den != doc_->measures[static_cast<size_t>(mi - 1)].den);
+        }
+
         const double keySigW = static_cast<double>(std::abs(doc_->keyFifths)) * 7.5 + (doc_->keyFifths != 0 ? 6.0 : 0.0);
-        const double sysHeaderW = 34.0 + keySigW + 18.0; // 谱号 + 调号 + (首小节拍号)
+        const double baseSysHeaderW = 34.0 + keySigW;
+
+        auto measureLeadW = [&](int mi, bool isFirstInSys) noexcept -> double {
+            const bool ts = measureShowsTs[static_cast<size_t>(mi)];
+            if (isFirstInSys) return baseSysHeaderW + (ts ? 22.0 : 8.0);
+            return ts ? 26.0 : 10.0;
+        };
 
         struct SysSpan {
             int firstM = 0;
@@ -1384,13 +1793,14 @@ private:
         while (mCursor < numMeasures) {
             SysSpan sp;
             sp.firstM = mCursor;
-            double accW = sysHeaderW;
+            double accW = 0.0;
             int count = 0;
             while (mCursor < numMeasures) {
                 const int dens = measureNoteDensity[static_cast<size_t>(mCursor)];
                 const double w = std::clamp(118.0 + std::sqrt(static_cast<double>(dens)) * 22.0, 128.0, 290.0);
-                if (count > 0 && (accW + w > contentW || count >= 6)) break;
-                accW += w;
+                const double lead = measureLeadW(mCursor, count == 0);
+                if (count > 0 && (accW + lead + w > contentW || count >= 6)) break;
+                accW += lead + w;
                 sp.weights.push_back(w);
                 ++count;
                 ++mCursor;
@@ -1424,8 +1834,8 @@ private:
             }
         }
 
-        // 开始分页排版每个 System
-        auto Z = [&](double v) noexcept -> float { return static_cast<float>(v * zoom_); };
+        // 开始分页排版每个 System（所有逻辑坐标经 Z 统一映射到物理像素）
+        auto Z = [&](double v) noexcept -> float { return static_cast<float>(v * scale_); };
 
         int curPage = 1;
         double pageTopY = kPageDeskPad;
@@ -1457,31 +1867,32 @@ private:
 
             // 1. 绘制本系统所有五线谱线、左端连谱线、总谱方括号、钢琴大括号、乐器名、谱号与调号
             if (activeTracks.size() >= 2) {
-                bucket.brackets.push_back(BracketItem{Z(sysLeft - 7.0), Z(sysTopStaffY), Z(sysBotStaffY)});
+                const double bracketX = anyGrandStaff ? (sysLeft - 16.0) : (sysLeft - 7.0);
+                bucket.brackets.push_back(BracketItem{Z(bracketX), Z(sysTopStaffY), Z(sysBotStaffY)});
             }
-            // 系统左端贯通竖线
             bucket.lines.push_back(LineItem{Z(sysLeft), Z(sysTopStaffY), Z(sysLeft), Z(sysBotStaffY), (std::max)(1.2f, Z(1.4)), false});
 
             for (const auto& sl : slots) {
                 const double s0Y = curY + sl.staff0Off;
                 for (int li = 0; li < 5; ++li) {
                     const float ly = Z(s0Y + li * kLineGap);
-                    bucket.lines.push_back(LineItem{Z(sysLeft), ly, Z(sysRight), ly, (std::max)(0.85f, Z(0.95)), true});
+                    bucket.lines.push_back(LineItem{Z(sysLeft), ly, Z(sysRight), ly, (std::max)(0.9f, Z(0.95)), true});
                 }
                 if (sl.track->isGrandStaff) {
                     const double s1Y = curY + sl.staff1Off;
                     for (int li = 0; li < 5; ++li) {
                         const float ly = Z(s1Y + li * kLineGap);
-                        bucket.lines.push_back(LineItem{Z(sysLeft), ly, Z(sysRight), ly, (std::max)(0.85f, Z(0.95)), true});
+                        bucket.lines.push_back(LineItem{Z(sysLeft), ly, Z(sysRight), ly, (std::max)(0.9f, Z(0.95)), true});
                     }
                     bucket.braces.push_back(BraceItem{Z(sysLeft - 2.0), Z(s0Y), Z(s1Y + kStaffH)});
                 }
 
-                // 左侧乐器名称（右对齐，清晰优雅）
+                // 左侧乐器名称（右对齐，自动避让总谱方括号与钢琴大括号）
                 const double labelMidY = curY + (sl.topOff + sl.bottomOff) * 0.5 - 7.0;
+                const double labelRightPad = anyGrandStaff ? 30.0 : 20.0;
                 bucket.texts.push_back(TextItem{
                     ReaperBridge::Utf8ToWide(sl.track->name),
-                    Z(pageLeftX + 8.0), Z(labelMidY), Z(kPageMarginLeft - 24.0),
+                    Z(pageLeftX + 6.0), Z(labelMidY), Z(kPageMarginLeft - labelRightPad),
                     (std::max)(9.5f, Z(11.0)), 2, false, false, true, 0,
                 });
 
@@ -1490,13 +1901,30 @@ private:
                     if (!smuflFont_.empty()) {
                         if (clef == "F") {
                             bucket.glyphs.push_back(GlyphItem{L"\xE062", Z(sysLeft + 6.0), Z(stY + kLineGap * 1.0), Z(kStaffH), false, false});
+                        } else if (clef == "F8vb") {
+                            bucket.glyphs.push_back(GlyphItem{L"\xE064", Z(sysLeft + 6.0), Z(stY + kLineGap * 1.0), Z(kStaffH), false, false});
+                        } else if (clef == "G8vb") {
+                            bucket.glyphs.push_back(GlyphItem{L"\xE052", Z(sysLeft + 5.0), Z(stY + kLineGap * 3.0), Z(kStaffH), false, false});
+                        } else if (clef == "G8va") {
+                            bucket.glyphs.push_back(GlyphItem{L"\xE053", Z(sysLeft + 5.0), Z(stY + kLineGap * 3.0), Z(kStaffH), false, false});
+                        } else if (clef == "C3") {
+                            bucket.glyphs.push_back(GlyphItem{L"\xE05C", Z(sysLeft + 6.0), Z(stY + kLineGap * 2.0), Z(kStaffH), false, false});
+                        } else if (clef == "C4") {
+                            bucket.glyphs.push_back(GlyphItem{L"\xE05C", Z(sysLeft + 6.0), Z(stY + kLineGap * 1.0), Z(kStaffH), false, false});
                         } else if (clef == "PERC") {
                             bucket.glyphs.push_back(GlyphItem{L"\xE069", Z(sysLeft + 6.0), Z(stY + kLineGap * 2.0), Z(kStaffH), false, false});
                         } else {
                             bucket.glyphs.push_back(GlyphItem{L"\xE050", Z(sysLeft + 5.0), Z(stY + kLineGap * 3.0), Z(kStaffH), false, false});
                         }
                     } else {
-                        const std::wstring tag = (clef == "F") ? L"CLEF_F" : ((clef == "PERC") ? L"CLEF_P" : L"CLEF_G");
+                        std::wstring tag = L"CLEF_G";
+                        if (clef == "F") tag = L"CLEF_F";
+                        else if (clef == "F8vb") tag = L"CLEF_F8vb";
+                        else if (clef == "G8vb") tag = L"CLEF_G8vb";
+                        else if (clef == "G8va") tag = L"CLEF_G8va";
+                        else if (clef == "C3") tag = L"CLEF_C3";
+                        else if (clef == "C4") tag = L"CLEF_C4";
+                        else if (clef == "PERC") tag = L"CLEF_P";
                         bucket.glyphs.push_back(GlyphItem{tag, Z(sysLeft + 5.0), Z(stY), Z(kStaffH), false, false});
                     }
                     if (doc_->keyFifths != 0 && clef != "PERC") {
@@ -1504,7 +1932,13 @@ private:
                         static constexpr int kFlatG[7]  = {34, 37, 33, 36, 32, 35, 31};
                         const int cnt = (std::min)(7, std::abs(doc_->keyFifths));
                         const bool isSharp = doc_->keyFifths > 0;
-                        const int shift = (clef == "F") ? -14 : 0;
+                        int shift = 0;
+                        if (clef == "F") shift = -14;
+                        else if (clef == "F8vb") shift = -21;
+                        else if (clef == "G8vb") shift = -7;
+                        else if (clef == "G8va") shift = +7;
+                        else if (clef == "C3") shift = -7;
+                        else if (clef == "C4") shift = -7;
                         for (int ki = 0; ki < cnt; ++ki) {
                             const int dia = (isSharp ? kSharpG[ki] : kFlatG[ki]) + shift;
                             const double ay = DiatonicToStaffY(dia, clef, stY);
@@ -1523,33 +1957,44 @@ private:
                 }
             }
 
-            // 首小节左侧小节号 & 速度标记
+            // 首小节左侧小节号（置于高音谱号左上方避开谱号顶环）& 第 1 行速度标记（顶层，高于和弦）
             {
                 wchar_t mbuf[16] = {};
                 std::swprintf(mbuf, 16, L"%d", sp.firstM + 1);
-                bucket.texts.push_back(TextItem{mbuf, Z(sysLeft), Z(sysTopStaffY - 19.0), Z(32.0), Z(9.8), 0, false, true, true, 1});
+                bucket.texts.push_back(TextItem{mbuf, Z(sysLeft - 4.0), Z(sysTopStaffY - 25.0), Z(30.0), Z(9.8), 0, false, true, true, 1});
             }
+            double tempoRightLogicX = sysLeft;
             if (sIdx == 0) {
                 wchar_t tbuf[48] = {};
                 std::swprintf(tbuf, 48, L"♩ = %.0f", doc_->initialBpm);
-                bucket.texts.push_back(TextItem{tbuf, Z(sysLeft + 26.0), Z(sysTopStaffY - 22.0), Z(90.0), Z(11.0), 0, true, false, true, 0});
+                bucket.texts.push_back(TextItem{tbuf, Z(sysLeft), Z(sysTopStaffY - markerAboveStaff), Z(90.0), Z(11.0), 0, true, false, true, 0});
+                tempoRightLogicX = sysLeft + 64.0;
             }
 
-            // 2. 按权重分配本行各小节 X 范围并排版音符
+            // 按轨道维护整行歌词右边界，防止紧邻十六分音符汉字粘连重叠
+            std::vector<double> lastLyricRightByTrack(slots.size(), -1e9);
+
+            // 2. 扣除各小节固定头宽后按权重分配音符净宽，确保非行首拍号不越界且行末齐平
             double sumW = 0.0;
-            for (double w : sp.weights) sumW += w;
+            double sumLeads = 0.0;
+            for (int mi = sp.firstM; mi <= sp.lastM; ++mi) {
+                sumW += sp.weights[static_cast<size_t>(mi - sp.firstM)];
+                sumLeads += measureLeadW(mi, mi == sp.firstM);
+            }
             const bool isLastSys = (sIdx + 1 == sysSpans.size());
-            const double usableW = (sysRight - sysLeft) - sysHeaderW;
+            const double usableW = (std::max)(80.0, (sysRight - sysLeft) - sumLeads);
             const double scaleW = (sumW > 1.0) ? ((isLastSys && sumW < usableW * 0.72) ? 1.0 : (usableW / sumW)) : 1.0;
 
             double mx = sysLeft;
             for (int mi = sp.firstM; mi <= sp.lastM; ++mi) {
                 const bool isFirstInSys = (mi == sp.firstM);
+                const bool showTimeSig = measureShowsTs[static_cast<size_t>(mi)];
                 const auto& m = doc_->measures[static_cast<size_t>(mi)];
+                const double lead = measureLeadW(mi, isFirstInSys);
                 const double rawW = sp.weights[static_cast<size_t>(mi - sp.firstM)] * scaleW;
                 const double mLeft = mx;
-                const double noteLeft = mLeft + (isFirstInSys ? sysHeaderW : 10.0);
-                const double mRight = mLeft + rawW + (isFirstInSys ? sysHeaderW : 0.0);
+                const double noteLeft = mLeft + lead;
+                const double mRight = mLeft + lead + rawW;
                 mx = mRight;
 
                 // 记录小节命中盒
@@ -1566,45 +2011,52 @@ private:
                 }
                 measureBoxes_[mi] = std::move(mb);
 
-                // 拍号（第 1 小节或拍号变化时绘制）
-                const bool showTimeSig = (mi == 0) ||
-                                         (m.num != doc_->measures[static_cast<size_t>(mi - 1)].num ||
-                                          m.den != doc_->measures[static_cast<size_t>(mi - 1)].den);
+                // 拍号（行首画在调号之后、非行首画在小节线右侧内部，绝不压过左侧小节线）
                 if (showTimeSig) {
                     const std::wstring wNum = std::to_wstring(m.num);
                     const std::wstring wDen = std::to_wstring(m.den);
-                    const double tx = noteLeft - 18.0;
+                    const double tx = isFirstInSys ? (noteLeft - 20.0) : (mLeft + 4.0);
                     for (const auto& sl : slots) {
                         auto drawTs = [&](double stY) {
-                            bucket.texts.push_back(TextItem{wNum, Z(tx), Z(stY - 2.0), Z(16.0), Z(16.5), 1, true, false, true, 0});
-                            bucket.texts.push_back(TextItem{wDen, Z(tx), Z(stY + kLineGap * 2.0 - 2.0), Z(16.0), Z(16.5), 1, true, false, true, 0});
+                            bucket.texts.push_back(TextItem{wNum, Z(tx), Z(stY - 2.0), Z(18.0), Z(16.0), 1, true, false, true, 0});
+                            bucket.texts.push_back(TextItem{wDen, Z(tx), Z(stY + kLineGap * 2.0 - 2.0), Z(18.0), Z(16.0), 1, true, false, true, 0});
                         };
                         drawTs(curY + sl.staff0Off);
                         if (sl.track->isGrandStaff) drawTs(curY + sl.staff1Off);
                     }
                 }
 
-                // 段落标记
+                // 段落标记（顶层，位于和弦之上且第 1 小节自动避让速度标记）
                 for (const auto* mk : markersByMeasure[static_cast<size_t>(mi)]) {
+                    const double mkX = (mi == 0) ? (std::max)(noteLeft, tempoRightLogicX + 8.0) : noteLeft;
                     bucket.texts.push_back(TextItem{
                         ReaperBridge::Utf8ToWide(mk->name),
-                        Z(noteLeft), Z(sysTopStaffY - 34.0), Z(140.0), Z(10.5), 0, true, false, false, 0,
+                        Z(mkX), Z(sysTopStaffY - markerAboveStaff), Z(140.0), Z(10.5), 0, true, false, false, 0,
                     });
                 }
 
-                // 共享和弦轨和弦标注
+                // 共享和弦轨和弦标注（动态抬高至所有上加线与向上符干/连杠之上，杜绝横穿遮挡）
                 const int mTicks = (std::max)(1, m.endTick - m.startTick);
-                const double noteSpanW = (std::max)(16.0, (mRight - 10.0) - noteLeft);
+                const double noteSpanW = (std::max)(16.0, (mRight - 18.0) - noteLeft);
                 if (prefs_.showChords) {
+                    double lastChordRightX = -1e9;
                     for (const auto* ch : chordsByMeasure[static_cast<size_t>(mi)]) {
                         const double u = std::clamp(static_cast<double>(ch->tick - m.startTick) / static_cast<double>(mTicks), 0.0, 0.96);
-                        const double cx = noteLeft + u * noteSpanW;
+                        double cx = noteLeft + u * noteSpanW;
+                        if (cx < lastChordRightX + 5.0) cx = lastChordRightX + 5.0;
+                        const double estW = (std::max)(24.0, static_cast<double>(ch->symbol.size()) * 7.4);
+                        lastChordRightX = cx + estW;
                         bucket.texts.push_back(TextItem{
                             ReaperBridge::Utf8ToWide(ch->symbol),
-                            Z(cx - 2.0), Z(sysTopStaffY - 21.0), Z(92.0), Z(11.5), 0, true, false, false, 2,
+                            Z(cx - 2.0), Z(sysTopStaffY - chordAboveStaff), Z(96.0), Z(11.5), 0, true, false, false, 2,
                         });
                     }
                 }
+
+                // 按拍号计算连杠分组周期（支持 3/8, 6/8, 9/8, 12/8 复拍子 3+3 分组）
+                const int beamGroupTicks = (m.den == 8 && (m.num % 3 == 0))
+                                               ? (kTPQ * 3 / 2)
+                                               : (std::max)(kTPQ / 2, (kTPQ * 4) / (std::max)(1, m.den));
 
                 // 逐轨道、逐谱表绘制音符 / 符干 / 连杠 / 临时升降号 / 加线 / 歌词 / 休止符
                 for (size_t ti = 0; ti < slots.size(); ++ti) {
@@ -1616,7 +2068,6 @@ private:
                         const double stY = curY + (stIdx == 0 ? sl.staff0Off : sl.staff1Off);
                         const std::string clef = sl.track->isGrandStaff ? (stIdx == 0 ? "G" : "F") : sl.track->clef;
 
-                        // 按起音时间分和弦柱（ChordColumn）
                         struct ChordCol {
                             int onsetTick = 0;
                             int minDur = kTPQ;
@@ -1641,7 +2092,7 @@ private:
                                 cc.minDur = n->durTick;
                                 const double u = std::clamp(
                                     static_cast<double>(n->onsetTick - m.startTick) / static_cast<double>(mTicks), 0.0, 0.94);
-                                cc.x = noteLeft + 6.0 + u * (noteSpanW - 8.0);
+                                cc.x = (std::min)(noteLeft + 6.0 + u * (noteSpanW - 6.0), (std::max)(noteLeft + 6.0, mRight - 15.0));
                                 cc.notes.push_back(n);
                                 cols.push_back(std::move(cc));
                             }
@@ -1660,79 +2111,130 @@ private:
                             continue;
                         }
 
-                        // 小节内临时变音记号记忆表（按 diatonic pitch）
                         std::unordered_map<int, int> activeAcc;
                         const double midLineY = stY + kLineGap * 2.0;
                         const float headRx = Z(4.7);
                         const float headRy = Z(3.55);
 
                         for (auto& cc : cols) {
+                            struct SpelledNote {
+                                const LiveStaffNote* n = nullptr;
+                                int dia = 0;
+                                int alt = 0;
+                                double ny = 0.0;
+                                double xOff = 0.0;
+                            };
+                            std::vector<SpelledNote> spelled;
+                            spelled.reserve(cc.notes.size());
                             double sumY = 0.0;
                             for (const auto* n : cc.notes) {
                                 const auto [dia, alt] = SpellMidi(n->midi, doc_->keyFifths);
                                 const double ny = (clef == "PERC")
                                                       ? (stY + kLineGap * (1.0 + (n->midi % 5) * 0.5))
                                                       : DiatonicToStaffY(dia, clef, stY);
+                                spelled.push_back(SpelledNote{n, dia, alt, ny, 0.0});
                                 cc.ys.push_back(ny);
                                 cc.minY = (std::min)(cc.minY, ny);
                                 cc.maxY = (std::max)(cc.maxY, ny);
                                 sumY += ny;
+                            }
 
-                                // 音符符头
+                            const double avgY = sumY / static_cast<double>(cc.ys.size());
+                            // 标准五线谱规范：中线（第 3 线）及以上符干向下，中线以下符干向上
+                            cc.stemUp = (avgY > midLineY + 0.5);
+                            cc.stemX = cc.stemUp ? (cc.x + 4.3) : (cc.x - 4.3);
+                            cc.stemTipY = cc.stemUp ? (cc.minY - 26.0) : (cc.maxY + 26.0);
+
+                            // 二度音程符头防重叠水平错位（自下而上检测相邻 diatonic <= 1）
+                            std::sort(spelled.begin(), spelled.end(), [](const SpelledNote& a, const SpelledNote& b) {
+                                return a.dia < b.dia;
+                            });
+                            bool prevShifted = false;
+                            double maxHeadRightOff = 0.0;
+                            double minHeadLeftOff = 0.0;
+                            for (size_t si = 1; si < spelled.size(); ++si) {
+                                if (clef != "PERC" && (spelled[si].dia - spelled[si - 1].dia) <= 1 && !prevShifted) {
+                                    spelled[si].xOff = cc.stemUp ? 8.6 : -8.6;
+                                    prevShifted = true;
+                                } else {
+                                    prevShifted = false;
+                                }
+                                maxHeadRightOff = (std::max)(maxHeadRightOff, spelled[si].xOff);
+                                minHeadLeftOff = (std::min)(minHeadLeftOff, spelled[si].xOff);
+                            }
+
+                            for (const auto& sn : spelled) {
+                                const auto* n = sn.n;
+                                const double hx = cc.x + sn.xOff;
                                 const bool isWhole = (n->durTick >= static_cast<int>(kTPQ * 3.4));
                                 const bool isHalf = (!isWhole && n->durTick >= static_cast<int>(kTPQ * 1.6));
                                 bucket.heads.push_back(NoteheadItem{
-                                    Z(cc.x), Z(ny), isWhole ? headRx * 1.18f : headRx, headRy,
+                                    Z(hx), Z(sn.ny), isWhole ? headRx * 1.18f : headRx, headRy,
                                     isWhole || isHalf, n->onsetTick, n->onsetTick + n->durTick
                                 });
 
-                                // 附点
+                                // 附点（置于整柱最右侧符头之后）
                                 const bool isDotted = (std::abs(n->durTick - kTPQ * 3) < kTPQ / 5) ||
                                                       (std::abs(n->durTick - static_cast<int>(kTPQ * 1.5)) < kTPQ / 6) ||
                                                       (std::abs(n->durTick - static_cast<int>(kTPQ * 0.75)) < kTPQ / 8);
                                 if (isDotted) {
                                     bucket.heads.push_back(NoteheadItem{
-                                        Z(cc.x + 8.5), Z(ny - 1.0), Z(1.5), Z(1.5), false, n->onsetTick, n->onsetTick + n->durTick
+                                        Z(cc.x + maxHeadRightOff + 8.5), Z(sn.ny - 1.0), Z(1.5), Z(1.5),
+                                        false, n->onsetTick, n->onsetTick + n->durTick
                                     });
                                 }
 
                                 // 上/下加线（Ledger lines）
                                 if (clef != "PERC") {
-                                    for (double ly = stY - kLineGap; ly >= ny - 0.5; ly -= kLineGap) {
-                                        bucket.lines.push_back(LineItem{Z(cc.x - 7.5), Z(ly), Z(cc.x + 7.5), Z(ly), (std::max)(0.9f, Z(1.0)), false});
+                                    for (double ly = stY - kLineGap; ly >= sn.ny - 0.5; ly -= kLineGap) {
+                                        bucket.lines.push_back(LineItem{Z(hx - 7.5), Z(ly), Z(hx + 7.5), Z(ly), (std::max)(0.9f, Z(1.0)), false});
                                     }
-                                    for (double ly = stY + kStaffH + kLineGap; ly <= ny + 0.5; ly += kLineGap) {
-                                        bucket.lines.push_back(LineItem{Z(cc.x - 7.5), Z(ly), Z(cc.x + 7.5), Z(ly), (std::max)(0.9f, Z(1.0)), false});
+                                    for (double ly = stY + kStaffH + kLineGap; ly <= sn.ny + 0.5; ly += kLineGap) {
+                                        bucket.lines.push_back(LineItem{Z(hx - 7.5), Z(ly), Z(hx + 7.5), Z(ly), (std::max)(0.9f, Z(1.0)), false});
                                     }
 
-                                    // 临时变音记号
-                                    const int step = ((dia % 7) + 7) % 7;
-                                    const int curAlt = activeAcc.count(dia) ? activeAcc[dia] : KeyDefaultAlter(step, doc_->keyFifths);
-                                    if (alt != curAlt) {
-                                        activeAcc[dia] = alt;
-                                        const wchar_t* accTxt = (alt > 0) ? L"♯" : ((alt < 0) ? L"♭" : L"♮");
-                                        bucket.texts.push_back(TextItem{
-                                            accTxt, Z(cc.x - 14.5), Z(ny - 8.0), Z(12.0), Z(12.0), 1, false, false, false, 0
-                                        });
+                                    // 临时变音记号（有 SMuFL 字体时走精确基线布局，避免位置偏差）
+                                    const int step = ((sn.dia % 7) + 7) % 7;
+                                    const int curAlt = activeAcc.count(sn.dia) ? activeAcc[sn.dia] : KeyDefaultAlter(step, doc_->keyFifths);
+                                    if (sn.alt != curAlt) {
+                                        activeAcc[sn.dia] = sn.alt;
+                                        const double accX = cc.x + minHeadLeftOff - 10.5;
+                                        if (!smuflFont_.empty()) {
+                                            const wchar_t* g = (sn.alt > 0) ? L"\xE262" : ((sn.alt < 0) ? L"\xE260" : L"\xE261");
+                                            bucket.glyphs.push_back(GlyphItem{g, Z(accX), Z(sn.ny), Z(kStaffH * 0.88), false, true});
+                                        } else {
+                                            const wchar_t* accTxt = (sn.alt > 0) ? L"♯" : ((sn.alt < 0) ? L"♭" : L"♮");
+                                            bucket.texts.push_back(TextItem{
+                                                accTxt, Z(accX - 5.5), Z(sn.ny - 8.0), Z(12.0), Z(12.0), 1, false, false, false, 0
+                                            });
+                                        }
                                     }
                                 }
 
-                                // 歌词
+                                // 歌词（动态底部基线 + 水平字距避让，防止十六分音符相邻汉字粘连）
                                 if (prefs_.showLyrics && !n->lyric.empty()) {
+                                    const std::wstring wLyr = ReaperBridge::Utf8ToWide(n->lyric);
+                                    double estW = 0.0;
+                                    for (wchar_t ch : wLyr) {
+                                        estW += (ch > 0x7F) ? 10.6 : 6.2;
+                                    }
+                                    estW = (std::max)(10.6, estW);
+                                    double lyrX = cc.x - estW * 0.5;
+                                    if (lyrX < lastLyricRightByTrack[ti] + 2.6) {
+                                        lyrX = lastLyricRightByTrack[ti] + 2.6;
+                                    }
+                                    const double maxLyrX = (std::max)(mLeft + 2.0, sysRight - estW - 2.0);
+                                    lyrX = std::clamp(lyrX, mLeft + 2.0, maxLyrX);
+                                    lastLyricRightByTrack[ti] = lyrX + estW;
                                     bucket.texts.push_back(TextItem{
-                                        ReaperBridge::Utf8ToWide(n->lyric),
-                                        Z(cc.x - 14.0), Z(stY + kStaffH + 14.0), Z(38.0), Z(10.2), 1, false, false, false, 3,
+                                        wLyr,
+                                        Z(lyrX), Z(curY + sl.lyricOff), Z(estW + 6.0), Z(10.0), 0, false, false, false, 3,
                                     });
                                 }
                             }
-
-                            const double avgY = sumY / static_cast<double>(cc.ys.size());
-                            cc.stemUp = (avgY >= midLineY);
-                            cc.stemX = cc.stemUp ? (cc.x + 4.3) : (cc.x - 4.3);
-                            cc.stemTipY = cc.stemUp ? (cc.minY - 26.0) : (cc.maxY + 26.0);
                         }
 
-                        // 符干与八分/十六分音符自动连杠（按拍分组）
+                        // 符干与八分/十六分音符自动连杠（按拍号分组）
                         size_t ci = 0;
                         while (ci < cols.size()) {
                             auto& c0 = cols[ci];
@@ -1743,43 +2245,48 @@ private:
                             }
                             const bool beamable = (c0.minDur <= static_cast<int>(kTPQ * 0.62));
                             if (beamable) {
-                                const int beatIdx = (c0.onsetTick - m.startTick) / kTPQ;
+                                const int beatIdx = (c0.onsetTick - m.startTick) / beamGroupTicks;
                                 size_t cj = ci + 1;
                                 while (cj < cols.size() &&
                                        cols[cj].minDur <= static_cast<int>(kTPQ * 0.62) &&
-                                       ((cols[cj].onsetTick - m.startTick) / kTPQ) == beatIdx &&
-                                       (cols[cj].x - cols[cj - 1].x) < 58.0) {
+                                       ((cols[cj].onsetTick - m.startTick) / beamGroupTicks) == beatIdx &&
+                                       (cols[cj].x - cols[cj - 1].x) < 62.0) {
                                     ++cj;
                                 }
                                 if (cj - ci >= 2) {
-                                    // 统一整组符干方向
                                     int upVotes = 0;
-                                    for (size_t k = ci; k < cj; ++k) upVotes += cols[k].stemUp ? 1 : -1;
-                                    const bool grpUp = (upVotes >= 0);
-                                    double yStart = grpUp ? (cols[ci].minY - 26.0) : (cols[ci].maxY + 26.0);
-                                    double yEnd = grpUp ? (cols[cj - 1].minY - 26.0) : (cols[cj - 1].maxY + 26.0);
-                                    // 限制斜率避免过陡
-                                    const double maxSlope = 14.0;
-                                    if (std::abs(yEnd - yStart) > maxSlope) {
-                                        const double mid = (yStart + yEnd) * 0.5;
-                                        yStart = mid + ((yStart < yEnd) ? -maxSlope * 0.5 : maxSlope * 0.5);
-                                        yEnd = mid + ((yStart < yEnd) ? maxSlope * 0.5 : -maxSlope * 0.5);
-                                    }
-                                    // 确保每个符头距连杠至少留 16px
+                                    bool has16th = false;
                                     for (size_t k = ci; k < cj; ++k) {
-                                        const double t = static_cast<double>(k - ci) / static_cast<double>(cj - 1 - ci);
-                                        const double by = yStart + (yEnd - yStart) * t;
-                                        if (grpUp && by > cols[k].minY - 16.0) {
-                                            const double d = by - (cols[k].minY - 16.0);
+                                        upVotes += cols[k].stemUp ? 1 : -1;
+                                        if (cols[k].minDur <= static_cast<int>(kTPQ * 0.32)) has16th = true;
+                                    }
+                                    const bool grpUp = (upVotes >= 0);
+                                    const double minClear = has16th ? 24.0 : 20.0;
+                                    const double xA = grpUp ? (cols[ci].x + 4.3) : (cols[ci].x - 4.3);
+                                    const double xB = grpUp ? (cols[cj - 1].x + 4.3) : (cols[cj - 1].x - 4.3);
+                                    double yStart = grpUp ? (cols[ci].minY - minClear - 4.0) : (cols[ci].maxY + minClear + 4.0);
+                                    double yEnd = grpUp ? (cols[cj - 1].minY - minClear - 4.0) : (cols[cj - 1].maxY + minClear + 4.0);
+                                    const double maxSlope = 10.0;
+                                    if (std::abs(yEnd - yStart) > maxSlope) {
+                                        const bool slopeDown = (yEnd > yStart);
+                                        const double mid = (yStart + yEnd) * 0.5;
+                                        yStart = mid + (slopeDown ? -maxSlope * 0.5 : maxSlope * 0.5);
+                                        yEnd = mid + (slopeDown ? maxSlope * 0.5 : -maxSlope * 0.5);
+                                    }
+                                    // 按实际 X 比例确保整组所有符头距连杠（含副连杠）留足净空
+                                    for (size_t k = ci; k < cj; ++k) {
+                                        const double sx = grpUp ? (cols[k].x + 4.3) : (cols[k].x - 4.3);
+                                        const double u = (xB > xA + 0.1) ? ((sx - xA) / (xB - xA)) : 0.0;
+                                        const double by = yStart + (yEnd - yStart) * u;
+                                        if (grpUp && by > cols[k].minY - minClear) {
+                                            const double d = by - (cols[k].minY - minClear);
                                             yStart -= d; yEnd -= d;
-                                        } else if (!grpUp && by < cols[k].maxY + 16.0) {
-                                            const double d = (cols[k].maxY + 16.0) - by;
+                                        } else if (!grpUp && by < cols[k].maxY + minClear) {
+                                            const double d = (cols[k].maxY + minClear) - by;
                                             yStart += d; yEnd += d;
                                         }
                                     }
 
-                                    const double xA = grpUp ? (cols[ci].x + 4.3) : (cols[ci].x - 4.3);
-                                    const double xB = grpUp ? (cols[cj - 1].x + 4.3) : (cols[cj - 1].x - 4.3);
                                     for (size_t k = ci; k < cj; ++k) {
                                         const double sx = grpUp ? (cols[k].x + 4.3) : (cols[k].x - 4.3);
                                         const double u = (xB > xA + 0.1) ? ((sx - xA) / (xB - xA)) : 0.0;
@@ -1796,7 +2303,6 @@ private:
                                         D2D1::Point2F(Z(xB), Z(yEnd + dir * beamThick)),
                                         D2D1::Point2F(Z(xA), Z(yStart + dir * beamThick)),
                                     });
-                                    // 十六分音符副连杠
                                     for (size_t k = ci; k + 1 < cj; ++k) {
                                         if (cols[k].minDur <= static_cast<int>(kTPQ * 0.32) &&
                                             cols[k + 1].minDur <= static_cast<int>(kTPQ * 0.32)) {
@@ -1819,7 +2325,7 @@ private:
                                 }
                             }
 
-                            // 单音符/孤立八分音符符干 + 符尾
+                            // 单音符 / 孤立八分 / 十六分音符符干 + 符尾
                             const double baseY = c0.stemUp ? c0.maxY : c0.minY;
                             bucket.lines.push_back(LineItem{Z(c0.stemX), Z(baseY), Z(c0.stemX), Z(c0.stemTipY), (std::max)(1.0f, Z(1.15)), false});
                             if (beamable) {
@@ -1828,19 +2334,24 @@ private:
                                 bucket.lines.push_back(LineItem{
                                     Z(c0.stemX), Z(fy), Z(c0.stemX + 7.0), Z(fy + d * 10.0), (std::max)(1.4f, Z(1.8)), false
                                 });
+                                if (c0.minDur <= static_cast<int>(kTPQ * 0.32)) {
+                                    bucket.lines.push_back(LineItem{
+                                        Z(c0.stemX), Z(fy + d * 5.2), Z(c0.stemX + 7.0), Z(fy + d * 15.2), (std::max)(1.4f, Z(1.8)), false
+                                    });
+                                }
                             }
                             ++ci;
                         }
                     }
 
-                    // 力度与踏板标注
+                    // 力度与踏板标注（钢琴力度居中于高低音谱表之间，Ped. 位于动态低音避让线之下）
                     if (prefs_.showDynamics) {
                         for (const auto& [dtk, dtxt] : sl.track->dynamics) {
                             if (dtk < m.startTick || dtk >= m.endTick) continue;
                             const double u = std::clamp(static_cast<double>(dtk - m.startTick) / static_cast<double>(mTicks), 0.0, 0.94);
                             bucket.texts.push_back(TextItem{
                                 ReaperBridge::Utf8ToWide(dtxt),
-                                Z(noteLeft + u * noteSpanW), Z(curY + sl.bottomOff + 6.0), Z(42.0), Z(11.0), 0, true, true, true, 0,
+                                Z(noteLeft + u * noteSpanW), Z(curY + sl.dynamicOff), Z(42.0), Z(11.0), 0, true, true, true, 0,
                             });
                         }
                     }
@@ -1849,7 +2360,7 @@ private:
                             if (ps >= m.startTick && ps < m.endTick) {
                                 const double u = std::clamp(static_cast<double>(ps - m.startTick) / static_cast<double>(mTicks), 0.0, 0.94);
                                 bucket.texts.push_back(TextItem{
-                                    L"Ped.", Z(noteLeft + u * noteSpanW), Z(curY + sl.bottomOff + 14.0), Z(36.0), Z(10.0), 0, false, true, true, 1,
+                                    L"Ped.", Z(noteLeft + u * noteSpanW), Z(curY + sl.pedalOff), Z(36.0), Z(10.0), 0, false, true, true, 1,
                                 });
                             }
                         }
@@ -1880,6 +2391,10 @@ private:
 
         docW_ = Z(pageLogicW + kPageDeskPad * 2.0);
         docH_ = Z(finalPageBot + kPageDeskPad);
+        // 布局重建后立即重算播放头与当前小节高亮，避免缩放/重开后消失
+        if (playheadValid_ || playPosSec_ >= 0.0) {
+            UpdatePlayhead(playPosSec_, isPlaying_);
+        }
         (void)sysInnerH;
     }
 
@@ -1891,12 +2406,15 @@ private:
     ID2D1HwndRenderTarget* rt_ = nullptr;
     ID2D1SolidColorBrush* brush_ = nullptr;
     std::map<FmtKey, IDWriteTextFormat*> fmtCache_;
+    std::map<GlyphLayoutKey, GlyphLayoutEntry> glyphLayoutCache_;
     std::wstring smuflFont_;
 
     const LiveScoreSnapshot* doc_ = nullptr;
     VerticalScorePrefs prefs_;
     std::wstring titleW_;
     double zoom_ = 1.0;
+    double dpiScale_ = 1.0;
+    double scale_ = 1.0;
     float viewW_ = 1000.0f;
     float viewH_ = 700.0f;
     float scrollX_ = 0.0f;
@@ -1904,6 +2422,8 @@ private:
     float centerOffsetX_ = 0.0f;
     float docW_ = 1000.0f;
     float docH_ = 800.0f;
+    bool scrollHovered_ = false;
+    bool scrollDragging_ = false;
 
     std::vector<PageRect> pages_;
     std::vector<SystemBucket> systems_;
@@ -1933,19 +2453,31 @@ struct VerticalHookState {
     HWND hookedMidiView = nullptr;
     HWND canvasHwnd = nullptr;
     bool canvasVisible = false;
+    bool midiViewHadClipChildren = false;
+    bool midiViewClipApplied = false;
 
     std::unique_ptr<VerticalScoreRenderer> renderer;
     LiveScoreSnapshot liveDoc;
     std::unordered_set<std::string> hiddenTrackGuids;
 
+    ReaProject* lastProject = nullptr;
     int lastProjStateCount = -2;
     uint64_t lastHarmonyTimelineVer = 0;
+    ULONGLONG pendingRebuildSinceMs = 0;
     bool forceRebuild = true;
 
     float scrollX = 0.0f;
     float scrollY = 0.0f;
     bool draggingLoop = false;
     double dragStartSec = 0.0;
+    bool draggingScrollbar = false;
+    bool hoveringScrollbar = false;
+    bool trackingMouseLeave = false;
+    float scrollbarGrabOffsetY = 0.0f;
+
+    double lastDrawnSec = -1.0;
+    bool lastDrawnPlaying = false;
+    ULONGLONG lastManualScrollMs = 0;
 
     uint64_t timerToken = 0;
     EventBus::Token modeEvtToken = 0;
@@ -1954,6 +2486,54 @@ struct VerticalHookState {
 };
 
 VerticalHookState g_vh;
+
+void ApplyMidiViewClipStyle(HWND mv, bool enable) {
+    if (!mv || !IsWindow(mv)) return;
+    if (enable) {
+        if (!g_vh.midiViewClipApplied) {
+            const LONG_PTR style = GetWindowLongPtrW(mv, GWL_STYLE);
+            g_vh.midiViewHadClipChildren = (style & WS_CLIPCHILDREN) != 0;
+            if (!g_vh.midiViewHadClipChildren) {
+                SetWindowLongPtrW(mv, GWL_STYLE, style | WS_CLIPCHILDREN);
+            }
+            g_vh.midiViewClipApplied = true;
+        }
+    } else if (g_vh.midiViewClipApplied) {
+        if (!g_vh.midiViewHadClipChildren) {
+            const LONG_PTR style = GetWindowLongPtrW(mv, GWL_STYLE);
+            if ((style & WS_CLIPCHILDREN) != 0) {
+                SetWindowLongPtrW(mv, GWL_STYLE, style & ~static_cast<LONG_PTR>(WS_CLIPCHILDREN));
+            }
+        }
+        g_vh.midiViewClipApplied = false;
+        g_vh.midiViewHadClipChildren = false;
+    }
+}
+
+MediaItem* ResolveTrackItemAtSec(MediaTrack* tr, MediaItem* fallbackItem, double sec) {
+    if (tr) {
+        for (const auto& part : g_vh.liveDoc.tracks) {
+            if (part.trackPtr != tr) continue;
+            MediaItem* nearest = part.firstItem;
+            double bestDist = 1e18;
+            for (MediaItem* it : part.items) {
+                if (!it || !GetMediaItemInfo_Value) continue;
+                const double pos = GetMediaItemInfo_Value(it, "D_POSITION");
+                const double len = GetMediaItemInfo_Value(it, "D_LENGTH");
+                if (sec >= pos - 0.05 && sec <= pos + len + 0.05) {
+                    return it;
+                }
+                const double dist = (sec < pos) ? (pos - sec) : (sec - (pos + len));
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    nearest = it;
+                }
+            }
+            if (nearest) return nearest;
+        }
+    }
+    return fallbackItem;
+}
 
 void SavePrefsToStore(const VerticalScorePrefs& p) {
     StateStore::SetBool("score_vertical_hook_enabled", p.enabled, false);
@@ -2001,13 +2581,29 @@ void ClampScroll() {
 void RebuildLiveScoreIfNeeded(bool force) {
     const ProjectSnapshot ps = ProjectContext::Snapshot();
     const HarmonySnapshot hs = HarmonyContext::Snapshot();
-    if (!force && !g_vh.forceRebuild &&
-        ps.stateChangeCount == g_vh.lastProjStateCount &&
-        hs.timelineVersion == g_vh.lastHarmonyTimelineVer) {
-        return;
+    const bool projectSwitched = (ps.project != g_vh.lastProject);
+    const bool stateDirty = (ps.stateChangeCount != g_vh.lastProjStateCount) ||
+                            (hs.timelineVersion != g_vh.lastHarmonyTimelineVer);
+
+    if (!force && !g_vh.forceRebuild && !projectSwitched) {
+        if (!stateDirty) {
+            g_vh.pendingRebuildSinceMs = 0;
+            return;
+        }
+        // 高频工程变更（如拖拽推子或连续选区）合并 120ms 防抖，避免每帧全量扫轨
+        const ULONGLONG now = GetTickCount64();
+        if (g_vh.pendingRebuildSinceMs == 0) {
+            g_vh.pendingRebuildSinceMs = now;
+            return;
+        }
+        if (now - g_vh.pendingRebuildSinceMs < 120) {
+            return;
+        }
     }
 
+    g_vh.pendingRebuildSinceMs = 0;
     g_vh.forceRebuild = false;
+    g_vh.lastProject = ps.project;
     g_vh.lastProjStateCount = ps.stateChangeCount;
     g_vh.lastHarmonyTimelineVer = hs.timelineVersion;
     g_vh.liveDoc = BuildLiveScoreFromReaper(g_vh.hiddenTrackGuids);
@@ -2019,6 +2615,10 @@ void RebuildLiveScoreIfNeeded(bool force) {
     }
     if (g_vh.renderer) {
         g_vh.renderer->SetData(&g_vh.liveDoc, prefs);
+        const double curSec = ps.isPlaying ? ps.playPosSec : ps.editCursorSec;
+        g_vh.renderer->UpdatePlayhead(curSec, ps.isPlaying);
+        g_vh.lastDrawnSec = curSec;
+        g_vh.lastDrawnPlaying = ps.isPlaying;
         ClampScroll();
         if (g_vh.canvasHwnd && g_vh.canvasVisible) {
             InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
@@ -2130,8 +2730,16 @@ LRESULT CALLBACK VerticalCanvasWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
-            BeginPaint(hwnd, &ps);
-            if (g_vh.renderer) g_vh.renderer->Render();
+            HDC dc = BeginPaint(hwnd, &ps);
+            const bool ok = g_vh.renderer && g_vh.renderer->Render();
+            if (!ok && dc) {
+                VerticalScorePrefs prefs = NativeNotationVerticalHook::GetPrefs();
+                HBRUSH br = CreateSolidBrush(prefs.theme == VerticalScoreTheme::DarkStudio ? RGB(24, 25, 29) : RGB(226, 229, 235));
+                if (br) {
+                    FillRect(dc, &ps.rcPaint, br);
+                    DeleteObject(br);
+                }
+            }
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -2145,20 +2753,30 @@ LRESULT CALLBACK VerticalCanvasWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             }
             return 0;
         }
+        case kMsgDpiChanged: {
+            if (g_vh.renderer && g_vh.renderer->UpdateDpiScale()) {
+                ClampScroll();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         case WM_MOUSEWHEEL: {
             const int delta = GET_WHEEL_DELTA_WPARAM(wp);
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const float dpi = g_vh.renderer ? g_vh.renderer->DpiScale() : 1.0f;
             if (ctrl) {
                 VerticalScorePrefs p = NativeNotationVerticalHook::GetPrefs();
                 p.zoom = std::clamp(p.zoom + (delta > 0 ? 0.08 : -0.08), 0.55, 1.85);
                 NativeNotationVerticalHook::SetPrefs(p);
             } else if (shift) {
-                g_vh.scrollX -= static_cast<float>(delta) * 0.75f;
+                g_vh.lastManualScrollMs = GetTickCount64();
+                g_vh.scrollX -= static_cast<float>(delta) * 0.75f * dpi;
                 ClampScroll();
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else {
-                g_vh.scrollY -= static_cast<float>(delta) * 0.85f;
+                g_vh.lastManualScrollMs = GetTickCount64();
+                g_vh.scrollY -= static_cast<float>(delta) * 0.85f * dpi;
                 ClampScroll();
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
@@ -2169,21 +2787,72 @@ LRESULT CALLBACK VerticalCanvasWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             if (!g_vh.renderer) return 0;
             const float x = static_cast<float>(GET_X_LPARAM(lp));
             const float y = static_cast<float>(GET_Y_LPARAM(lp));
+
+            // 1. 优先判定自绘垂直滚动条拖拽与轨道点击跳转
+            const auto sb = g_vh.renderer->ComputeScrollbar();
+            if (sb.visible && x >= sb.track.left && x <= sb.track.right && y >= sb.track.top && y <= sb.track.bottom) {
+                g_vh.lastManualScrollMs = GetTickCount64();
+                g_vh.draggingScrollbar = true;
+                g_vh.hoveringScrollbar = true;
+                g_vh.renderer->SetScrollbarState(true, true);
+                SetCapture(hwnd);
+                const float thumbH = sb.thumb.bottom - sb.thumb.top;
+                const float trackSpan = (std::max)(1.0f, (sb.track.bottom - sb.track.top) - thumbH);
+                if (y >= sb.thumb.top && y <= sb.thumb.bottom) {
+                    g_vh.scrollbarGrabOffsetY = y - sb.thumb.top;
+                } else {
+                    g_vh.scrollbarGrabOffsetY = thumbH * 0.5f;
+                    const float newTop = std::clamp(y - g_vh.scrollbarGrabOffsetY, sb.track.top, sb.track.bottom - thumbH);
+                    g_vh.scrollY = ((newTop - sb.track.top) / trackSpan) * sb.maxScrollY;
+                    ClampScroll();
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+
+            // 2. 谱面点击定位光标并允许拖拽设置循环选区
             const auto hit = g_vh.renderer->HitTest(x, y);
             if (hit.hit) {
                 g_vh.draggingLoop = true;
                 g_vh.dragStartSec = hit.sec;
                 SetCapture(hwnd);
                 if (SetEditCurPos2) SetEditCurPos2(nullptr, hit.sec, true, false);
-                g_vh.renderer->UpdatePlayhead(hit.sec, ProjectContext::Snapshot().isPlaying);
+                const bool playing = ProjectContext::Snapshot().isPlaying;
+                g_vh.renderer->UpdatePlayhead(hit.sec, playing);
+                g_vh.lastDrawnSec = hit.sec;
+                g_vh.lastDrawnPlaying = playing;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         }
         case WM_MOUSEMOVE: {
-            if (g_vh.draggingLoop && g_vh.renderer && GetSet_LoopTimeRange2) {
-                const float x = static_cast<float>(GET_X_LPARAM(lp));
-                const float y = static_cast<float>(GET_Y_LPARAM(lp));
+            if (!g_vh.renderer) return 0;
+            const float x = static_cast<float>(GET_X_LPARAM(lp));
+            const float y = static_cast<float>(GET_Y_LPARAM(lp));
+
+            if (!g_vh.trackingMouseLeave) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                if (TrackMouseEvent(&tme)) g_vh.trackingMouseLeave = true;
+            }
+
+            if (g_vh.draggingScrollbar) {
+                const auto sb = g_vh.renderer->ComputeScrollbar();
+                if (sb.visible) {
+                    g_vh.lastManualScrollMs = GetTickCount64();
+                    const float thumbH = sb.thumb.bottom - sb.thumb.top;
+                    const float trackSpan = (std::max)(1.0f, (sb.track.bottom - sb.track.top) - thumbH);
+                    const float newTop = std::clamp(y - g_vh.scrollbarGrabOffsetY, sb.track.top, sb.track.bottom - thumbH);
+                    g_vh.scrollY = ((newTop - sb.track.top) / trackSpan) * sb.maxScrollY;
+                    ClampScroll();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            if (g_vh.draggingLoop && GetSet_LoopTimeRange2) {
                 const auto hit = g_vh.renderer->HitTest(x, y);
                 if (hit.hit && std::abs(hit.sec - g_vh.dragStartSec) > 0.15) {
                     double s1 = (std::min)(g_vh.dragStartSec, hit.sec);
@@ -2192,26 +2861,73 @@ LRESULT CALLBACK VerticalCanvasWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                     g_vh.renderer->SetLoopRange(s1, s2);
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
+                return 0;
+            }
+
+            // 滚动条悬停反馈
+            const auto sb = g_vh.renderer->ComputeScrollbar();
+            const bool overSb = sb.visible && x >= sb.track.left && x <= sb.track.right &&
+                                y >= sb.track.top && y <= sb.track.bottom;
+            if (overSb != g_vh.hoveringScrollbar) {
+                g_vh.hoveringScrollbar = overSb;
+                g_vh.renderer->SetScrollbarState(overSb, false);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE: {
+            g_vh.trackingMouseLeave = false;
+            if (g_vh.hoveringScrollbar && !g_vh.draggingScrollbar) {
+                g_vh.hoveringScrollbar = false;
+                if (g_vh.renderer) g_vh.renderer->SetScrollbarState(false, false);
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
         }
         case WM_LBUTTONUP: {
+            if (g_vh.draggingScrollbar) {
+                g_vh.draggingScrollbar = false;
+                if (g_vh.renderer) g_vh.renderer->SetScrollbarState(g_vh.hoveringScrollbar, false);
+                if (GetCapture() == hwnd) ReleaseCapture();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (g_vh.draggingLoop) {
                 g_vh.draggingLoop = false;
                 if (GetCapture() == hwnd) ReleaseCapture();
             }
             return 0;
         }
+        case WM_CAPTURECHANGED: {
+            g_vh.draggingLoop = false;
+            if (g_vh.draggingScrollbar) {
+                g_vh.draggingScrollbar = false;
+                if (g_vh.renderer) g_vh.renderer->SetScrollbarState(false, false);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         case WM_LBUTTONDBLCLK: {
-            // 双击某条谱表小节 -> 定位光标并切回原生钢琴卷帘直接编辑该轨
+            // 双击某条谱表小节 -> 精确选中该轨对应 MIDI Item、定位光标并切回原生钢琴卷帘直接编辑
             if (g_vh.renderer) {
                 const float x = static_cast<float>(GET_X_LPARAM(lp));
                 const float y = static_cast<float>(GET_Y_LPARAM(lp));
                 const auto hit = g_vh.renderer->HitTest(x, y);
                 if (hit.hit) {
+                    MediaItem* targetItem = ResolveTrackItemAtSec(hit.trackPtr, hit.firstItem, hit.sec);
+                    if (hit.trackPtr && SetOnlyTrackSelected) {
+                        SetOnlyTrackSelected(hit.trackPtr);
+                    }
+                    if (targetItem && Main_OnCommandEx && SetMediaItemSelected) {
+                        Main_OnCommandEx(kMainCmdUnselectAllItems, 0, nullptr);
+                        SetMediaItemSelected(targetItem, true);
+                        if (UpdateArrange) UpdateArrange();
+                        Main_OnCommandEx(kMainCmdOpenMidiEditor, 0, nullptr);
+                    }
                     if (SetEditCurPos2) SetEditCurPos2(nullptr, hit.sec, true, false);
-                    if (g_vh.hookedEditor && MIDIEditor_OnCommand) {
-                        MIDIEditor_OnCommand(g_vh.hookedEditor, kMidiCmdModePianoRoll);
+                    HWND ed = (MIDIEditor_GetActive && MIDIEditor_GetActive()) ? MIDIEditor_GetActive() : g_vh.hookedEditor;
+                    if (ed && IsWindow(ed) && MIDIEditor_OnCommand) {
+                        MIDIEditor_OnCommand(ed, kMidiCmdModePianoRoll);
                     }
                 }
             }
@@ -2224,37 +2940,84 @@ LRESULT CALLBACK VerticalCanvasWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             return 0;
         }
         case WM_KEYDOWN: {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const float dpi = g_vh.renderer ? g_vh.renderer->DpiScale() : 1.0f;
             if (wp == VK_SPACE && Main_OnCommandEx) {
                 Main_OnCommandEx(kMainCmdPlayStop, 0, nullptr);
                 return 0;
             }
+            if (ctrl && (wp == VK_OEM_PLUS || wp == VK_ADD)) {
+                VerticalScorePrefs p = NativeNotationVerticalHook::GetPrefs();
+                p.zoom = std::clamp(p.zoom + 0.10, 0.55, 1.85);
+                NativeNotationVerticalHook::SetPrefs(p);
+                return 0;
+            }
+            if (ctrl && (wp == VK_OEM_MINUS || wp == VK_SUBTRACT)) {
+                VerticalScorePrefs p = NativeNotationVerticalHook::GetPrefs();
+                p.zoom = std::clamp(p.zoom - 0.10, 0.55, 1.85);
+                NativeNotationVerticalHook::SetPrefs(p);
+                return 0;
+            }
+            if (ctrl && (wp == '0' || wp == VK_NUMPAD0)) {
+                VerticalScorePrefs p = NativeNotationVerticalHook::GetPrefs();
+                p.zoom = 1.0;
+                NativeNotationVerticalHook::SetPrefs(p);
+                return 0;
+            }
             if (wp == VK_PRIOR) {
                 RECT rc{}; GetClientRect(hwnd, &rc);
+                g_vh.lastManualScrollMs = GetTickCount64();
                 g_vh.scrollY -= static_cast<float>(rc.bottom - rc.top) * 0.85f;
                 ClampScroll(); InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
             if (wp == VK_NEXT) {
                 RECT rc{}; GetClientRect(hwnd, &rc);
+                g_vh.lastManualScrollMs = GetTickCount64();
                 g_vh.scrollY += static_cast<float>(rc.bottom - rc.top) * 0.85f;
                 ClampScroll(); InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (wp == VK_UP) {
+                g_vh.lastManualScrollMs = GetTickCount64();
+                g_vh.scrollY -= 64.0f * dpi;
+                ClampScroll(); InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == VK_DOWN) {
+                g_vh.lastManualScrollMs = GetTickCount64();
+                g_vh.scrollY += 64.0f * dpi;
+                ClampScroll(); InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (wp == VK_HOME) {
+                g_vh.lastManualScrollMs = GetTickCount64();
                 g_vh.scrollY = 0.0f;
                 ClampScroll(); InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (wp == VK_END && g_vh.renderer) {
+                g_vh.lastManualScrollMs = GetTickCount64();
+                g_vh.scrollY = g_vh.renderer->DocHeight();
+                ClampScroll(); InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (g_vh.hookedEditor && IsWindow(g_vh.hookedEditor)) {
-                SendMessageW(g_vh.hookedEditor, msg, wp, lp);
+                PostMessageW(g_vh.hookedEditor, msg, wp, lp);
                 return 0;
             }
             break;
         }
         case WM_SYSKEYDOWN: {
-            // Alt+1 等原生 MIDI 编辑器快捷键无缝透传给宿主
+            // 直接响应 Alt+1/2/3 原生视图切换，避免焦点在子画布时被吞键
+            if (g_vh.hookedEditor && IsWindow(g_vh.hookedEditor) && MIDIEditor_OnCommand) {
+                if (wp == '1') { MIDIEditor_OnCommand(g_vh.hookedEditor, kMidiCmdModePianoRoll); return 0; }
+                if (wp == '2') { MIDIEditor_OnCommand(g_vh.hookedEditor, kMidiCmdModeNamedNotes); return 0; }
+                if (wp == '3') { MIDIEditor_OnCommand(g_vh.hookedEditor, kMidiCmdModeEventList); return 0; }
+            }
             if (g_vh.hookedEditor && IsWindow(g_vh.hookedEditor)) {
-                return SendMessageW(g_vh.hookedEditor, msg, wp, lp);
+                PostMessageW(g_vh.hookedEditor, msg, wp, lp);
+                return 0;
             }
             break;
         }
@@ -2263,20 +3026,113 @@ LRESULT CALLBACK VerticalCanvasWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             g_vh.renderer.reset();
             g_vh.canvasHwnd = nullptr;
             g_vh.canvasVisible = false;
+            g_vh.draggingLoop = false;
+            g_vh.draggingScrollbar = false;
+            g_vh.hoveringScrollbar = false;
+            g_vh.trackingMouseLeave = false;
             return 0;
         }
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-LRESULT CALLBACK MidiViewSizeSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR /*uid*/, DWORD_PTR /*ref*/) {
-    if (msg == WM_SIZE && g_vh.canvasHwnd && IsWindow(g_vh.canvasHwnd)) {
-        const int w = LOWORD(lp);
-        const int h = HIWORD(lp);
-        if (w > 0 && h > 0) {
-            MoveWindow(g_vh.canvasHwnd, 0, 0, w, h, FALSE);
+void HideCanvasOverlay() {
+    if (g_vh.canvasHwnd && IsWindow(g_vh.canvasHwnd)) {
+        if (GetCapture() == g_vh.canvasHwnd) ReleaseCapture();
+        if (g_vh.canvasVisible) {
+            ShowWindow(g_vh.canvasHwnd, SW_HIDE);
         }
+    }
+    const bool wasVisible = g_vh.canvasVisible;
+    g_vh.canvasVisible = false;
+    g_vh.draggingLoop = false;
+    g_vh.draggingScrollbar = false;
+    g_vh.hoveringScrollbar = false;
+    g_vh.trackingMouseLeave = false;
+    if (g_vh.hookedMidiView && IsWindow(g_vh.hookedMidiView)) {
+        ApplyMidiViewClipStyle(g_vh.hookedMidiView, false);
+        if (wasVisible) {
+            InvalidateRect(g_vh.hookedMidiView, nullptr, TRUE);
+        }
+    }
+}
+
+void ActivateCanvasOverlayOnHost(HWND host) {
+    static thread_local bool s_inActivate = false;
+    if (s_inActivate) return;
+    if (!host || !IsWindow(host) || !g_vh.canvasHwnd || !IsWindow(g_vh.canvasHwnd)) return;
+
+    s_inActivate = true;
+    ApplyMidiViewClipStyle(host, true);
+    RECT rc{};
+    GetClientRect(host, &rc);
+    const int w = (std::max)(1, static_cast<int>(rc.right - rc.left));
+    const int h = (std::max)(1, static_cast<int>(rc.bottom - rc.top));
+    SetWindowPos(g_vh.canvasHwnd, HWND_TOP, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    if (g_vh.renderer) {
+        g_vh.renderer->Resize(w, h);
+    }
+    g_vh.canvasVisible = true;
+    g_vh.lastDrawnSec = -1.0;
+    // 在显示画布之前同步完成首次数据构建，避免首帧闪白板
+    if (g_vh.liveDoc.Empty() || g_vh.forceRebuild) {
+        RebuildLiveScoreIfNeeded(true);
+    } else {
+        RebuildLiveScoreIfNeeded(false);
+    }
+    ShowWindow(g_vh.canvasHwnd, SW_SHOWNA);
+    RedrawWindow(g_vh.canvasHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    s_inActivate = false;
+}
+
+LRESULT CALLBACK MidiViewSizeSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR /*uid*/, DWORD_PTR /*ref*/) {
+    // 在 midiscoreview 即将显示瞬间（首帧 WM_PAINT 之前）同步激活垂直总谱覆盖层，杜绝先闪原生水平乐谱
+    if (msg == WM_SHOWWINDOW && wp == TRUE) {
+        if (NativeNotationVerticalHook::IsEnabled() && !g_vh.canvasVisible) {
+            ActivateCanvasOverlayOnHost(hwnd);
+        }
+    } else if (msg == WM_WINDOWPOSCHANGING && lp != 0) {
+        auto* pos = reinterpret_cast<const WINDOWPOS*>(lp);
+        if ((pos->flags & SWP_SHOWWINDOW) != 0 && NativeNotationVerticalHook::IsEnabled() && !g_vh.canvasVisible) {
+            ActivateCanvasOverlayOnHost(hwnd);
+        } else if ((pos->flags & SWP_HIDEWINDOW) != 0 && g_vh.canvasVisible) {
+            HideCanvasOverlay();
+        }
+    }
+
+    const bool overlayActive = g_vh.canvasVisible && g_vh.canvasHwnd && IsWindow(g_vh.canvasHwnd);
+    if (overlayActive) {
+        if (msg == WM_ERASEBKGND) {
+            return 1;
+        }
+        if (msg == WM_PAINT) {
+            // 覆盖激活时吃掉宿主 midiscoreview 自身 LICE BitBlt 重绘，彻底杜绝 D2D/GDI 互相冲刷闪烁
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+
+    if (msg == WM_SIZE || msg == WM_WINDOWPOSCHANGED) {
+        const LRESULT ret = DefSubclassProc(hwnd, msg, wp, lp);
+        if (g_vh.canvasHwnd && IsWindow(g_vh.canvasHwnd)) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            const int w = static_cast<int>(rc.right - rc.left);
+            const int h = static_cast<int>(rc.bottom - rc.top);
+            if (w > 0 && h > 0) {
+                SetWindowPos(g_vh.canvasHwnd, HWND_TOP, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            }
+        }
+        return ret;
+    }
+
+    if (msg == WM_SHOWWINDOW && wp == FALSE && g_vh.canvasVisible) {
+        HideCanvasOverlay();
     } else if (msg == WM_NCDESTROY) {
+        g_vh.midiViewClipApplied = false;
+        g_vh.midiViewHadClipChildren = false;
         if (g_vh.canvasHwnd && IsWindow(g_vh.canvasHwnd)) {
             DestroyWindow(g_vh.canvasHwnd);
         }
@@ -2289,35 +3145,46 @@ LRESULT CALLBACK MidiViewSizeSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
 void DetachHookedMidiView(bool isProcessTerminating) {
     if (!isProcessTerminating) {
+        if (g_vh.hookedMidiView && IsWindow(g_vh.hookedMidiView)) {
+            ApplyMidiViewClipStyle(g_vh.hookedMidiView, false);
+        }
         if (g_vh.canvasHwnd && IsWindow(g_vh.canvasHwnd)) {
             DestroyWindow(g_vh.canvasHwnd);
         }
         if (g_vh.hookedMidiView && IsWindow(g_vh.hookedMidiView)) {
             RemoveWindowSubclass(g_vh.hookedMidiView, MidiViewSizeSubclassProc, kMidiViewHookSubclassId);
+            InvalidateRect(g_vh.hookedMidiView, nullptr, TRUE);
         }
     }
     g_vh.canvasHwnd = nullptr;
     g_vh.canvasVisible = false;
+    g_vh.midiViewClipApplied = false;
+    g_vh.midiViewHadClipChildren = false;
     g_vh.hookedMidiView = nullptr;
     g_vh.hookedEditor = nullptr;
+    g_vh.lastDrawnSec = -1.0;
+    g_vh.lastDrawnPlaying = false;
     g_vh.renderer.reset();
 }
 
-void EnsureCanvasAttached(HWND editorHwnd, HWND midiViewHwnd) {
-    if (g_vh.hookedMidiView == midiViewHwnd && g_vh.canvasHwnd && IsWindow(g_vh.canvasHwnd)) {
+bool EnsureCanvasAttached(HWND editorHwnd, HWND midiViewHwnd) {
+    if (g_vh.hookedMidiView == midiViewHwnd && g_vh.canvasHwnd && IsWindow(g_vh.canvasHwnd) && g_vh.renderer) {
         g_vh.hookedEditor = editorHwnd;
         RECT rc{};
         GetClientRect(midiViewHwnd, &rc);
         RECT crc{};
         GetClientRect(g_vh.canvasHwnd, &crc);
-        if ((rc.right - rc.left) != (crc.right - crc.left) || (rc.bottom - rc.top) != (crc.bottom - crc.top)) {
-            MoveWindow(g_vh.canvasHwnd, 0, 0, rc.right - rc.left, rc.bottom - rc.top, FALSE);
+        const int w = static_cast<int>(rc.right - rc.left);
+        const int h = static_cast<int>(rc.bottom - rc.top);
+        if (w > 0 && h > 0 &&
+            (w != (crc.right - crc.left) || h != (crc.bottom - crc.top))) {
+            SetWindowPos(g_vh.canvasHwnd, HWND_TOP, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOCOPYBITS);
         }
-        return;
+        return true;
     }
 
     DetachHookedMidiView(false);
-    if (!midiViewHwnd || !IsWindow(midiViewHwnd)) return;
+    if (!midiViewHwnd || !IsWindow(midiViewHwnd)) return false;
 
     HINSTANCE hi = ReaperBridge::SelfInstance();
     if (!g_vh.canvasClsReg) {
@@ -2328,7 +3195,9 @@ void EnsureCanvasAttached(HWND editorHwnd, HWND midiViewHwnd) {
         wc.hInstance = hi;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = kCanvasWndClass;
-        if (RegisterClassExW(&wc)) g_vh.canvasClsReg = true;
+        if (RegisterClassExW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+            g_vh.canvasClsReg = true;
+        }
     }
 
     SetWindowSubclass(midiViewHwnd, MidiViewSizeSubclassProc, kMidiViewHookSubclassId, 0);
@@ -2339,21 +3208,30 @@ void EnsureCanvasAttached(HWND editorHwnd, HWND midiViewHwnd) {
 
     HWND cv = CreateWindowExW(
         0, kCanvasWndClass, L"",
-        WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP,
+        WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_TABSTOP,
         0, 0, w, h,
         midiViewHwnd, nullptr, hi, nullptr);
     if (!cv) {
         RemoveWindowSubclass(midiViewHwnd, MidiViewSizeSubclassProc, kMidiViewHookSubclassId);
-        return;
+        return false;
+    }
+
+    auto renderer = std::make_unique<VerticalScoreRenderer>();
+    if (!renderer->Initialize(cv)) {
+        // D2D 初始化失败时立即安全回退，绝不留下空白子窗口遮死原生乐谱视图
+        DestroyWindow(cv);
+        RemoveWindowSubclass(midiViewHwnd, MidiViewSizeSubclassProc, kMidiViewHookSubclassId);
+        return false;
     }
 
     g_vh.hookedEditor = editorHwnd;
     g_vh.hookedMidiView = midiViewHwnd;
     g_vh.canvasHwnd = cv;
-    g_vh.renderer = std::make_unique<VerticalScoreRenderer>();
-    g_vh.renderer->Initialize(cv);
+    g_vh.renderer = std::move(renderer);
     g_vh.renderer->Resize(w, h);
+    g_vh.lastDrawnSec = -1.0;
     g_vh.forceRebuild = true;
+    return true;
 }
 
 void SyncVerticalScoreOverlayTick() {
@@ -2364,35 +3242,46 @@ void SyncVerticalScoreOverlayTick() {
     }
 
     const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
-    const bool wantOverlay = p.enabled &&
-                             ms.editorHwnd != nullptr &&
-                             ms.midiViewHwnd != nullptr &&
-                             ms.mode == MidiViewMode::Notation;
+
+    // 只要 MIDI 编辑器存在 midiscoreview（哪怕当前还在钢琴卷帘模式），提前预挂载隐藏画布与子类化，
+    // 确保切入乐谱模式收到 WM_SHOWWINDOW 的同一毫秒即刻接管，彻底消除先闪一帧原生视图。
+    if (p.enabled && ms.editorHwnd && ms.scoreViewHwnd && IsWindow(ms.scoreViewHwnd) &&
+        g_vh.hookedMidiView != ms.scoreViewHwnd) {
+        EnsureCanvasAttached(ms.editorHwnd, ms.scoreViewHwnd);
+    }
+
+    HWND targetEditor = ms.editorHwnd;
+    HWND targetHost = nullptr;
+    if (ms.scoreViewHwnd && IsWindow(ms.scoreViewHwnd) && IsWindowVisible(ms.scoreViewHwnd)) {
+        targetHost = ms.scoreViewHwnd;
+    } else if (ms.mode == MidiViewMode::Notation &&
+               ms.midiViewHwnd && IsWindow(ms.midiViewHwnd) && IsWindowVisible(ms.midiViewHwnd)) {
+        targetHost = ms.midiViewHwnd;
+    } else if (!ms.editorHwnd &&
+               g_vh.hookedEditor && IsWindow(g_vh.hookedEditor) &&
+               g_vh.hookedMidiView && IsWindow(g_vh.hookedMidiView) && IsWindowVisible(g_vh.hookedMidiView)) {
+        // 焦点临时切到主窗口/混音台等非 MIDI 编辑器面板时，只要原 midiscoreview 仍可见则保持画面不闪烁
+        targetEditor = g_vh.hookedEditor;
+        targetHost = g_vh.hookedMidiView;
+    }
+
+    const bool wantOverlay = p.enabled && targetEditor != nullptr && targetHost != nullptr;
 
     if (!wantOverlay) {
-        if (g_vh.canvasHwnd && IsWindow(g_vh.canvasHwnd) && g_vh.canvasVisible) {
-            ShowWindow(g_vh.canvasHwnd, SW_HIDE);
-            g_vh.canvasVisible = false;
-            if (g_vh.hookedMidiView && IsWindow(g_vh.hookedMidiView)) {
-                InvalidateRect(g_vh.hookedMidiView, nullptr, TRUE);
-            }
-        }
+        HideCanvasOverlay();
         return;
     }
 
-    EnsureCanvasAttached(ms.editorHwnd, ms.midiViewHwnd);
+    if (!EnsureCanvasAttached(targetEditor, targetHost)) return;
     if (!g_vh.canvasHwnd || !IsWindow(g_vh.canvasHwnd)) return;
 
     if (!g_vh.canvasVisible) {
-        ShowWindow(g_vh.canvasHwnd, SW_SHOW);
-        BringWindowToTop(g_vh.canvasHwnd);
-        g_vh.canvasVisible = true;
-        g_vh.forceRebuild = true;
+        ActivateCanvasOverlayOnHost(targetHost);
     }
 
     RebuildLiveScoreIfNeeded(false);
 
-    // 同步循环区与实时 60fps 播放指针
+    // 同步循环区与实时播放指针（取消函数内 static 节流，保证重开/缩放后立即可见）
     const ProjectSnapshot ps = ProjectContext::Snapshot();
     if (g_vh.renderer) {
         double ls = 0.0, le = 0.0;
@@ -2400,22 +3289,30 @@ void SyncVerticalScoreOverlayTick() {
         g_vh.renderer->SetLoopRange(ls, le);
 
         const double curSec = ps.isPlaying ? ps.playPosSec : ps.editCursorSec;
-        static double s_lastDrawnSec = -1.0;
-        static bool s_lastPlaying = false;
-        if (std::abs(curSec - s_lastDrawnSec) > 0.004 || ps.isPlaying != s_lastPlaying) {
-            s_lastDrawnSec = curSec;
-            s_lastPlaying = ps.isPlaying;
+        const bool needPlayheadRedraw = (std::abs(curSec - g_vh.lastDrawnSec) > 0.004) ||
+                                        (ps.isPlaying != g_vh.lastDrawnPlaying);
+        bool scrolled = false;
+        if (needPlayheadRedraw) {
+            g_vh.lastDrawnSec = curSec;
+            g_vh.lastDrawnPlaying = ps.isPlaying;
             g_vh.renderer->UpdatePlayhead(curSec, ps.isPlaying);
-            if (ps.isPlaying && p.followPlayback) {
-                RECT rc{};
-                GetClientRect(g_vh.canvasHwnd, &rc);
-                const float targetY = g_vh.renderer->ComputeAutoScrollY(
-                    g_vh.renderer->CurrentMeasure(), static_cast<float>(rc.bottom - rc.top));
-                if (std::abs(targetY - g_vh.scrollY) > 2.0f) {
-                    g_vh.scrollY += (targetY - g_vh.scrollY) * 0.28f;
-                    ClampScroll();
-                }
+        }
+
+        const bool manualScrollCooldown = (GetTickCount64() - g_vh.lastManualScrollMs) < 2500;
+        if (ps.isPlaying && p.followPlayback && !manualScrollCooldown &&
+            !g_vh.draggingScrollbar && !g_vh.draggingLoop) {
+            RECT rc{};
+            GetClientRect(g_vh.canvasHwnd, &rc);
+            const float targetY = g_vh.renderer->ComputeAutoScrollY(
+                g_vh.renderer->CurrentMeasure(), static_cast<float>(rc.bottom - rc.top));
+            if (std::abs(targetY - g_vh.scrollY) > 2.0f) {
+                g_vh.scrollY += (targetY - g_vh.scrollY) * 0.28f;
+                ClampScroll();
+                scrolled = true;
             }
+        }
+
+        if (needPlayheadRedraw || scrolled) {
             InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
         }
     }
@@ -2491,6 +3388,10 @@ void NativeNotationVerticalHook::SetPrefs(const VerticalScorePrefs& prefs) {
 
 void NativeNotationVerticalHook::RequestRebuild() {
     g_vh.forceRebuild = true;
+}
+
+void NativeNotationVerticalHook::SyncNow() {
+    SyncVerticalScoreOverlayTick();
 }
 
 void NativeNotationVerticalHook::SetImportCallback(std::function<void()> cb) {

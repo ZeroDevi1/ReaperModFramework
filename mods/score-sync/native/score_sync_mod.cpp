@@ -141,6 +141,19 @@ std::string BuildReaperKsigPayload(int keyFifths) {
 // 打开并切换至 REAPER 原生乐谱视图（零自绘开销、零后台定时轮询）
 // ============================================================================
 void OpenItemsInNativeNotationView(const std::vector<MediaItem*>& items, bool showTrackListIfMulti, bool autoStartPlayback) {
+    struct ScopedUiGuard {
+        bool active = false;
+        ScopedUiGuard() {
+            if (PreventUIRefresh) {
+                PreventUIRefresh(1);
+                active = true;
+            }
+        }
+        ~ScopedUiGuard() {
+            if (active && PreventUIRefresh) PreventUIRefresh(-1);
+        }
+    } uiGuard;
+
     if (!items.empty() && Main_OnCommandEx && SetMediaItemSelected) {
         Main_OnCommandEx(kMainCmdUnselectAllItems, 0, nullptr);
         for (MediaItem* it : items) {
@@ -169,6 +182,11 @@ void OpenItemsInNativeNotationView(const std::vector<MediaItem*>& items, bool sh
     if (!items.empty() && SetEditCurPos2) {
         SetEditCurPos2(nullptr, 0.0, true, false);
     }
+
+    // 同步刷新上下文并立即接管 midiscoreview，消除打开瞬间先闪 midiview / 水平乐谱的现象
+    MidiEditorContext::RefreshNow();
+    NativeNotationVerticalHook::SyncNow();
+
     if (autoStartPlayback && Main_OnCommandEx) {
         const bool playing = (GetPlayStateEx && (GetPlayStateEx(nullptr) & 1) != 0);
         if (!playing) {

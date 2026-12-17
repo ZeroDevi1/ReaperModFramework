@@ -116,6 +116,7 @@ struct MidiEditorSnapshot {
     HWND editorHwnd = nullptr;
     HWND midiViewHwnd = nullptr;
     HWND pianoViewHwnd = nullptr;
+    HWND scoreViewHwnd = nullptr;
     MidiViewMode mode = MidiViewMode::None;
     MediaItem_Take* activeTake = nullptr;
     MediaItem* activeItem = nullptr;

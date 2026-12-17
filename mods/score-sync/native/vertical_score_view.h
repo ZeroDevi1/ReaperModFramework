@@ -45,6 +45,7 @@ public:
 
     // 外部导入或和弦变更后主动触发刷新
     static void RequestRebuild();
+    static void SyncNow();
     static void SetImportCallback(std::function<void()> cb);
 };
 

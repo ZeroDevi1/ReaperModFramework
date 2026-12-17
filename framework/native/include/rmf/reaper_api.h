@@ -115,6 +115,7 @@
 #define REAPERAPI_WANT_SetMediaItemTakeInfo_Value
 #define REAPERAPI_WANT_SetMediaItemTake_Source
 #define REAPERAPI_WANT_SetMediaTrackInfo_Value
+#define REAPERAPI_WANT_SetOnlyTrackSelected
 #define REAPERAPI_WANT_SetProjExtState
 #define REAPERAPI_WANT_SetTempoTimeSigMarker
 #define REAPERAPI_WANT_SetTrackSendInfo_Value
@@ -124,6 +125,7 @@
 #define REAPERAPI_WANT_TimeMap2_beatsToTime
 #define REAPERAPI_WANT_TimeMap2_timeToBeats
 #define REAPERAPI_WANT_TimeMap2_timeToQN
+#define REAPERAPI_WANT_TimeMap_GetMeasureInfo
 #define REAPERAPI_WANT_TimeMap_GetTimeSigAtTime
 #define REAPERAPI_WANT_TrackFX_AddByName
 #define REAPERAPI_WANT_TrackFX_CopyToTrack

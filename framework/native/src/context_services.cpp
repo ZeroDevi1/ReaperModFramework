@@ -15,6 +15,9 @@ namespace rmf {
 namespace {
 
 constexpr int kMidiSectionId = 32060;
+constexpr int kMidiCmdModePianoRoll = 40042;
+constexpr int kMidiCmdModeNamedNotes = 40043;
+constexpr int kMidiCmdModeEventList = 40056;
 constexpr int kMidiCmdModeNotation = 40954;
 constexpr int kMidiCmdTrackListLinkEdit = 40891;    // Options: MIDI track list selection is linked to editability
 constexpr int kMidiCmdAvoidOtherTrackEdit = 40901;  // Options: Avoid setting MIDI items on other tracks editable
@@ -45,6 +48,7 @@ ULONGLONG g_lastSlowPollMs = 0;
 struct ChildSearchCtx {
     HWND midiView = nullptr;
     HWND pianoView = nullptr;
+    HWND scoreView = nullptr;
 };
 
 BOOL CALLBACK EnumMidiChildrenProc(HWND child, LPARAM lp) {
@@ -54,22 +58,51 @@ BOOL CALLBACK EnumMidiChildrenProc(HWND child, LPARAM lp) {
         ctx->midiView = child;
     } else if (!ctx->pianoView && _wcsicmp(txt.c_str(), L"midipianoview") == 0) {
         ctx->pianoView = child;
+    } else if (!ctx->scoreView) {
+        if (_wcsicmp(txt.c_str(), L"midiscoreview") == 0) {
+            ctx->scoreView = child;
+        } else {
+            const std::wstring cls = ReaperBridge::GetWindowClassWStr(child);
+            if (_wcsicmp(cls.c_str(), L"MIDIScoreWindow") == 0) {
+                ctx->scoreView = child;
+            }
+        }
     }
-    return (ctx->midiView && ctx->pianoView) ? FALSE : TRUE;
+    return (ctx->midiView && ctx->pianoView && ctx->scoreView) ? FALSE : TRUE;
 }
 
-MidiViewMode QueryMidiViewMode(HWND ed) noexcept {
+MidiViewMode QueryMidiViewMode(HWND ed, HWND scoreViewHwnd) noexcept {
     if (!ed || !IsWindow(ed)) return MidiViewMode::None;
-    if (MIDIEditor_GetMode) {
-        const int m = MIDIEditor_GetMode(ed);
-        if (m == 4) return MidiViewMode::Notation;
-        if (m == 2) return MidiViewMode::EventList;
-        if (m == 1) return MidiViewMode::NamedNotes;
-        if (m == 0) return MidiViewMode::PianoRoll;
-    }
-    if (GetToggleCommandStateEx && GetToggleCommandStateEx(kMidiSectionId, kMidiCmdModeNotation) == 1) {
+
+    // REAPER 乐谱模式会隐藏 midiview 并显示独立子窗口 MIDIScoreWindow (midiscoreview)，
+    // 其可见性是按编辑器实例精确区分乐谱模式的最可靠依据。
+    if (scoreViewHwnd && IsWindow(scoreViewHwnd) && IsWindowVisible(scoreViewHwnd)) {
         return MidiViewMode::Notation;
     }
+
+    int rawMode = -2;
+    if (MIDIEditor_GetMode) {
+        rawMode = MIDIEditor_GetMode(ed);
+        if (rawMode == -1) return MidiViewMode::None;
+        if (rawMode == 4) return MidiViewMode::Notation;
+    }
+
+    if (GetToggleCommandStateEx) {
+        if (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdModeNotation) == 1) {
+            return MidiViewMode::Notation;
+        }
+        if (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdModeEventList) == 1) {
+            return MidiViewMode::EventList;
+        }
+        if (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdModeNamedNotes) == 1) {
+            return MidiViewMode::NamedNotes;
+        }
+        if (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdModePianoRoll) == 1) {
+            return MidiViewMode::PianoRoll;
+        }
+    }
+
+    if (rawMode == 1 || rawMode == 2) return MidiViewMode::EventList;
     return MidiViewMode::PianoRoll;
 }
 
@@ -175,7 +208,7 @@ void RefreshMidiEditorSnapshot(bool fullTakeEnum) {
         EnumChildWindows(ed, EnumMidiChildrenProc, reinterpret_cast<LPARAM>(&children));
     }
 
-    const MidiViewMode mode = ed ? QueryMidiViewMode(ed) : MidiViewMode::None;
+    const MidiViewMode mode = ed ? QueryMidiViewMode(ed, children.scoreView) : MidiViewMode::None;
     MediaItem_Take* activeTake = (ed && MIDIEditor_GetTake) ? MIDIEditor_GetTake(ed) : nullptr;
     MediaItem* activeItem = (activeTake && GetMediaItemTake_Item) ? GetMediaItemTake_Item(activeTake) : nullptr;
     MediaTrack* activeTrack = (activeTake && GetMediaItemTake_Track) ? GetMediaItemTake_Track(activeTake) : nullptr;
@@ -203,7 +236,9 @@ void RefreshMidiEditorSnapshot(bool fullTakeEnum) {
     {
         std::lock_guard<std::mutex> lock(g_midiMutex);
         prevMode = g_midi.mode;
-        if (ed != g_midi.editorHwnd || children.midiView != g_midi.midiViewHwnd) {
+        if (ed != g_midi.editorHwnd ||
+            children.midiView != g_midi.midiViewHwnd ||
+            children.scoreView != g_midi.scoreViewHwnd) {
             editorChanged = true;
         }
         if (mode != g_midi.mode) {
@@ -216,6 +251,7 @@ void RefreshMidiEditorSnapshot(bool fullTakeEnum) {
         g_midi.editorHwnd = ed;
         g_midi.midiViewHwnd = children.midiView;
         g_midi.pianoViewHwnd = children.pianoView;
+        g_midi.scoreViewHwnd = children.scoreView;
         g_midi.mode = mode;
         g_midi.activeTake = activeTake;
         g_midi.activeItem = activeItem;
