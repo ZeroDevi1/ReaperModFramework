@@ -239,6 +239,34 @@ MediaTrack* InsertNamedTrack(int idx, const std::string& name, int colorNative) 
     return tr;
 }
 
+void MarkScoreTrackProtected(MediaTrack* tr, const char* extraExtKey = nullptr) {
+    if (!tr) return;
+    if (SetMediaTrackInfo_Value) {
+        SetMediaTrackInfo_Value(tr, "C_BEATATTACHMODE", 1.0);
+    }
+    if (GetSetMediaTrackInfo_String) {
+        char one[4] = "1";
+        GetSetMediaTrackInfo_String(tr, "P_EXT:RMF_SCORE_TRACK", one, true);
+        if (extraExtKey && *extraExtKey) {
+            char extraOne[4] = "1";
+            GetSetMediaTrackInfo_String(tr, extraExtKey, extraOne, true);
+        }
+    }
+}
+
+void MarkScoreItemProtected(MediaItem* item) {
+    if (!item) return;
+    if (SetMediaItemInfo_Value) {
+        // 锁定节拍时间基准并关闭自动拉伸，避免变速时被音频拉伸误改或与小节脱节
+        SetMediaItemInfo_Value(item, "C_BEATATTACHMODE", 1.0);
+        SetMediaItemInfo_Value(item, "C_AUTOSTRETCH", 0.0);
+    }
+    if (GetSetMediaItemInfo_String) {
+        char one[4] = "1";
+        GetSetMediaItemInfo_String(item, "P_EXT:RMF_SCORE_ITEM", one, true);
+    }
+}
+
 MediaItem* CreateTextBlockItem(MediaTrack* tr, double posSec, double lenSec, const std::string& text, int colorNative) {
     if (!tr || !AddMediaItemToTrack) return nullptr;
     MediaItem* item = AddMediaItemToTrack(tr);
@@ -290,6 +318,7 @@ MediaTrack* FindOrCreateRmfChordTrack(bool clearExistingItems) {
     if (tr && SetMediaTrackInfo_Value) {
         SetMediaTrackInfo_Value(tr, "B_MUTE", 1.0);
         SetMediaTrackInfo_Value(tr, "I_HEIGHTOVERRIDE", 34.0);
+        SetMediaTrackInfo_Value(tr, "C_BEATATTACHMODE", 1.0);
     }
     return tr;
 }
@@ -380,6 +409,7 @@ ScoreImportReport ExecuteImportScoreIntoReaper(const ScoreDocument& doc, const S
                     const auto colInfo = theory::AnalyzeChordColor(lbl, refRoot, false);
                     const int itemCol = MakeReaperColor(theory::TierBadgeRgb(colInfo.colorTier));
                     MediaItem* item = CreateTextBlockItem(chordTr, s1, (std::max)(0.15, s2 - s1), lbl, itemCol);
+                    MarkScoreItemProtected(item);
                     if (item && GetSetMediaItemInfo_String) {
                         std::string ser = spec.Serialize();
                         GetSetMediaItemInfo_String(item, "P_EXT:RMF_CHORD_DATA", ser.data(), true);
@@ -410,6 +440,7 @@ ScoreImportReport ExecuteImportScoreIntoReaper(const ScoreDocument& doc, const S
             if (!lyrics.empty()) {
                 MediaTrack* lyrTr = InsertNamedTrack(nextTrackIdx++, "歌词", MakeReaperColor(0x488B8F));
                 if (lyrTr) {
+                    MarkScoreTrackProtected(lyrTr, "P_EXT:RMF_LYRIC_TRACK");
                     const int itemCol = MakeReaperColor(0x5D9BA0);
                     size_t i = 0;
                     while (i < lyrics.size()) {
@@ -438,7 +469,7 @@ ScoreImportReport ExecuteImportScoreIntoReaper(const ScoreDocument& doc, const S
                                               : (lastTk + tpq * 2);
                         const double s1 = tickToProjSec(startTk);
                         const double s2 = tickToProjSec((std::max)(startTk + tpq / 2, endTk));
-                        CreateTextBlockItem(lyrTr, s1, (std::max)(0.2, s2 - s1), phrase, itemCol);
+                        MarkScoreItemProtected(CreateTextBlockItem(lyrTr, s1, (std::max)(0.2, s2 - s1), phrase, itemCol));
                         ++rep.lyricPhrases;
                         i = j;
                     }
@@ -458,9 +489,11 @@ ScoreImportReport ExecuteImportScoreIntoReaper(const ScoreDocument& doc, const S
 
                 MediaTrack* rTr = InsertNamedTrack(nextTrackIdx++, pt.name, MakeReaperColor(kTrackCols[pIdx % 6]));
                 if (!rTr) continue;
+                MarkScoreTrackProtected(rTr);
 
                 MediaItem* item = CreateNewMIDIItemInProj(rTr, 0.0, (std::max)(1.0, projEndSec), nullptr);
                 if (!item) continue;
+                MarkScoreItemProtected(item);
                 MediaItem_Take* take = GetActiveTake(item);
                 if (!take) continue;
 

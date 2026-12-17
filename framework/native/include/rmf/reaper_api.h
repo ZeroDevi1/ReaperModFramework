@@ -52,6 +52,7 @@
 #define REAPERAPI_WANT_GetMediaItemTake_Source
 #define REAPERAPI_WANT_GetMediaItemTake_Track
 #define REAPERAPI_WANT_GetMediaItemTakeInfo_Value
+#define REAPERAPI_WANT_GetMediaSourceParent
 #define REAPERAPI_WANT_GetMediaSourceType
 #define REAPERAPI_WANT_GetMediaTrackInfo_Value
 #define REAPERAPI_WANT_GetParentTrack
@@ -96,6 +97,7 @@
 #define REAPERAPI_WANT_MIDI_GetCC
 #define REAPERAPI_WANT_MIDI_GetNote
 #define REAPERAPI_WANT_MIDI_GetPPQPosFromProjTime
+#define REAPERAPI_WANT_MIDI_GetProjQNFromPPQPos
 #define REAPERAPI_WANT_MIDI_GetProjTimeFromPPQPos
 #define REAPERAPI_WANT_MIDI_GetTextSysexEvt
 #define REAPERAPI_WANT_MIDI_InsertCC

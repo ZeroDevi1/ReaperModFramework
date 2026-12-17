@@ -1,6 +1,7 @@
 #include "rmf/mod_api.h"
 
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -15,37 +16,138 @@ constexpr const char* kStatePreservePitchKey = "audio_tempo_sync_preserve_pitch"
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_preservePitch{true};
 
-bool IsAudioTake(MediaItem_Take* take) noexcept {
-    if (!take) return false;
-    if (TakeIsMIDI && TakeIsMIDI(take)) return false;
-    if (!GetMediaItemTake_Source) return false;
-    PCM_source* src = GetMediaItemTake_Source(take);
-    if (!src) return false;
-    if (GetMediaSourceType) {
-        char typeBuf[64] = {};
-        GetMediaSourceType(src, typeBuf, static_cast<int>(sizeof(typeBuf)));
-        if (typeBuf[0] == '\0' ||
-            std::strcmp(typeBuf, "MIDI") == 0 ||
-            std::strcmp(typeBuf, "MIDIPOOL") == 0 ||
-            std::strcmp(typeBuf, "CLICK") == 0 ||
-            std::strcmp(typeBuf, "EMPTY") == 0) {
+bool AsciiEqualsIgnoreCase(const char* a, const char* b) noexcept {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (std::toupper(static_cast<unsigned char>(*a++)) != std::toupper(static_cast<unsigned char>(*b++))) {
+            return false;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+bool AsciiStartsWithIgnoreCase(const char* s, const char* prefix) noexcept {
+    if (!s || !prefix) return false;
+    while (*prefix) {
+        if (!*s) return false;
+        if (std::toupper(static_cast<unsigned char>(*s++)) != std::toupper(static_cast<unsigned char>(*prefix++))) {
             return false;
         }
     }
     return true;
 }
 
-bool HasAudioTake(MediaItem* item) noexcept {
-    if (!item || !CountTakes || !GetTake) return false;
-    const int n = CountTakes(item);
-    for (int i = 0; i < n; ++i) {
-        if (IsAudioTake(GetTake(item, i))) return true;
+bool IsMidiTake(MediaItem_Take* take) noexcept {
+    if (!take) return false;
+    if (!TakeIsMIDI || TakeIsMIDI(take)) return true;
+    if (MIDI_CountEvts) {
+        int nc = 0, cc = 0, tc = 0;
+        MIDI_CountEvts(take, &nc, &cc, &tc);
+        if (nc > 0 || cc > 0 || tc > 0) return true;
+    }
+    if (!GetMediaItemTake_Source) return false;
+    PCM_source* src = GetMediaItemTake_Source(take);
+    if (!src) return false;
+    if (GetMediaSourceParent) {
+        for (int depth = 0; depth < 8; ++depth) {
+            PCM_source* parent = GetMediaSourceParent(src);
+            if (!parent || parent == src) break;
+            src = parent;
+        }
+    }
+    if (GetMediaSourceType) {
+        char typeBuf[64] = {};
+        GetMediaSourceType(src, typeBuf, static_cast<int>(sizeof(typeBuf)));
+        if (AsciiStartsWithIgnoreCase(typeBuf, "MIDI")) return true;
     }
     return false;
 }
 
-bool NeedsFollowTempoUpdate(MediaItem* item, bool preservePitch, bool force) noexcept {
-    if (!item || !GetMediaItemInfo_Value || !HasAudioTake(item)) return false;
+bool IsAudioTake(MediaItem_Take* take) noexcept {
+    if (!take || !TakeIsMIDI) return false;
+    if (TakeIsMIDI(take)) return false;
+    if (MIDI_CountEvts) {
+        int nc = 0, cc = 0, tc = 0;
+        MIDI_CountEvts(take, &nc, &cc, &tc);
+        if (nc > 0 || cc > 0 || tc > 0) return false;
+    }
+    if (!GetMediaItemTake_Source || !GetMediaSourceType) return false;
+    PCM_source* src = GetMediaItemTake_Source(take);
+    if (!src) return false;
+    if (GetMediaSourceParent) {
+        for (int depth = 0; depth < 8; ++depth) {
+            PCM_source* parent = GetMediaSourceParent(src);
+            if (!parent || parent == src) break;
+            src = parent;
+        }
+    }
+    char typeBuf[64] = {};
+    GetMediaSourceType(src, typeBuf, static_cast<int>(sizeof(typeBuf)));
+    if (typeBuf[0] == '\0' ||
+        AsciiStartsWithIgnoreCase(typeBuf, "MIDI") ||
+        AsciiEqualsIgnoreCase(typeBuf, "CLICK") ||
+        AsciiEqualsIgnoreCase(typeBuf, "EMPTY") ||
+        AsciiEqualsIgnoreCase(typeBuf, "SECTION") ||
+        AsciiEqualsIgnoreCase(typeBuf, "VIDEO") ||
+        AsciiEqualsIgnoreCase(typeBuf, "IMAGE") ||
+        AsciiEqualsIgnoreCase(typeBuf, "RPP_PROJECT") ||
+        AsciiEqualsIgnoreCase(typeBuf, "LTC") ||
+        AsciiEqualsIgnoreCase(typeBuf, "SMPTE") ||
+        AsciiEqualsIgnoreCase(typeBuf, "TEXT")) {
+        return false;
+    }
+    return true;
+}
+
+bool IsPureAudioItem(MediaItem* item) noexcept {
+    if (!item || !CountTakes || !GetTake) return false;
+    const int n = CountTakes(item);
+    if (n <= 0) return false;
+    if (GetActiveTake) {
+        MediaItem_Take* active = GetActiveTake(item);
+        if (!IsAudioTake(active)) return false;
+    }
+    bool foundAudio = false;
+    for (int i = 0; i < n; ++i) {
+        MediaItem_Take* take = GetTake(item, i);
+        if (!take) continue;
+        // 含任意 MIDI Take 的混合对象不启用自动拉伸，避免误伤乐谱
+        if (IsMidiTake(take)) return false;
+        if (IsAudioTake(take)) foundAudio = true;
+    }
+    return foundAudio;
+}
+
+bool HasItemExtFlag(MediaItem* item, const char* key) noexcept {
+    if (!item || !key || !GetSetMediaItemInfo_String) return false;
+    char buf[16] = {};
+    return GetSetMediaItemInfo_String(item, key, buf, false) && buf[0] == '1';
+}
+
+bool HasTrackExtFlag(MediaTrack* tr, const char* key) noexcept {
+    if (!tr || !key || !GetSetMediaTrackInfo_String) return false;
+    char buf[16] = {};
+    return GetSetMediaTrackInfo_String(tr, key, buf, false) && buf[0] == '1';
+}
+
+bool IsScoreProtectedItem(MediaItem* item) noexcept {
+    if (!item) return false;
+    if (HasItemExtFlag(item, "P_EXT:RMF_SCORE_ITEM")) return true;
+    if (GetMediaItem_Track) {
+        if (MediaTrack* tr = GetMediaItem_Track(item)) {
+            if (HasTrackExtFlag(tr, "P_EXT:RMF_SCORE_TRACK") ||
+                HasTrackExtFlag(tr, "P_EXT:RMF_CHORD_TRACK") ||
+                HasTrackExtFlag(tr, "P_EXT:RMF_LYRIC_TRACK")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool NeedsFollowTempoUpdate(MediaItem* item, bool preservePitch, bool force, bool allowScoreProtected) noexcept {
+    if (!item || !GetMediaItemInfo_Value || !IsPureAudioItem(item)) return false;
+    if (!allowScoreProtected && IsScoreProtectedItem(item)) return false;
 
     const double itemMode = GetMediaItemInfo_Value(item, "C_BEATATTACHMODE");
     if (!force) {
@@ -90,7 +192,7 @@ void ApplyFollowTempoToItems(ReaProject* proj, bool selectedOnly, bool force, co
         targets.reserve(static_cast<size_t>((cnt > 0) ? cnt : 0));
         for (int i = 0; i < cnt; ++i) {
             MediaItem* item = GetSelectedMediaItem(proj, i);
-            if (NeedsFollowTempoUpdate(item, preservePitch, force)) {
+            if (NeedsFollowTempoUpdate(item, preservePitch, force, true)) {
                 targets.push_back(item);
             }
         }
@@ -100,7 +202,7 @@ void ApplyFollowTempoToItems(ReaProject* proj, bool selectedOnly, bool force, co
         targets.reserve(static_cast<size_t>((cnt > 0) ? cnt : 0));
         for (int i = 0; i < cnt; ++i) {
             MediaItem* item = GetMediaItem(proj, i);
-            if (NeedsFollowTempoUpdate(item, preservePitch, force)) {
+            if (NeedsFollowTempoUpdate(item, preservePitch, force, false)) {
                 targets.push_back(item);
             }
         }
@@ -132,7 +234,7 @@ void LockSelectedAudioToTime(ReaProject* proj) {
     const int cnt = CountSelectedMediaItems(proj);
     for (int i = 0; i < cnt; ++i) {
         MediaItem* item = GetSelectedMediaItem(proj, i);
-        if (!item || !HasAudioTake(item)) continue;
+        if (!item || !IsPureAudioItem(item)) continue;
         const double itemMode = GetMediaItemInfo_Value(item, "C_BEATATTACHMODE");
         const double autoStretch = GetMediaItemInfo_Value(item, "C_AUTOSTRETCH");
         if (std::abs(itemMode) > 0.1 || std::abs(autoStretch) > 0.1) {
