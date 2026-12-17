@@ -2200,7 +2200,7 @@ bool ParseScoreFile(const std::wstring& path, ScoreDocument& outDoc, std::string
     if (ext == ".mscz") {
         zip::Archive ar;
         if (!ar.Open(path)) {
-            outError = "无法解压 .mscz 压缩包（文件可能损坏或非标准 ZIP）。";
+            outError = "无法解压 .mscz 文件。";
             return false;
         }
         const zip::Entry* mscxEntry = nullptr;
@@ -2272,7 +2272,7 @@ bool ParseScoreFile(const std::wstring& path, ScoreDocument& outDoc, std::string
         std::string xml((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         ok = ParseMusicXml(xml, fallbackTitle, ext.substr(1), outDoc, outError);
     } else {
-        outError = "不支持的乐谱格式，请选择 .mscz / .mscx / .musicxml / .xml / .mxl 文件。";
+        outError = "不支持的乐谱格式。";
         return false;
     }
 

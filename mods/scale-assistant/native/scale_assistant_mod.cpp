@@ -186,6 +186,8 @@ bool g_multiTrackNoteNamesBootSynced = false;
 
 constexpr int kMidiSectionId = 32060;
 constexpr int kCmdActiveItemOnlyNoteNames = 40956; // Options: Display note names and velocity only on the active media item
+constexpr int kCmdColorByTrack = 40768;            // Color notes/CC by track custom color
+constexpr int kCmdColorByVelocity = 40738;         // Color notes by velocity
 
 void RepaintAllMidiEditors();
 
@@ -1223,6 +1225,11 @@ void ShowQuickScalePickerMenu() {
                 402, L"🎹  音阶引导");
     AppendMenuW(rootMenu, MF_STRING | (IsMultiTrackNoteNamesEffective() ? MF_CHECKED : 0),
                 406, L"🏷️  多轨显示音符名");
+    AppendMenuW(rootMenu, MF_STRING | (MidiEditorContext::IsActiveItemOnlyFocus() ? MF_CHECKED : 0),
+                407, L"🔒  仅编辑当前片段");
+    const bool colorByTrack = (GetToggleCommandStateEx && GetToggleCommandStateEx(kMidiSectionId, kCmdColorByTrack) == 1);
+    AppendMenuW(rootMenu, MF_STRING | (colorByTrack ? MF_CHECKED : 0),
+                408, L"🎨  按轨道着色");
     AppendMenuW(rootMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(rootMenu, MF_STRING, 403, L"🧲  吸附选中音符");
     AppendMenuW(rootMenu, MF_STRING, 404, L"🎯  选中调外音符");
@@ -1246,6 +1253,9 @@ void ShowQuickScalePickerMenu() {
         }
         SaveProjectScaleState();
         RepaintAllMidiEditors();
+        const auto* scObj = theory::FindScaleById(scId);
+        HarmonyContext::SetKeyScale(pc, scId, scObj ? scObj->mask : 0x0AB5, "scale-assistant");
+        HarmonyContext::SetFollowChordTrack(false, "scale-assistant");
         EventBus::Publish("scale_assistant.scale_changed", {{"root", std::to_string(pc)}, {"scale_id", scId}});
     } else if (chosen >= 200 && chosen < 200 + static_cast<int>(scales.size())) {
         const std::string scId = scales[static_cast<size_t>(chosen - 200)].id;
@@ -1260,6 +1270,9 @@ void ShowQuickScalePickerMenu() {
         }
         SaveProjectScaleState();
         RepaintAllMidiEditors();
+        const auto* scObj = theory::FindScaleById(scId);
+        HarmonyContext::SetKeyScale(root, scId, scObj ? scObj->mask : 0x0AB5, "scale-assistant");
+        HarmonyContext::SetFollowChordTrack(false, "scale-assistant");
         EventBus::Publish("scale_assistant.scale_changed", {{"root", std::to_string(root)}, {"scale_id", scId}});
     } else if (chosen >= 300 && chosen < 304) {
         {
@@ -1270,13 +1283,16 @@ void ShowQuickScalePickerMenu() {
         SaveProjectScaleState();
         RepaintAllMidiEditors();
     } else if (chosen == 401) {
+        bool nowFollow = false;
         {
             std::lock_guard<std::mutex> lock(g_saMutex);
             g_saState.mode = (g_saState.mode == ScaleFollowMode::LockScale)
                                  ? ScaleFollowMode::FollowChordTrack
                                  : ScaleFollowMode::LockScale;
+            nowFollow = (g_saState.mode == ScaleFollowMode::FollowChordTrack);
             PublishPackedRenderStateLocked();
         }
+        HarmonyContext::SetFollowChordTrack(nowFollow, "scale-assistant");
         SaveProjectScaleState();
         RepaintAllMidiEditors();
     } else if (chosen == 402) {
@@ -1298,6 +1314,16 @@ void ShowQuickScalePickerMenu() {
         }
         g_multiTrackNoteNamesBootSynced = true;
         ApplyMultiTrackNoteNamesPreference(next, true);
+    } else if (chosen == 407) {
+        const bool next = !MidiEditorContext::IsActiveItemOnlyFocus();
+        MidiEditorContext::SetActiveItemOnlyFocus(next, true);
+        RepaintAllMidiEditors();
+    } else if (chosen == 408) {
+        if (HWND ed = FindAnyOpenMidiEditor(true); ed && MIDIEditor_OnCommand) {
+            const bool isTrack = (GetToggleCommandStateEx && GetToggleCommandStateEx(kMidiSectionId, kCmdColorByTrack) == 1);
+            MIDIEditor_OnCommand(ed, isTrack ? kCmdColorByVelocity : kCmdColorByTrack);
+            RepaintAllMidiEditors();
+        }
     }
 }
 
@@ -1340,6 +1366,7 @@ class ScaleAssistantMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "scale-assistant"; }
     const char* DisplayName() const noexcept override { return "钢琴卷帘音阶助理"; }
+    ModDomain Domain() const noexcept override { return ModDomain::Harmony; }
     int Priority() const noexcept override { return 20; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {
@@ -1360,10 +1387,10 @@ public:
                                 std::function<void()> cb,
                                 const std::string& menuLabel,
                                 std::function<int()> toggle = nullptr) {
-            if (ReaperBridge::RegisterAction(idMain, desc, cb, menuLabel, "🎹  音阶助理", 0, toggle) > 0) {
+            if (CommandRegistry::Register(ModDomain::Harmony, idMain, desc, cb, menuLabel, "🎹  音阶助理", 0, toggle) > 0) {
                 ++actions;
             }
-            if (ReaperBridge::RegisterAction(idMidi, desc, cb, "", "", 32060, toggle) > 0) {
+            if (CommandRegistry::Register(ModDomain::Harmony, idMidi, desc, cb, "", "", 32060, toggle) > 0) {
                 ++actions;
             }
         };
@@ -1413,6 +1440,36 @@ public:
             "🏷️  多轨显示音符名",
             []() -> int {
                 return IsMultiTrackNoteNamesEffective() ? 1 : 0;
+            });
+
+        registerBoth(
+            "RMF_MIDI_ACTIVE_ITEM_ONLY",
+            "RMF_MIDI_EDITOR_ACTIVE_ITEM_ONLY",
+            "RMF：钢琴卷帘 - 仅编辑当前片段",
+            []() {
+                const bool next = !MidiEditorContext::IsActiveItemOnlyFocus();
+                MidiEditorContext::SetActiveItemOnlyFocus(next, true);
+                RepaintAllMidiEditors();
+            },
+            "🔒  仅编辑当前片段",
+            []() -> int {
+                return MidiEditorContext::IsActiveItemOnlyFocus() ? 1 : 0;
+            });
+
+        registerBoth(
+            "RMF_MIDI_COLOR_BY_TRACK",
+            "RMF_MIDI_EDITOR_COLOR_BY_TRACK",
+            "RMF：钢琴卷帘 - 按轨道着色",
+            []() {
+                if (HWND ed = FindAnyOpenMidiEditor(true); ed && MIDIEditor_OnCommand) {
+                    const bool isTrack = (GetToggleCommandStateEx && GetToggleCommandStateEx(kMidiSectionId, kCmdColorByTrack) == 1);
+                    MIDIEditor_OnCommand(ed, isTrack ? kCmdColorByVelocity : kCmdColorByTrack);
+                    RepaintAllMidiEditors();
+                }
+            },
+            "🎨  按轨道着色",
+            []() -> int {
+                return (GetToggleCommandStateEx && GetToggleCommandStateEx(kMidiSectionId, kCmdColorByTrack) == 1) ? 1 : 0;
             });
 
         registerBoth(
@@ -1502,14 +1559,19 @@ public:
         });
 
         lockEventToken_ = EventBus::Subscribe("scale_assistant.lock_scale", [](const EventPayload& ev) {
+            const int root = std::clamp(ev.GetInt("root", 0), 0, 11);
+            const std::string scId = ev.GetString("scale_id", "major");
             {
                 std::lock_guard<std::mutex> lock(g_saMutex);
-                g_saState.lockedRoot = std::clamp(ev.GetInt("root", 0), 0, 11);
-                g_saState.lockedScaleId = ev.GetString("scale_id", "major");
+                g_saState.lockedRoot = root;
+                g_saState.lockedScaleId = scId;
                 g_saState.customMask = 0;
                 g_saState.mode = ScaleFollowMode::LockScale;
                 PublishPackedRenderStateLocked();
             }
+            const auto* scObj = theory::FindScaleById(scId);
+            HarmonyContext::SetKeyScale(root, scId, scObj ? scObj->mask : 0x0AB5, "scale-assistant");
+            HarmonyContext::SetFollowChordTrack(false, "scale-assistant");
             SaveProjectScaleState();
             RepaintAllMidiEditors();
         });

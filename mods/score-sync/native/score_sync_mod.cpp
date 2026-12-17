@@ -2,6 +2,7 @@
 #include "rmf/music_theory.h"
 #include "score_model.h"
 #include "score_parsers.h"
+#include "vertical_score_view.h"
 
 #include <algorithm>
 #include <cmath>
@@ -573,10 +574,10 @@ ScoreImportReport ExecuteImportScoreIntoReaper(const ScoreDocument& doc, const S
         }
     }
 
-    // 在撤销块提交后打开 REAPER 原生乐谱视图（并可选直接起播）
     if (opt.openNativeNotation && !rep.createdMidiItems.empty()) {
         OpenItemsInNativeNotationView(rep.createdMidiItems, true, opt.autoPlayAfterOpen);
     }
+    NativeNotationVerticalHook::RequestRebuild();
 
     return rep;
 }
@@ -757,14 +758,14 @@ LRESULT CALLBACK ScoreImportDlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_dlg.chkTempo        = mkChk(L"速度与拍号", 3101, 18, 174, 236, true);
             g_dlg.chkMidiNotation = mkChk(L"MIDI 与乐谱记号", 3102, 268, 174, 256, true);
             g_dlg.chkChords       = mkChk(L"和弦轨道", 3103, 18, 200, 236, true);
-            g_dlg.chkPedal        = mkChk(L"延音踏板 (CC64)", 3104, 268, 200, 256, true);
+            g_dlg.chkPedal        = mkChk(L"延音踏板", 3104, 268, 200, 256, true);
             g_dlg.chkMarkers      = mkChk(L"段落标记", 3105, 18, 226, 236, true);
             g_dlg.chkLyrics       = mkChk(L"歌词轨道", 3106, 268, 226, 256, true);
             g_dlg.chkOpenNotation = mkChk(L"打开乐谱视图", 3107, 18, 252, 236, true);
             g_dlg.chkAutoPlay     = mkChk(L"导入后自动播放", 3108, 268, 252, 256, false);
             g_dlg.chkScale        = mkChk(L"同步音阶调性", 3109, 18, 278, 236, true);
             g_dlg.chkChordWb      = mkChk(L"打开和弦工作台", 3110, 268, 278, 256, false);
-            g_dlg.chkClearOld     = mkChk(L"导入前清空现有标记、速度与和弦", 3111, 18, 308, 496, false);
+            g_dlg.chkClearOld     = mkChk(L"清空现有标记、速度与和弦", 3111, 18, 308, 496, false);
 
             g_dlg.footerY = sc(340);
             mk(L"BUTTON", L"选择文件...", BS_PUSHBUTTON | WS_TABSTOP, 3201, 16, 352, 104, 28);
@@ -923,25 +924,38 @@ void OpenScorePickerAndShowDialog() {
 class ScoreSyncMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "score-sync"; }
-    const char* DisplayName() const noexcept override { return "乐谱导入"; }
+    const char* DisplayName() const noexcept override { return "多轨垂直乐谱"; }
+    ModDomain Domain() const noexcept override { return ModDomain::Orchestration; }
     int Priority() const noexcept override { return 34; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {
         ModActivationResult res;
         int actions = 0;
 
+        NativeNotationVerticalHook::SetImportCallback([]() { OpenScorePickerAndShowDialog(); });
+        NativeNotationVerticalHook::Initialize();
+
         auto regBoth = [&](const std::string& idMain,
                            const std::string& idMidi,
                            const std::string& desc,
                            std::function<void()> cb,
-                           const std::string& menuLabel) {
-            if (ReaperBridge::RegisterAction(idMain, desc, cb, menuLabel, "🎼  乐谱导入", 0) > 0) {
+                           const std::string& menuLabel,
+                           std::function<int()> toggle = nullptr) {
+            if (CommandRegistry::Register(ModDomain::Orchestration, idMain, desc, cb, menuLabel, "🎼  多轨乐谱", 0, toggle) > 0) {
                 ++actions;
             }
-            if (ReaperBridge::RegisterAction(idMidi, desc, cb, "", "", 32060) > 0) {
+            if (CommandRegistry::Register(ModDomain::Orchestration, idMidi, desc, cb, "", "", 32060, toggle) > 0) {
                 ++actions;
             }
         };
+
+        regBoth(
+            "RMF_SCORE_VERTICAL_TOGGLE",
+            "RMF_SCORE_MIDI_VERTICAL_TOGGLE",
+            "RMF：多轨垂直乐谱视图",
+            []() { NativeNotationVerticalHook::SetEnabled(!NativeNotationVerticalHook::IsEnabled()); },
+            "📄  垂直总谱视图",
+            []() -> int { return NativeNotationVerticalHook::IsEnabled() ? 1 : 0; });
 
         regBoth(
             "RMF_SCORE_IMPORT_NATIVE",
@@ -973,7 +987,7 @@ public:
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
-            "乐谱导入",
+            "多轨垂直乐谱",
             "",
             []() { OpenScorePickerAndShowDialog(); },
             "导入...",
@@ -981,17 +995,22 @@ public:
 
         res.status = ModHealthStatus::Active;
         res.registeredActions = actions;
-        res.detail = "Zero-overhead MuseScore (.mscz/.mscx) & MusicXML (.musicxml/.mxl) importer targeting REAPER native Musical Notation editor";
+        res.detail = "Native Notation Editor vertical multi-track score hook + MuseScore/MusicXML importer";
         return res;
     }
 
     void OnStateChanged(const StateSnapshot& state) override {
-        if (!IsEnabledInState(state) && g_dlg.hwnd && IsWindow(g_dlg.hwnd)) {
+        const bool en = IsEnabledInState(state);
+        if (!en && g_dlg.hwnd && IsWindow(g_dlg.hwnd)) {
             ShowWindow(g_dlg.hwnd, SW_HIDE);
+        }
+        if (!en && NativeNotationVerticalHook::IsEnabled()) {
+            NativeNotationVerticalHook::SetEnabled(false);
         }
     }
 
     void Shutdown(bool isProcessTerminating) override {
+        NativeNotationVerticalHook::Shutdown(isProcessTerminating);
         if (!isProcessTerminating && g_dlg.hwnd && IsWindow(g_dlg.hwnd)) {
             DestroyWindow(g_dlg.hwnd);
             g_dlg.hwnd = nullptr;

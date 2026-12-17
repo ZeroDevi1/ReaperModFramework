@@ -3996,6 +3996,7 @@ class PianoRollEnvelopeMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "piano-roll-envelope"; }
     const char* DisplayName() const noexcept override { return "钢琴卷帘包络通道"; }
+    ModDomain Domain() const noexcept override { return ModDomain::MidiEditing; }
     int Priority() const noexcept override { return 25; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {

@@ -1,0 +1,646 @@
+#include "rmf/context_services.h"
+
+#include "rmf/diagnostics.h"
+#include "rmf/state_store.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <mutex>
+#include <unordered_map>
+
+namespace rmf {
+namespace {
+
+constexpr int kMidiSectionId = 32060;
+constexpr int kMidiCmdModeNotation = 40954;
+constexpr int kMidiCmdTrackListLinkEdit = 40891;    // Options: MIDI track list selection is linked to editability
+constexpr int kMidiCmdAvoidOtherTrackEdit = 40901;  // Options: Avoid setting MIDI items on other tracks editable
+constexpr int kMidiCmdSecondaryEditableDef = 42430; // Options: Make secondary items editable by default
+constexpr UINT_PTR kDarkLvHeaderSubclassId = 0x524D4844u;
+
+std::mutex g_projMutex;
+ProjectSnapshot g_proj;
+
+std::mutex g_harmMutex;
+HarmonySnapshot g_harm;
+std::vector<TimedChord> g_chordTimeline;
+
+std::mutex g_midiMutex;
+MidiEditorSnapshot g_midi;
+std::vector<MediaItem_Take*> g_visibleTakes;
+std::vector<MediaItem_Take*> g_editableTakes;
+std::atomic<bool> g_activeItemOnlyFocus{false};
+
+std::mutex g_cmdMutex;
+std::vector<RegisteredCommand> g_commands;
+std::unordered_map<std::string, int> g_cmdById;
+
+uint64_t g_timerToken = 0;
+std::atomic<bool> g_servicesActive{false};
+ULONGLONG g_lastSlowPollMs = 0;
+
+struct ChildSearchCtx {
+    HWND midiView = nullptr;
+    HWND pianoView = nullptr;
+};
+
+BOOL CALLBACK EnumMidiChildrenProc(HWND child, LPARAM lp) {
+    auto* ctx = reinterpret_cast<ChildSearchCtx*>(lp);
+    const std::wstring txt = ReaperBridge::GetWindowTextWStr(child);
+    if (!ctx->midiView && _wcsicmp(txt.c_str(), L"midiview") == 0) {
+        ctx->midiView = child;
+    } else if (!ctx->pianoView && _wcsicmp(txt.c_str(), L"midipianoview") == 0) {
+        ctx->pianoView = child;
+    }
+    return (ctx->midiView && ctx->pianoView) ? FALSE : TRUE;
+}
+
+MidiViewMode QueryMidiViewMode(HWND ed) noexcept {
+    if (!ed || !IsWindow(ed)) return MidiViewMode::None;
+    if (MIDIEditor_GetMode) {
+        const int m = MIDIEditor_GetMode(ed);
+        if (m == 4) return MidiViewMode::Notation;
+        if (m == 2) return MidiViewMode::EventList;
+        if (m == 1) return MidiViewMode::NamedNotes;
+        if (m == 0) return MidiViewMode::PianoRoll;
+    }
+    if (GetToggleCommandStateEx && GetToggleCommandStateEx(kMidiSectionId, kMidiCmdModeNotation) == 1) {
+        return MidiViewMode::Notation;
+    }
+    return MidiViewMode::PianoRoll;
+}
+
+void EnforceActiveItemOnlyOnEditor(HWND ed) {
+    if (!ed || !IsWindow(ed) || !GetToggleCommandStateEx || !MIDIEditor_OnCommand) return;
+
+    // 1. 开启「避免将其他轨道上的对象设为可编辑」
+    if (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdAvoidOtherTrackEdit) == 0) {
+        MIDIEditor_OnCommand(ed, kMidiCmdAvoidOtherTrackEdit);
+    }
+    // 2. 关闭「默认让次要对象可编辑」
+    if (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdSecondaryEditableDef) == 1) {
+        MIDIEditor_OnCommand(ed, kMidiCmdSecondaryEditableDef);
+    }
+    // 3. 关闭「选择与可编辑性联动」
+    if (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdTrackListLinkEdit) == 1) {
+        MIDIEditor_OnCommand(ed, kMidiCmdTrackListLinkEdit);
+    }
+}
+
+void RefreshProjectSnapshot() {
+    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    const int scc = GetProjectStateChangeCount ? GetProjectStateChangeCount(proj) : 0;
+    const int ps = GetPlayStateEx ? GetPlayStateEx(proj) : 0;
+    const bool playing = (ps & 1) != 0;
+    const bool paused = (ps & 2) != 0;
+    const bool recording = (ps & 4) != 0;
+    const double playPos = GetPlayPositionEx ? GetPlayPositionEx(proj) : 0.0;
+    const double editPos = GetCursorPositionEx ? GetCursorPositionEx(proj) : 0.0;
+    const double refPos = playing ? playPos : editPos;
+
+    int tsNum = 4;
+    int tsDen = 4;
+    double bpm = 120.0;
+    if (TimeMap_GetTimeSigAtTime) {
+        TimeMap_GetTimeSigAtTime(proj, refPos, &tsNum, &tsDen, &bpm);
+        if (tsNum <= 0) tsNum = 4;
+        if (tsDen <= 0) tsDen = 4;
+        if (bpm <= 1.0) bpm = 120.0;
+    } else if (Master_GetTempo) {
+        bpm = Master_GetTempo();
+        if (bpm <= 1.0) bpm = 120.0;
+    }
+
+    const int trkCnt = CountTracks ? CountTracks(proj) : 0;
+
+    bool stateChanged = false;
+    bool transportChanged = false;
+    std::string projName;
+    uint64_t newVersion = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(g_projMutex);
+        if (proj != g_proj.project || scc != g_proj.stateChangeCount || trkCnt != g_proj.trackCount) {
+            stateChanged = true;
+            if (GetProjectName) {
+                char buf[512] = {};
+                GetProjectName(proj, buf, static_cast<int>(sizeof(buf)));
+                projName = buf;
+            }
+            g_proj.projectName = projName;
+            ++g_proj.version;
+        }
+        if (ps != g_proj.playState) {
+            transportChanged = true;
+        }
+        g_proj.project = proj;
+        g_proj.stateChangeCount = scc;
+        g_proj.playState = ps;
+        g_proj.isPlaying = playing;
+        g_proj.isPaused = paused;
+        g_proj.isRecording = recording;
+        g_proj.playPosSec = playPos;
+        g_proj.editCursorSec = editPos;
+        g_proj.bpm = bpm;
+        g_proj.timeSigNum = tsNum;
+        g_proj.timeSigDen = tsDen;
+        g_proj.trackCount = trkCnt;
+        newVersion = g_proj.version;
+    }
+
+    if (stateChanged) {
+        EventBus::Publish("project.state_changed", {
+            {"state_count", std::to_string(scc)},
+            {"track_count", std::to_string(trkCnt)},
+            {"version", std::to_string(newVersion)},
+        });
+    }
+    if (transportChanged) {
+        EventBus::Publish("project.transport_changed", {
+            {"play_state", std::to_string(ps)},
+            {"playing", playing ? "1" : "0"},
+        });
+    }
+}
+
+void RefreshMidiEditorSnapshot(bool fullTakeEnum) {
+    HWND ed = MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr;
+    if (ed && !IsWindow(ed)) ed = nullptr;
+
+    ChildSearchCtx children;
+    if (ed) {
+        EnumChildWindows(ed, EnumMidiChildrenProc, reinterpret_cast<LPARAM>(&children));
+    }
+
+    const MidiViewMode mode = ed ? QueryMidiViewMode(ed) : MidiViewMode::None;
+    MediaItem_Take* activeTake = (ed && MIDIEditor_GetTake) ? MIDIEditor_GetTake(ed) : nullptr;
+    MediaItem* activeItem = (activeTake && GetMediaItemTake_Item) ? GetMediaItemTake_Item(activeTake) : nullptr;
+    MediaTrack* activeTrack = (activeTake && GetMediaItemTake_Track) ? GetMediaItemTake_Track(activeTake) : nullptr;
+
+    std::vector<MediaItem_Take*> visTakes;
+    std::vector<MediaItem_Take*> editTakes;
+    if (ed && fullTakeEnum && MIDIEditor_EnumTakes) {
+        for (int i = 0; i < 256; ++i) {
+            MediaItem_Take* tk = MIDIEditor_EnumTakes(ed, i, false);
+            if (!tk) break;
+            visTakes.push_back(tk);
+        }
+        for (int i = 0; i < 256; ++i) {
+            MediaItem_Take* tk = MIDIEditor_EnumTakes(ed, i, true);
+            if (!tk) break;
+            editTakes.push_back(tk);
+        }
+    }
+
+    bool editorChanged = false;
+    bool modeChanged = false;
+    bool activeTakeChanged = false;
+    MidiViewMode prevMode = MidiViewMode::None;
+
+    {
+        std::lock_guard<std::mutex> lock(g_midiMutex);
+        prevMode = g_midi.mode;
+        if (ed != g_midi.editorHwnd || children.midiView != g_midi.midiViewHwnd) {
+            editorChanged = true;
+        }
+        if (mode != g_midi.mode) {
+            modeChanged = true;
+        }
+        if (activeTake != g_midi.activeTake) {
+            activeTakeChanged = true;
+        }
+
+        g_midi.editorHwnd = ed;
+        g_midi.midiViewHwnd = children.midiView;
+        g_midi.pianoViewHwnd = children.pianoView;
+        g_midi.mode = mode;
+        g_midi.activeTake = activeTake;
+        g_midi.activeItem = activeItem;
+        g_midi.activeTrack = activeTrack;
+        g_midi.activeItemOnlyFocus = g_activeItemOnlyFocus.load(std::memory_order_acquire);
+        if (fullTakeEnum) {
+            g_visibleTakes = std::move(visTakes);
+            g_editableTakes = std::move(editTakes);
+            g_midi.visibleTakeCount = static_cast<int>(g_visibleTakes.size());
+            g_midi.editableTakeCount = static_cast<int>(g_editableTakes.size());
+        } else if (!ed) {
+            g_visibleTakes.clear();
+            g_editableTakes.clear();
+            g_midi.visibleTakeCount = 0;
+            g_midi.editableTakeCount = 0;
+        }
+
+        if (editorChanged || modeChanged || activeTakeChanged) {
+            ++g_midi.version;
+        }
+    }
+
+    if (ed && g_activeItemOnlyFocus.load(std::memory_order_acquire) && (editorChanged || activeTakeChanged)) {
+        EnforceActiveItemOnlyOnEditor(ed);
+    }
+
+    if (modeChanged) {
+        EventBus::Publish("midi_editor.mode_changed", {
+            {"mode", std::to_string(static_cast<int>(mode))},
+            {"prev_mode", std::to_string(static_cast<int>(prevMode))},
+        });
+    }
+    if (editorChanged || activeTakeChanged) {
+        EventBus::Publish("midi_editor.changed", {
+            {"has_editor", ed ? "1" : "0"},
+            {"mode", std::to_string(static_cast<int>(mode))},
+        });
+    }
+}
+
+void OnContextTick() {
+    if (!g_servicesActive.load(std::memory_order_acquire)) return;
+    const ULONGLONG now = GetTickCount64();
+    const bool slowPoll = (now - g_lastSlowPollMs >= 200);
+    if (slowPoll) {
+        g_lastSlowPollMs = now;
+    }
+    RefreshProjectSnapshot();
+    RefreshMidiEditorSnapshot(slowPoll);
+}
+
+LRESULT CALLBACK SharedDarkLvHeaderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR /*uid*/, DWORD_PTR /*ref*/) {
+    if (msg == WM_NOTIFY) {
+        auto* nm = reinterpret_cast<NMHDR*>(lp);
+        if (nm && nm->code == NM_CUSTOMDRAW && nm->hwndFrom == ListView_GetHeader(hwnd)) {
+            auto* cd = reinterpret_cast<NMCUSTOMDRAW*>(lp);
+            if (cd->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+            if (cd->dwDrawStage == CDDS_ITEMPREPAINT) {
+                HBRUSH bg = CreateSolidBrush(RGB(44, 46, 50));
+                FillRect(cd->hdc, &cd->rc, bg);
+                DeleteObject(bg);
+                HPEN sep = CreatePen(PS_SOLID, 1, RGB(64, 66, 72));
+                HGDIOBJ oldP = SelectObject(cd->hdc, sep);
+                MoveToEx(cd->hdc, cd->rc.right - 1, cd->rc.top + 3, nullptr);
+                LineTo(cd->hdc, cd->rc.right - 1, cd->rc.bottom - 3);
+                MoveToEx(cd->hdc, cd->rc.left, cd->rc.bottom - 1, nullptr);
+                LineTo(cd->hdc, cd->rc.right, cd->rc.bottom - 1);
+                SelectObject(cd->hdc, oldP);
+                DeleteObject(sep);
+
+                wchar_t txt[128] = {};
+                HDITEMW hdi{};
+                hdi.mask = HDI_TEXT;
+                hdi.pszText = txt;
+                hdi.cchTextMax = 128;
+                Header_GetItem(nm->hwndFrom, static_cast<int>(cd->dwItemSpec), &hdi);
+                RECT tr = cd->rc;
+                tr.left += 8;
+                tr.right -= 6;
+                SetBkMode(cd->hdc, TRANSPARENT);
+                SetTextColor(cd->hdc, RGB(212, 216, 224));
+                DrawTextW(cd->hdc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                return CDRF_SKIPDEFAULT;
+            }
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+const char* ModDomainName(ModDomain domain) noexcept {
+    switch (domain) {
+        case ModDomain::Harmony: return "Harmony";
+        case ModDomain::MidiEditing: return "MIDI Editing";
+        case ModDomain::Orchestration: return "Orchestration";
+        case ModDomain::Workflow: return "Workflow";
+        case ModDomain::Mixing: return "Mixing";
+        case ModDomain::NativeUi: return "Native UI";
+    }
+    return "Workflow";
+}
+
+// ============================================================================
+// ProjectContext
+// ============================================================================
+ProjectSnapshot ProjectContext::Snapshot() {
+    std::lock_guard<std::mutex> lock(g_projMutex);
+    return g_proj;
+}
+
+void ProjectContext::RefreshNow() {
+    RefreshProjectSnapshot();
+}
+
+// ============================================================================
+// HarmonyContext
+// ============================================================================
+HarmonySnapshot HarmonyContext::Snapshot() {
+    std::lock_guard<std::mutex> lock(g_harmMutex);
+    return g_harm;
+}
+
+std::vector<TimedChord> HarmonyContext::ChordTimeline() {
+    std::lock_guard<std::mutex> lock(g_harmMutex);
+    return g_chordTimeline;
+}
+
+bool HarmonyContext::ChordAtTime(double sec, TimedChord& out) {
+    std::lock_guard<std::mutex> lock(g_harmMutex);
+    if (g_chordTimeline.empty()) return false;
+    auto it = std::upper_bound(g_chordTimeline.begin(), g_chordTimeline.end(), sec,
+                               [](double t, const TimedChord& c) { return t < c.startSec; });
+    if (it == g_chordTimeline.begin()) return false;
+    --it;
+    if (sec >= it->startSec - 1e-4 && sec <= it->endSec + 1e-4) {
+        out = *it;
+        return true;
+    }
+    return false;
+}
+
+void HarmonyContext::SetKeyScale(int rootPc,
+                                 const std::string& scaleId,
+                                 uint16_t scaleMask,
+                                 const std::string& source) {
+    const int normRoot = ((rootPc % 12) + 12) % 12;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_harmMutex);
+        if (g_harm.keyRoot != normRoot || g_harm.scaleId != scaleId || g_harm.scaleMask != scaleMask) {
+            g_harm.keyRoot = normRoot;
+            g_harm.scaleId = scaleId;
+            g_harm.scaleMask = scaleMask;
+            ++g_harm.version;
+            changed = true;
+        }
+    }
+    if (changed) {
+        EventBus::Publish("harmony.scale_changed", {
+            {"root", std::to_string(normRoot)},
+            {"scale_id", scaleId},
+            {"mask", std::to_string(scaleMask)},
+            {"source", source},
+        });
+    }
+}
+
+void HarmonyContext::SetFollowChordTrack(bool follow, const std::string& source) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_harmMutex);
+        if (g_harm.followChordTrack != follow) {
+            g_harm.followChordTrack = follow;
+            ++g_harm.version;
+            changed = true;
+        }
+    }
+    if (changed) {
+        EventBus::Publish("harmony.follow_changed", {
+            {"follow", follow ? "1" : "0"},
+            {"source", source},
+        });
+    }
+}
+
+void HarmonyContext::SetActiveChord(bool active,
+                                    const std::string& label,
+                                    int rootPc,
+                                    uint16_t chordMask,
+                                    const std::string& scaleId,
+                                    double startSec,
+                                    double endSec,
+                                    const std::string& source) {
+    const int normRoot = ((rootPc % 12) + 12) % 12;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_harmMutex);
+        if (g_harm.hasActiveChord != active ||
+            g_harm.activeChordLabel != label ||
+            g_harm.activeChordRoot != normRoot ||
+            g_harm.activeChordMask != chordMask ||
+            g_harm.activeChordScaleId != scaleId) {
+            g_harm.hasActiveChord = active;
+            g_harm.activeChordLabel = label;
+            g_harm.activeChordRoot = normRoot;
+            g_harm.activeChordMask = chordMask;
+            g_harm.activeChordScaleId = scaleId;
+            g_harm.activeChordStartSec = startSec;
+            g_harm.activeChordEndSec = endSec;
+            ++g_harm.version;
+            changed = true;
+        }
+    }
+    if (changed) {
+        EventBus::Publish("harmony.chord_changed", {
+            {"active", active ? "1" : "0"},
+            {"label", label},
+            {"root", std::to_string(normRoot)},
+            {"chord_mask", std::to_string(chordMask)},
+            {"scale_id", scaleId},
+            {"source", source},
+        });
+    }
+}
+
+void HarmonyContext::SetChordTimeline(std::vector<TimedChord> timeline, const std::string& source) {
+    std::sort(timeline.begin(), timeline.end(),
+              [](const TimedChord& a, const TimedChord& b) { return a.startSec < b.startSec; });
+    size_t count = timeline.size();
+    uint64_t ver = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_harmMutex);
+        g_chordTimeline = std::move(timeline);
+        ++g_harm.timelineVersion;
+        ++g_harm.version;
+        ver = g_harm.timelineVersion;
+    }
+    EventBus::Publish("harmony.timeline_changed", {
+        {"count", std::to_string(count)},
+        {"version", std::to_string(ver)},
+        {"source", source},
+    });
+}
+
+// ============================================================================
+// MidiEditorContext
+// ============================================================================
+MidiEditorSnapshot MidiEditorContext::Snapshot() {
+    std::lock_guard<std::mutex> lock(g_midiMutex);
+    return g_midi;
+}
+
+std::vector<MediaItem_Take*> MidiEditorContext::VisibleTakes() {
+    std::lock_guard<std::mutex> lock(g_midiMutex);
+    return g_visibleTakes;
+}
+
+std::vector<MediaItem_Take*> MidiEditorContext::EditableTakes() {
+    std::lock_guard<std::mutex> lock(g_midiMutex);
+    return g_editableTakes;
+}
+
+bool MidiEditorContext::IsActiveItemOnlyFocus() noexcept {
+    return g_activeItemOnlyFocus.load(std::memory_order_acquire);
+}
+
+void MidiEditorContext::SetActiveItemOnlyFocus(bool enabled, bool applyNow) {
+    g_activeItemOnlyFocus.store(enabled, std::memory_order_release);
+    StateStore::SetBool("midi_active_item_only_focus", enabled, true);
+    HWND ed = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_midiMutex);
+        g_midi.activeItemOnlyFocus = enabled;
+        ed = g_midi.editorHwnd;
+    }
+    if (applyNow && enabled) {
+        if (!ed && MIDIEditor_GetActive) ed = MIDIEditor_GetActive();
+        ApplyActiveItemOnlyFocus(ed);
+    }
+    EventBus::Publish("midi_editor.focus_mode_changed", {
+        {"active_item_only", enabled ? "1" : "0"},
+    });
+}
+
+void MidiEditorContext::ApplyActiveItemOnlyFocus(HWND editorHwnd) {
+    if (!editorHwnd && MIDIEditor_GetActive) editorHwnd = MIDIEditor_GetActive();
+    if (editorHwnd && IsWindow(editorHwnd)) {
+        EnforceActiveItemOnlyOnEditor(editorHwnd);
+    }
+}
+
+void MidiEditorContext::RefreshNow() {
+    RefreshMidiEditorSnapshot(true);
+}
+
+// ============================================================================
+// CommandRegistry
+// ============================================================================
+int CommandRegistry::Register(ModDomain domain,
+                              const std::string& idStr,
+                              const std::string& description,
+                              std::function<void()> callback,
+                              const std::string& menuLabel,
+                              const std::string& menuGroup,
+                              int sectionId,
+                              std::function<int()> toggleState) {
+    const int cmdId = ReaperBridge::RegisterAction(
+        idStr, description, std::move(callback), menuLabel, menuGroup, sectionId, std::move(toggleState));
+    if (cmdId > 0) {
+        std::lock_guard<std::mutex> lock(g_cmdMutex);
+        g_commands.push_back(RegisteredCommand{domain, idStr, cmdId, sectionId});
+        g_cmdById[idStr] = cmdId;
+    }
+    return cmdId;
+}
+
+int CommandRegistry::LookupCommandId(const std::string& idStr) {
+    std::lock_guard<std::mutex> lock(g_cmdMutex);
+    auto it = g_cmdById.find(idStr);
+    return it == g_cmdById.end() ? 0 : it->second;
+}
+
+std::vector<RegisteredCommand> CommandRegistry::ListByDomain(ModDomain domain) {
+    std::lock_guard<std::mutex> lock(g_cmdMutex);
+    std::vector<RegisteredCommand> out;
+    for (const auto& c : g_commands) {
+        if (c.domain == domain) out.push_back(c);
+    }
+    return out;
+}
+
+void CommandRegistry::Clear() {
+    std::lock_guard<std::mutex> lock(g_cmdMutex);
+    g_commands.clear();
+    g_cmdById.clear();
+}
+
+// ============================================================================
+// NativeUi
+// ============================================================================
+void NativeUi::ApplyDarkTheme(HWND h, const wchar_t* themeName) noexcept {
+    if (!h) return;
+    using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
+    static SetWindowThemeFn fn = []() -> SetWindowThemeFn {
+        HMODULE m = LoadLibraryW(L"uxtheme.dll");
+        return m ? reinterpret_cast<SetWindowThemeFn>(GetProcAddress(m, "SetWindowTheme")) : nullptr;
+    }();
+    if (fn) fn(h, themeName, nullptr);
+}
+
+void NativeUi::ApplyDarkTitleBar(HWND hwnd) noexcept {
+    if (!hwnd) return;
+    const BOOL dark = TRUE;
+    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+    COLORREF cap = RGB(34, 34, 36);
+    COLORREF txt = RGB(230, 232, 236);
+    COLORREF border = RGB(66, 68, 74);
+    DwmSetWindowAttribute(hwnd, 35, &cap, sizeof(cap));
+    DwmSetWindowAttribute(hwnd, 36, &txt, sizeof(txt));
+    DwmSetWindowAttribute(hwnd, 34, &border, sizeof(border));
+}
+
+double NativeUi::GetDpiScale(HWND hwnd) noexcept {
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    static GetDpiForWindowFn fn = []() -> GetDpiForWindowFn {
+        HMODULE m = GetModuleHandleW(L"user32.dll");
+        return m ? reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(m, "GetDpiForWindow")) : nullptr;
+    }();
+    if (fn && hwnd) {
+        const UINT dpi = fn(hwnd);
+        if (dpi >= 96 && dpi <= 384) return static_cast<double>(dpi) / 96.0;
+    }
+    return 1.0;
+}
+
+HICON NativeUi::ResolveAppIcon(bool smallIcon) noexcept {
+    HWND mainHwnd = ReaperBridge::MainHwnd();
+    if (mainHwnd && IsWindow(mainHwnd)) {
+        if (auto ic = reinterpret_cast<HICON>(SendMessageW(mainHwnd, WM_GETICON, smallIcon ? ICON_SMALL : ICON_BIG, 0))) {
+            return ic;
+        }
+        if (auto ic = reinterpret_cast<HICON>(GetClassLongPtrW(mainHwnd, smallIcon ? GCLP_HICONSM : GCLP_HICON))) {
+            return ic;
+        }
+    }
+    return LoadIconW(nullptr, IDI_APPLICATION);
+}
+
+void NativeUi::ApplyDarkListViewHeader(HWND listView) noexcept {
+    if (!listView || !IsWindow(listView)) return;
+    if (HWND hdr = ListView_GetHeader(listView)) {
+        ApplyDarkTheme(hdr, L"DarkMode_ItemsView");
+    }
+    SetWindowSubclass(listView, SharedDarkLvHeaderProc, kDarkLvHeaderSubclassId, 0);
+}
+
+// ============================================================================
+// ContextServices lifecycle
+// ============================================================================
+void ContextServices::Initialize() {
+    if (g_servicesActive.exchange(true, std::memory_order_acq_rel)) return;
+    g_activeItemOnlyFocus.store(StateStore::GetBool("midi_active_item_only_focus", false), std::memory_order_release);
+    RefreshProjectSnapshot();
+    RefreshMidiEditorSnapshot(true);
+    g_timerToken = ReaperBridge::AddTimerCallback(OnContextTick);
+}
+
+void ContextServices::Shutdown() {
+    if (!g_servicesActive.exchange(false, std::memory_order_acq_rel)) return;
+    if (g_timerToken != 0) {
+        ReaperBridge::RemoveTimerCallback(g_timerToken);
+        g_timerToken = 0;
+    }
+    CommandRegistry::Clear();
+    {
+        std::lock_guard<std::mutex> lock(g_harmMutex);
+        g_chordTimeline.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_midiMutex);
+        g_visibleTakes.clear();
+        g_editableTakes.clear();
+        g_midi = {};
+    }
+}
+
+} // namespace rmf

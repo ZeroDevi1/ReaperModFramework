@@ -3819,6 +3819,7 @@ class ExpressionMapMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "expression-map"; }
     const char* DisplayName() const noexcept override { return "表达映射"; }
+    ModDomain Domain() const noexcept override { return ModDomain::Orchestration; }
     int Priority() const noexcept override { return 26; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {
@@ -3840,7 +3841,7 @@ public:
         }
         if (ReaperBridge::RegisterAction(
                 "RMF_EXPR_OPEN_SETUP_MIDI",
-                "RMF：表达映射管理器 (MIDI 编辑器)",
+                "RMF：表达映射管理器",
                 []() { OpenSetupWindow(); },
                 "", "", 32060) > 0) {
             ++actions;

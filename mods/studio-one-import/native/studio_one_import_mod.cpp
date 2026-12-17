@@ -646,12 +646,14 @@ private:
         if (depth > 32) return false;
         char t = forcedTag;
         if (t == 0) {
-            if (pos_ >= n_) return false;
-            t = static_cast<char>(p_[pos_++]);
+            do {
+                if (pos_ >= n_) return false;
+                t = static_cast<char>(p_[pos_++]);
+            } while (t == 'N');
         }
         out = {};
         switch (t) {
-            case 'Z': case 'N':
+            case 'Z':
                 out.kind = UbValue::Kind::Null;
                 return true;
             case 'T': case 'F':
@@ -995,6 +997,7 @@ struct S1MusicPart {
     std::string clipId;
     double startPos = 0.0;
     double lengthPos = 4.0;
+    double offsetPos = 0.0;
     int timeFormat = 2;
     int transpose = 0;
     std::vector<S1Note> notes;
@@ -1583,8 +1586,17 @@ bool ParseStudioOneSongFile(const std::wstring& songPath, ParsedSong& out, std::
                         mp.clipId = ev.Attr("clipID");
                         mp.startPos = ev.AttrDouble("start", 0.0);
                         mp.lengthPos = ev.AttrDouble("length", 4.0);
+                        mp.offsetPos = ev.AttrDouble("offset", 0.0);
                         mp.timeFormat = ev.AttrInt("timeFormat", 2);
                         mp.transpose = ev.AttrInt("transpose", 0);
+
+                        const double partStartQn = (mp.timeFormat == 0) ? out.timeline.SecToQn(mp.startPos) : mp.startPos;
+                        const double partLenQn = (mp.timeFormat == 0)
+                                                     ? (std::max)(0.25, out.timeline.SecToQn(mp.startPos + mp.lengthPos) - partStartQn)
+                                                     : (std::max)(0.25, mp.lengthPos);
+                        const double offsetQn = (mp.offsetPos > 1e-6)
+                                                    ? ((mp.timeFormat == 0) ? out.timeline.SecToQn(mp.offsetPos) : mp.offsetPos)
+                                                    : 0.0;
 
                         // 解码关联的 .musicx (UBJSON)
                         auto mit = musicClipPaths.find(mp.clipId);
@@ -1594,17 +1606,23 @@ bool ParseStudioOneSongFile(const std::wstring& songPath, ParsedSong& out, std::
                                 UbValue rootUb;
                                 UbjsonReader ur(mxBytes.data(), mxBytes.size());
                                 if (ur.Parse(rootUb)) {
-                                    // 音符事件
+                                    // 音符事件（Studio One UBJSON 会省略等于默认 0 的 start/pitch 字段，缺省必须按 0.0 处理）
                                     if (const UbValue* evArr = rootUb.Field("events"); evArr && evArr->kind == UbValue::Kind::Array) {
                                         for (const auto& ne : evArr->arr) {
+                                            if (ne.kind != UbValue::Kind::Object) continue;
                                             const UbValue* vp = ne.Field("pitch");
                                             const UbValue* vs = ne.Field("start");
                                             const UbValue* vl = ne.Field("length");
-                                            if (!vp || !vs) continue;
+                                            const UbValue* vid = ne.Field("noteId");
+                                            if (!vp && !vl && !vid) continue;
+                                            const double rawStart = vs ? vs->AsDouble(0.0) : 0.0;
+                                            const double relQn = rawStart - offsetQn;
+                                            const double lenQn = (std::max)(0.02, vl ? vl->AsDouble(0.25) : 0.25);
+                                            if (offsetQn > 1e-6 && (relQn < -1e-4 || relQn >= partLenQn + 1e-4)) continue;
                                             S1Note n;
-                                            n.relQn = vs->AsDouble(0.0);
-                                            n.lengthQn = (std::max)(0.02, vl ? vl->AsDouble(0.25) : 0.25);
-                                            n.pitch = std::clamp(static_cast<int>(vp->AsInt(60)) + mp.transpose, 0, 127);
+                                            n.relQn = (std::max)(0.0, relQn);
+                                            n.lengthQn = lenQn;
+                                            n.pitch = std::clamp(static_cast<int>(vp ? vp->AsInt(0) : 0) + mp.transpose, 0, 127);
                                             const double vNorm = ne.Field("velocity") ? ne.Field("velocity")->AsDouble(0.75) : 0.75;
                                             n.velocity = std::clamp(static_cast<int>(std::lround(vNorm * 127.0)), 1, 127);
                                             mp.notes.push_back(n);
@@ -1620,10 +1638,12 @@ bool ParseStudioOneSongFile(const std::wstring& songPath, ParsedSong& out, std::
                                             if (idv->sVal.rfind("Control/", 0) != 0) continue;
                                             const int ctrlId = std::atoi(idv->sVal.c_str() + 8);
                                             for (const auto& pt : pts->arr) {
-                                                const double rel = pt.Field("start") ? pt.Field("start")->AsDouble(0.0) : 0.0;
+                                                const double rawRel = pt.Field("start") ? pt.Field("start")->AsDouble(0.0) : 0.0;
+                                                const double rel = rawRel - offsetQn;
+                                                if (offsetQn > 1e-6 && (rel < -1e-4 || rel > partLenQn + 1e-4)) continue;
                                                 const double val = pt.Field("value") ? pt.Field("value")->AsDouble(0.0) : 0.0;
                                                 S1Cc cc;
-                                                cc.relQn = rel;
+                                                cc.relQn = (std::max)(0.0, rel);
                                                 if (ctrlId >= 0 && ctrlId <= 127) {
                                                     cc.kind = 0;
                                                     cc.ccNum = ctrlId;
@@ -1651,12 +1671,13 @@ bool ParseStudioOneSongFile(const std::wstring& songPath, ParsedSong& out, std::
                                                                     ? lyrObj
                                                                     : lyrObj->Field("events");
                                         if (lyrArr && lyrArr->kind == UbValue::Kind::Array) {
-                                            const double partStartQn = (mp.timeFormat == 0) ? out.timeline.SecToQn(mp.startPos) : mp.startPos;
                                             for (const auto& le : lyrArr->arr) {
                                                 const UbValue* tv = le.Field("text");
                                                 if (!tv || tv->kind != UbValue::Kind::String || tv->sVal.empty()) continue;
-                                                const double rel = le.Field("start") ? le.Field("start")->AsDouble(0.0) : 0.0;
-                                                mp.lyrics.push_back(S1Lyric{partStartQn + rel, tv->sVal});
+                                                const double rawRel = le.Field("start") ? le.Field("start")->AsDouble(0.0) : 0.0;
+                                                const double rel = rawRel - offsetQn;
+                                                if (offsetQn > 1e-6 && (rel < -1e-4 || rel > partLenQn + 1e-4)) continue;
+                                                mp.lyrics.push_back(S1Lyric{partStartQn + (std::max)(0.0, rel), tv->sVal});
                                             }
                                         }
                                     }
@@ -3385,8 +3406,17 @@ ImportReport ExecuteImportIntoReaper(const ParsedSong& song, const ImportOptions
 
             for (const auto& mp : st->musicParts) {
                 if (mp.notes.empty() && mp.ccs.empty() && mp.lyrics.empty()) continue;
+                const double partBaseQn = (mp.timeFormat == 0) ? song.timeline.SecToQn(mp.startPos) : mp.startPos;
+                double maxNoteEndQn = (mp.timeFormat == 0)
+                                          ? (song.timeline.SecToQn(mp.startPos + mp.lengthPos) - partBaseQn)
+                                          : mp.lengthPos;
+                if (mp.offsetPos <= 1e-6) {
+                    for (const auto& n : mp.notes) {
+                        if (n.relQn + n.lengthQn > maxNoteEndQn) maxNoteEndQn = n.relQn + n.lengthQn;
+                    }
+                }
                 const double s1 = posToSec(mp.startPos, mp.timeFormat);
-                const double s2 = posToSec(mp.startPos + (std::max)(0.25, mp.lengthPos), mp.timeFormat);
+                const double s2 = posToSec(partBaseQn + (std::max)(0.25, maxNoteEndQn), 2);
                 MediaItem* item = CreateNewMIDIItemInProj ? CreateNewMIDIItemInProj(rTr, s1, (std::max)(s1 + 0.2, s2), nullptr) : nullptr;
                 if (!item) continue;
                 MediaItem_Take* take = GetActiveTake ? GetActiveTake(item) : nullptr;
@@ -3397,15 +3427,16 @@ ImportReport ExecuteImportIntoReaper(const ParsedSong& song, const ImportOptions
                     GetSetMediaItemTakeInfo_String(take, "P_NAME", tn.data(), true);
                 }
 
-                const double partBaseQn = (mp.timeFormat == 0) ? song.timeline.SecToQn(mp.startPos) : mp.startPos;
+                if (MIDI_DisableSort) MIDI_DisableSort(take);
+                bool noSort = true;
 
                 if (MIDI_InsertNote && MIDI_GetPPQPosFromProjTime) {
                     for (const auto& n : mp.notes) {
                         const double ns = posToSec(partBaseQn + n.relQn, 2);
                         const double ne = posToSec(partBaseQn + n.relQn + n.lengthQn, 2);
-                        const double p1 = MIDI_GetPPQPosFromProjTime(take, ns);
+                        const double p1 = (std::max)(0.0, MIDI_GetPPQPosFromProjTime(take, ns));
                         const double p2 = (std::max)(p1 + 10.0, MIDI_GetPPQPosFromProjTime(take, ne));
-                        MIDI_InsertNote(take, false, false, p1, p2, noteCh, n.pitch, n.velocity, nullptr);
+                        MIDI_InsertNote(take, false, false, p1, p2, noteCh, n.pitch, n.velocity, &noSort);
                         ++rep.totalNotes;
                     }
                 }
@@ -3739,7 +3770,7 @@ LRESULT CALLBACK ImportDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             g_dlg.chkAudio       = mkChk(L"音频轨道", 2106, 266, 286, 236, true);
             g_dlg.chkLyrics      = mkChk(L"歌词轨道", 2104, 18, 312, 228, true);
             g_dlg.chkOpenChordWb = mkChk(L"打开和弦工作台", 2108, 266, 312, 236, true);
-            g_dlg.chkClearOld    = mkChk(L"导入前清空现有标记与和弦", 2107, 18, 344, 480, false);
+            g_dlg.chkClearOld    = mkChk(L"清空现有标记与和弦", 2107, 18, 344, 480, false);
 
             g_dlg.footerDividerY = sc(376);
             g_dlg.btnPickOther = mk(L"BUTTON", L"选择文件...", BS_PUSHBUTTON | WS_TABSTOP, 2201, 16, 388, 104, 28);
@@ -3912,6 +3943,7 @@ class StudioOneImportMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "studio-one-import"; }
     const char* DisplayName() const noexcept override { return "工程导入"; }
+    ModDomain Domain() const noexcept override { return ModDomain::Workflow; }
     int Priority() const noexcept override { return 32; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {

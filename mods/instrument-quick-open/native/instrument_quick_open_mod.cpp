@@ -377,6 +377,7 @@ class InstrumentQuickOpenMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "instrument-quick-open"; }
     const char* DisplayName() const noexcept override { return "音源快捷开关"; }
+    ModDomain Domain() const noexcept override { return ModDomain::Workflow; }
     int Priority() const noexcept override { return 28; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {

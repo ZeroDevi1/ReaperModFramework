@@ -1,0 +1,186 @@
+#pragma once
+
+#include "event_bus.h"
+#include "reaper_bridge.h"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace rmf {
+
+// 平台六大能力域（与架构分层一一对应）
+enum class ModDomain : uint8_t {
+    Harmony = 0,       // Scale Assistant / Chord Track / Chord Pads / Chord Follow
+    MidiEditing = 1,   // MIDI Inspector / Logical Editor / CC Tools / Multi-Track Tools
+    Orchestration = 2, // Expression Maps / Articulation Lane / Score Enhancement / Practice Mode
+    Workflow = 3,      // Arranger Track / Scratch Pad / Unified Browser / Macro Toolbar / Importers
+    Mixing = 4,        // Channel Editor / Macro Controls / Mixer Scenes / FX Browser
+    NativeUi = 5,      // Dialog Autofit / Theme Enhancement / Dock Manager / Layout Manager
+};
+
+const char* ModDomainName(ModDomain domain) noexcept;
+
+// ============================================================================
+// 共享服务 1：Project State（统一工程状态快照，集中 30Hz 采集避免各 Mod 重复轮询）
+// ============================================================================
+struct ProjectSnapshot {
+    ReaProject* project = nullptr;
+    int stateChangeCount = 0;
+    int playState = 0;
+    bool isPlaying = false;
+    bool isPaused = false;
+    bool isRecording = false;
+    double playPosSec = 0.0;
+    double editCursorSec = 0.0;
+    double bpm = 120.0;
+    int timeSigNum = 4;
+    int timeSigDen = 4;
+    int trackCount = 0;
+    std::string projectName;
+    uint64_t version = 0;
+};
+
+class ProjectContext {
+public:
+    static ProjectSnapshot Snapshot();
+    static void RefreshNow();
+};
+
+// ============================================================================
+// 共享服务 2：Harmony Context（统一和声上下文：调性、音阶、实时和弦、和弦轨时间线）
+// ============================================================================
+struct TimedChord {
+    double startSec = 0.0;
+    double endSec = 0.0;
+    std::string label;
+    int rootPc = 0;
+    uint16_t pitchClassMask = 0;
+    std::string scaleId = "major";
+};
+
+struct HarmonySnapshot {
+    int keyRoot = 0;
+    std::string scaleId = "major";
+    uint16_t scaleMask = 0x0AB5;
+    bool followChordTrack = false;
+    bool hasActiveChord = false;
+    std::string activeChordLabel;
+    int activeChordRoot = 0;
+    uint16_t activeChordMask = 0;
+    std::string activeChordScaleId = "major";
+    double activeChordStartSec = 0.0;
+    double activeChordEndSec = 0.0;
+    uint64_t version = 0;
+    uint64_t timelineVersion = 0;
+};
+
+class HarmonyContext {
+public:
+    static HarmonySnapshot Snapshot();
+    static std::vector<TimedChord> ChordTimeline();
+    static bool ChordAtTime(double sec, TimedChord& out);
+
+    static void SetKeyScale(int rootPc,
+                            const std::string& scaleId,
+                            uint16_t scaleMask,
+                            const std::string& source = {});
+
+    static void SetFollowChordTrack(bool follow, const std::string& source = {});
+
+    static void SetActiveChord(bool active,
+                               const std::string& label,
+                               int rootPc,
+                               uint16_t chordMask,
+                               const std::string& scaleId,
+                               double startSec = 0.0,
+                               double endSec = 0.0,
+                               const std::string& source = {});
+
+    static void SetChordTimeline(std::vector<TimedChord> timeline, const std::string& source = {});
+};
+
+// ============================================================================
+// 共享服务 3：MIDI Editor Context（统一 MIDI 编辑器上下文：视图模式、焦点、多轨编辑锁）
+// ============================================================================
+enum class MidiViewMode : int {
+    None = -1,
+    PianoRoll = 0,
+    NamedNotes = 1,
+    EventList = 2,
+    Notation = 4,
+};
+
+struct MidiEditorSnapshot {
+    HWND editorHwnd = nullptr;
+    HWND midiViewHwnd = nullptr;
+    HWND pianoViewHwnd = nullptr;
+    MidiViewMode mode = MidiViewMode::None;
+    MediaItem_Take* activeTake = nullptr;
+    MediaItem* activeItem = nullptr;
+    MediaTrack* activeTrack = nullptr;
+    int visibleTakeCount = 0;
+    int editableTakeCount = 0;
+    bool activeItemOnlyFocus = false;
+    uint64_t version = 0;
+};
+
+class MidiEditorContext {
+public:
+    static MidiEditorSnapshot Snapshot();
+    static std::vector<MediaItem_Take*> VisibleTakes();
+    static std::vector<MediaItem_Take*> EditableTakes();
+
+    static bool IsActiveItemOnlyFocus() noexcept;
+    static void SetActiveItemOnlyFocus(bool enabled, bool applyNow = true);
+    static void ApplyActiveItemOnlyFocus(HWND editorHwnd);
+    static void RefreshNow();
+};
+
+// ============================================================================
+// 共享服务 4：Command Registry（按领域集中登记与检索动作命令）
+// ============================================================================
+struct RegisteredCommand {
+    ModDomain domain = ModDomain::Workflow;
+    std::string idStr;
+    int commandId = 0;
+    int sectionId = 0;
+};
+
+class CommandRegistry {
+public:
+    static int Register(ModDomain domain,
+                        const std::string& idStr,
+                        const std::string& description,
+                        std::function<void()> callback,
+                        const std::string& menuLabel = {},
+                        const std::string& menuGroup = {},
+                        int sectionId = 0,
+                        std::function<int()> toggleState = nullptr);
+
+    static int LookupCommandId(const std::string& idStr);
+    static std::vector<RegisteredCommand> ListByDomain(ModDomain domain);
+    static void Clear();
+};
+
+// ============================================================================
+// 共享服务 5：Native UI（跨 Mod 复用的 Win32/DWM 暗色主题、DPI 与图标工具）
+// ============================================================================
+class NativeUi {
+public:
+    static void ApplyDarkTheme(HWND h, const wchar_t* themeName = L"DarkMode_Explorer") noexcept;
+    static void ApplyDarkTitleBar(HWND hwnd) noexcept;
+    static double GetDpiScale(HWND hwnd) noexcept;
+    static HICON ResolveAppIcon(bool smallIcon) noexcept;
+    static void ApplyDarkListViewHeader(HWND listView) noexcept;
+};
+
+// 生命周期控制（由 dllmain 统一启停）
+class ContextServices {
+public:
+    static void Initialize();
+    static void Shutdown();
+};
+
+} // namespace rmf

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "context_services.h"
 #include "diagnostics.h"
 #include "dialog_observer.h"
 #include "event_bus.h"
@@ -35,6 +36,7 @@ public:
 
     virtual const char* Id() const noexcept = 0;
     virtual const char* DisplayName() const noexcept = 0;
+    virtual ModDomain Domain() const noexcept { return ModDomain::Workflow; }
     virtual int Priority() const noexcept { return 100; }
 
     virtual ModActivationResult Activate(const ModContext& ctx) = 0;

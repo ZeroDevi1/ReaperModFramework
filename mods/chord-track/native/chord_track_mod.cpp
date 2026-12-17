@@ -357,6 +357,8 @@ void SelectReferenceChord(const std::string& symbol, bool updatePrev) {
         chordMask = parsed.mask;
         cleanLabel = parsed.clean;
     }
+    HarmonyContext::SetActiveChord(
+        true, cleanLabel, newRoot, chordMask, newMinor ? "minor" : "major", 0.0, 0.0, "chord-track");
     EventBus::Publish("chord_track.active_chord_changed", {
         {"has_chord", "1"},
         {"root", std::to_string(newRoot)},
@@ -722,8 +724,39 @@ void PollActiveChordAndBroadcast() {
         g_lastTrackLookupTick = now;
     }
 
+    // 同步整条和弦轨时间线到共享 HarmonyContext（工程变更计数变化时才重建，零热路径开销）
+    static int s_lastSyncedProjState = -1;
+    static MediaTrack* s_lastSyncedChordTrack = nullptr;
+    const int projState = ProjectContext::Snapshot().stateChangeCount;
+    if (g_cachedChordTrack != s_lastSyncedChordTrack || projState != s_lastSyncedProjState) {
+        s_lastSyncedChordTrack = g_cachedChordTrack;
+        s_lastSyncedProjState = projState;
+        std::vector<TimedChord> timeline;
+        if (g_cachedChordTrack && CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value) {
+            const int cnt = CountTrackMediaItems(g_cachedChordTrack);
+            timeline.reserve(static_cast<size_t>((std::max)(0, cnt)));
+            for (int i = 0; i < cnt; ++i) {
+                MediaItem* item = GetTrackMediaItem(g_cachedChordTrack, i);
+                if (!item) continue;
+                theory::ChordSpec sp;
+                if (!ReadChordFromItem(item, sp)) continue;
+                const double pos = GetMediaItemInfo_Value(item, "D_POSITION");
+                const double len = GetMediaItemInfo_Value(item, "D_LENGTH");
+                const std::string lbl = sp.FormatLabel(false);
+                theory::ParsedChord pc;
+                const uint16_t mask = theory::ParseChordSymbol(lbl, pc) ? pc.mask : 0;
+                timeline.push_back(TimedChord{
+                    pos, pos + (std::max)(0.05, len), lbl, sp.root, mask, sp.suggestedScaleId
+                });
+            }
+        }
+        HarmonyContext::SetChordTimeline(std::move(timeline), "chord-track");
+    }
+
     bool found = false;
     theory::ChordSpec activeSpec;
+    double activeStart = 0.0;
+    double activeEnd = 0.0;
     if (g_cachedChordTrack && CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value) {
         const int n = CountTrackMediaItems(g_cachedChordTrack);
         for (int i = 0; i < n; ++i) {
@@ -733,6 +766,8 @@ void PollActiveChordAndBroadcast() {
             const double len = GetMediaItemInfo_Value(item, "D_LENGTH");
             if (curPos >= pos - 0.001 && curPos < pos + len) {
                 if (ReadChordFromItem(item, activeSpec)) {
+                    activeStart = pos;
+                    activeEnd = pos + len;
                     found = true;
                     break;
                 }
@@ -748,6 +783,8 @@ void PollActiveChordAndBroadcast() {
         const std::string label = activeSpec.FormatLabel(false);
         theory::ParsedChord pcInfo;
         const uint16_t chordMask = theory::ParseChordSymbol(label, pcInfo) ? pcInfo.mask : 0;
+        HarmonyContext::SetActiveChord(
+            true, label, activeSpec.root, chordMask, activeSpec.suggestedScaleId, activeStart, activeEnd, "chord-track");
         EventBus::Publish("chord_track.active_chord_changed", {
             {"has_chord", "1"},
             {"root", std::to_string(activeSpec.root)},
@@ -759,6 +796,7 @@ void PollActiveChordAndBroadcast() {
         });
         SelectReferenceChord(label, false);
     } else {
+        HarmonyContext::SetActiveChord(false, "", 0, 0, "major", 0.0, 0.0, "chord-track");
         EventBus::Publish("chord_track.active_chord_changed", {{"has_chord", "0"}, {"chord_mask", "0"}});
     }
 }
@@ -1964,6 +2002,7 @@ class ChordTrackMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "chord-track"; }
     const char* DisplayName() const noexcept override { return "和弦轨道"; }
+    ModDomain Domain() const noexcept override { return ModDomain::Harmony; }
     int Priority() const noexcept override { return 30; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {

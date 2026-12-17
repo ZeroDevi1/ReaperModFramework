@@ -490,6 +490,7 @@ class DialogTableAutoFitMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "dialog-table-autofit"; }
     const char* DisplayName() const noexcept override { return "弹窗表格列宽"; }
+    ModDomain Domain() const noexcept override { return ModDomain::NativeUi; }
     int Priority() const noexcept override { return 10; }
 
     ModActivationResult Activate(const ModContext& /*ctx*/) override {

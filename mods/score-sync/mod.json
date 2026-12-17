@@ -1,13 +1,14 @@
 {
   "id": "score-sync",
-  "displayName": "乐谱导入",
-  "version": "2.0.0",
+  "displayName": "多轨垂直乐谱",
+  "version": "2.1.0",
   "priority": 34,
   "enabled": true,
-  "description": "导入 MuseScore (.mscz/.mscx) 与 MusicXML (.musicxml/.xml/.mxl) 乐谱，写入 REAPER 乐谱记号、速度拍号、标记、歌词与和弦轨，并在乐谱视图中同步播放。",
+  "description": "就地 Hook 原生乐谱视图为 Dorico/forScore 风格垂直多轨总谱，并支持 MuseScore / MusicXML 导入。",
   "native": {
     "sources": [
       "native/score_parsers.cpp",
+      "native/vertical_score_view.cpp",
       "native/score_sync_mod.cpp"
     ]
   }

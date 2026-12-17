@@ -19,6 +19,7 @@ void PerformGracefulShutdown(bool isProcessTerminating) {
     rmf::SettingsUi::CloseDialog();
     rmf::SettingsUi::ClearSections();
     rmf::ModManager::ShutdownAll(isProcessTerminating);
+    rmf::ContextServices::Shutdown();
     rmf::Win32DialogObserver::Stop();
     rmf::EventBus::Clear();
     rmf::StateStore::Shutdown();
@@ -68,6 +69,7 @@ REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE hI
     rmf::StateStore::Initialize(rmf::ReaperBridge::ResourceDir());
     rmf::HookRegistry::Initialize();
     rmf::Win32DialogObserver::Start(rmf::ReaperBridge::MainThreadId());
+    rmf::ContextServices::Initialize();
 
     rmf::ReaperBridge::RegisterAction(
         "RMF_OPEN_SETTINGS",
