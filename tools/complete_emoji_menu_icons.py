@@ -19,8 +19,79 @@ LANGPACK_PATH = pathlib.Path(
 )
 BACKUP_ROOT = pathlib.Path(r"C:\Users\demon\AppData\Roaming\REAPER\rmf-backups")
 
-# Semantic icon rules (monochrome-friendly Windows 11 Emoji Menu glyphs; never uses 🔹)
+# Unprofessional / literal-pun upstream emojis and tiny Win11 monochrome symbols to replace
+BAD_GLYPHS: set[str] = {
+    "🔹", "🚦", "👻", "🛴", "🛹", "🗞️", "⛰️", "🏔️", "👏", "🐏", "🍢",
+    "🔫", "🦴", "🥩", "🥠", "🐘", "🍂", "🌳", "🎋", "🎢", "🎱", "🐾",
+    "💨", "📿", "🩺", "🪄", "🪜", "⛷️", "🌌", "🌪️", "🤌", "🤏", "😀",
+    "🙃", "🥳", "🚃", "🚨", "🧺", "💣", "🕳️", "🚧", "🚸", "🎏", "🪃",
+    "🥏", "💧", "🪓", "⚔️", "🫙", "🧑‍🤝‍🧑", "🏳️‍🌈", "👀", "👆", "👉", "👈",
+    "👌", "🙋", "🫱", "🫲", "🗣️", "🧠", "👣", "☸️", "♒", "♐", "🈁",
+    "🛫", "✈️", "🛍️", "💓", "📻", "📼", "☘️", "⚛️", "🏗️", "🪝", "🪡",
+    "🤖", "🔦", "🔜", "🔝", "🔙", "🧼", "🪞", "👁️‍🗨️", "🎤",
+    # Tiny variation-selector arrows/play triangle in Windows 11 Segoe UI Symbol
+    "↕️", "↔️", "↕", "↔", "▶️", "▶",
+}
+
+# Exact normalized-label overrides (checked before existing_map and regex rules)
+EXACT_ICON_OVERRIDES: dict[str, str] = {
+    "锁定轨道高度": "🔒",
+    "锁定轨道控制": "🔒",
+    "锁定轨道对象": "🔒",
+    "调度车道": "📑",
+    "调度车道头按钮": "📑",
+    "调度车道接选区域": "📑",
+    "接选": "📑",
+    "自由摆放对象": "📐",
+    "节拍器与预备拍设置": "⏱️",
+    "节拍器音源": "⏱️",
+    "协奏": "🎧",
+    "仅播放该车道": "🎧",
+    "峰值显示模式": "📊",
+    "普通峰值": "📊",
+    "在轨道控制面板中显示插入的效果": "🔌",
+    "显示已插入的效果": "🔌",
+    "在轨道控制面板中显示发送": "🔀",
+    "在回放时自动卷动视图": "⏩",
+    "连续卷动": "🔄",
+    "平滑寻轨": "⏭️",
+    "让视图保持连续，无论缩放等级如何": "🔄",
+    "在工程回放时补全 MIDI 的音符-开、CC、PC、音高信息": "🎹",
+    "在工程回放时补全 MIDI 音符-开": "🎹",
+    "原始 MIDI 数据": "🎹",
+    "音阶查找器": "🎼",
+    "效果浏览器": "🔌",
+    "ReaConsole": "💻",
+    "隐藏包络": "👁️",
+    "胶合对象": "🔗",
+    "胶合": "🔗",
+    "此媒体对象": "📦",
+    "媒体对象": "📦",
+    "片段": "🗂️",
+    "添加容器": "📦",
+    "容器": "📦",
+    "人性化": "✨",
+    "人性化音符": "✨",
+    "现场演出配置": "🎛️",
+    "全屏": "🪟",
+}
+
+# Semantic icon rules (monochrome-friendly Windows 11 Emoji Menu glyphs; never uses 🔹 or tiny ↕️/↔️/▶️)
 SEMANTIC_RULES: list[tuple[str, str]] = [
+    # --- High-priority DAW-specific disambiguation ---
+    (r"锁定|解锁|保护|lock", "🔒"),
+    (r"节拍器|预备拍|metronome|pre-?roll", "⏱️"),
+    (r"协奏|solo in front", "🎧"),
+    (r"平滑寻轨|寻轨|smooth seek|seek", "⏭️"),
+    (r"连续卷动|自动卷动|卷动视图|保持连续|continuous scroll|auto-?scroll", "⏩"),
+    (r"补全\s*MIDI|chase\s*midi", "🎹"),
+    (r"插入的效果|已插入的效果|效果列表|效果链|效果浏览器|效果器|插件|FX|VST|JSFX|AU|CLAP|fx|plugin", "🔌"),
+    (r"显示发送|发送列表|路由|母线|发送|接收|侧链|跳线|硬件输出|总线|并行运行|send|receive|routing|bus", "🔀"),
+    (r"调度车道|固定车道|接选|车道|comp|lane", "📑"),
+    (r"自由摆放|free item", "📐"),
+    (r"峰值|频谱|光谱|响度|波形|peak|loudness|spectrum", "📊"),
+    (r"ReaConsole|控制台|console", "💻"),
+    (r"启动操作|启动时|startup", "🚀"),
     # --- Help / Docs / Shortcuts / Changelog ---
     (r"键盘快捷键|快捷键|鼠标修饰键|修饰键", "⌨️"),
     (r"更新日志|whatsnew|版本说明", "📜"),
@@ -60,14 +131,15 @@ SEMANTIC_RULES: list[tuple[str, str]] = [
     (r"相位|反相|phase", "🌓"),
     (r"噼啪|咔哒|修复|降噪|去噪", "🩹"),
     (r"微调|摆位|对齐|量化|网格|吸附|snap|grid|quantize", "📐"),
-    (r"拉伸标记|拉伸|时间伸缩|速率|变速|stretch", "↔️"),
+    (r"拉伸标记|拉伸|时间伸缩|速率|变速|stretch", "📏"),
     (r"瞬态|节拍|节奏|tempo|beat", "⚡"),
     (r"频谱|光谱|响度|峰值|波形|校正峰值|平方根|peak|loudness", "📊"),
     (r"增益|音量|声像|摆幅|电平|声道|单声道|立体声|多通道|采样|旋钮|调音|volume|pan|gain", "🎚️"),
     (r"静音|哑音|mute", "🔇"),
     (r"独奏|solo", "🎧"),
-    (r"录音|录制|准备录制|输入|监听|预卷|节拍器|record|input|monitor", "🎙️"),
-    (r"回放|播放|预览|试听|循环|play|preview|loop", "▶️"),
+    (r"录音|录制|准备录制|准备录音|输入|监听|预卷|record|input|monitor", "🎙️"),
+    (r"循环|重复|loop|repeat", "🔁"),
+    (r"回放|播放|预览|试听|play|preview", "⏯️"),
     (r"停止|暂停|stop|pause", "⏹️"),
 
     # --- Tracks / Lanes / Envelopes / Automation / Routing ---
@@ -75,15 +147,16 @@ SEMANTIC_RULES: list[tuple[str, str]] = [
     (r"插入新轨道.*多条|多条|批量插入", "➕"),
     (r"插入新轨道|新建轨道|添加轨道|新增|创建新|新建|添加|插入|insert|add|new", "➕"),
     (r"删除|移除|销毁|丢弃|delete|remove", "♻️"),
-    (r"锁定.*高度|轨道高度|高度|height", "↕️"),
+    (r"轨道高度|高度|height", "📏"),
     (r"锁定|解锁|保护|lock", "🔒"),
     (r"轨道时间基准|时间基准|时间单位|时间码|帧|时钟|延迟|时间|分\s*:\s*秒|秒$|time|bpm", "⏱️"),
     (r"轨道自动化|自动化模式|自动化|包络|曲线|点形状|点|envelope|automation", "📈"),
     (r"轨道图标|图标|icon", "🖼️"),
     (r"轨道颜色|颜色|着色|调色|主题|color|theme", "🎨"),
     (r"轨道布局|布局|停靠|窗口|面板|界面|视图|显示|隐藏|缩进|浮动|view|window|dock|show|hide|layout", "🪟"),
-    (r"轨道编组|编组|分组|媒体.*组|剃刀编辑组|group", "🔗"),
+    (r"胶合|波纹|聚合|编组|分组|媒体.*组|剃刀编辑组|group|glue|ripple", "🔗"),
     (r"轨道|通道|母线|发送|接收|路由|侧链|跳线|硬件输出|总线|track|bus|send|receive|routing", "🔀"),
+    (r"容器|container", "📦"),
     (r"自由摆放|车道|调度|片段|分组排列|有序排列|解散|空对象|媒体|lane|item|media", "🗂️"),
     (r"评级|标记|书签|区域|区间|小节|marker|region", "🚩"),
 
@@ -112,7 +185,7 @@ SEMANTIC_RULES: list[tuple[str, str]] = [
     (r"仅|只|全部|所有|全选|反选|选择|选中|选区|select", "☑️"),
     (r"自动|智能|auto", "✨"),
     (r"自定义|编辑|修改|重命名|edit|rename|custom", "✏️"),
-    (r"移动|上移|下移|前置|后置|末尾|顶部|底部|第 1|move|scroll", "↕️"),
+    (r"移动|上移|下移|前置|后置|末尾|顶部|底部|第 1|move|scroll", "🔄"),
     (r"放大|缩小|缩放|zoom", "🔍"),
     (r"固定|置顶|锚定|pin", "📌"),
     (r"网络|同步|链接|外部|连接|sync|connect|link", "🔗"),
@@ -373,10 +446,17 @@ PHRASE_REPLACERS: list[tuple[re.Pattern[str], str]] = [
 
 
 def normalize_label(text: str) -> str:
-    s = text.strip()
+    s = text.split("\t", 1)[0].split("\\t", 1)[0].strip()
     s = re.sub(r"\s*\(&[A-Za-z0-9]\)", "", s)
     s = re.sub(r"[…\.]+$", "", s).strip()
     return s
+
+
+def strip_parenthetical(text: str) -> str:
+    s = normalize_label(text)
+    s = re.sub(r"（[^）]*）", "", s)
+    s = re.sub(r"\([^)]*\)", "", s)
+    return s.strip()
 
 
 def has_leading_icon(val: str) -> bool:
@@ -398,10 +478,16 @@ def extract_existing_icon(val: str) -> tuple[str, str] | None:
 
 def pick_icon(section: str, label: str, existing_map: dict[str, str]) -> str:
     norm = normalize_label(label)
-    if norm in existing_map and existing_map[norm] != "🔹":
+    if norm in EXACT_ICON_OVERRIDES:
+        return EXACT_ICON_OVERRIDES[norm]
+    core = strip_parenthetical(label)
+    if core in EXACT_ICON_OVERRIDES:
+        return EXACT_ICON_OVERRIDES[core]
+    if norm in existing_map and existing_map[norm] not in BAD_GLYPHS:
         return existing_map[norm]
+    match_target = core if core else norm
     for rx, glyph in COMPILED_RULES:
-        if rx.search(label):
+        if rx.search(match_target):
             return glyph
     return SECTION_FALLBACKS.get(section, "▪️")
 
@@ -514,7 +600,7 @@ def main() -> int:
         if got:
             glyph, rest = got
             norm = normalize_label(rest)
-            if norm and norm not in existing_map:
+            if norm and norm not in existing_map and glyph not in BAD_GLYPHS:
                 existing_map[norm] = glyph
 
     # 2. Timestamped backup
@@ -627,6 +713,23 @@ def main() -> int:
                 out_lines.append(f"{key}={glyph}  {label}{nl}")
                 stats["replaced_diamond"] += 1
                 continue
+
+            # Replace absurd/tiny existing icons or apply exact overrides on menu/common entries
+            if (is_menu_section(section) or section == "[common]") and has_leading_icon(val):
+                old_glyph, rest = val.split("  ", 1)
+                norm_rest = normalize_label(rest)
+                core_rest = strip_parenthetical(rest)
+                override = EXACT_ICON_OVERRIDES.get(norm_rest) or EXACT_ICON_OVERRIDES.get(core_rest)
+                if override and override != old_glyph:
+                    out_lines.append(f"{key}={override}  {rest}{nl}")
+                    stats["replaced_override"] += 1
+                    continue
+                if old_glyph in BAD_GLYPHS:
+                    new_glyph = pick_icon(section, rest, existing_map)
+                    if new_glyph != old_glyph:
+                        out_lines.append(f"{key}={new_glyph}  {rest}{nl}")
+                        stats["replaced_bad_glyph"] += 1
+                        continue
 
             # Add icons to targeted [common] menu keys and all menu sections missing icons
             if not has_leading_icon(val):

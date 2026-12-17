@@ -545,7 +545,7 @@ public:
                     StateStore::SetBool("dta_auto_widen_dialog", next, true);
                     StateStore::NotifyListeners();
                 },
-                "↔️  自动拓宽弹窗",
+                "🪟  自动拓宽弹窗",
                 "📐  弹窗列宽",
                 0,
                 []() -> int { return g_autoWidenDialog.load(std::memory_order_acquire) ? 1 : 0; }) > 0) {

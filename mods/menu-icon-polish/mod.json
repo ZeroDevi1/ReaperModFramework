@@ -1,0 +1,13 @@
+{
+  "id": "menu-icon-polish",
+  "displayName": "菜单图标补全 (Menu Icon Polish)",
+  "version": "1.0.0",
+  "priority": 15,
+  "enabled": true,
+  "description": "在菜单展开时通过原生 Win32 WM_INITMENUPOPUP 为未携带图标的第三方扩展与动态自定义操作补全统一语义图标。",
+  "native": {
+    "sources": [
+      "native/menu_icon_polish_mod.cpp"
+    ]
+  }
+}
