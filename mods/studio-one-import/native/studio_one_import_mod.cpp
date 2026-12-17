@@ -3331,11 +3331,15 @@ ImportReport ExecuteImportIntoReaper(const ParsedSong& song, const ImportOptions
             if (SetMediaItemInfo_Value) {
                 SetMediaItemInfo_Value(item, "D_POSITION", s1);
                 if (ae.lengthPos > 0.01) SetMediaItemInfo_Value(item, "D_LENGTH", (std::max)(0.05, s2 - s1));
+                // 导入音频默认启用节拍时间基准与变速自动拉伸，修改工程速度时自动同步
+                SetMediaItemInfo_Value(item, "C_BEATATTACHMODE", 1.0);
+                SetMediaItemInfo_Value(item, "C_AUTOSTRETCH", 1.0);
             }
             if (SetMediaItemTakeInfo_Value) {
                 if (ae.sourceOffsetSec > 1e-4) SetMediaItemTakeInfo_Value(take, "D_STARTOFFS", ae.sourceOffsetSec);
                 if (std::abs(ae.speed - 1.0) > 1e-4) SetMediaItemTakeInfo_Value(take, "D_PLAYRATE", ae.speed);
                 if (std::abs(ae.pitchSemis) > 1e-4) SetMediaItemTakeInfo_Value(take, "D_PITCH", ae.pitchSemis);
+                SetMediaItemTakeInfo_Value(take, "B_PPITCH", 1.0);
             }
             if (GetSetMediaItemTakeInfo_String && !ae.name.empty()) {
                 std::string tn = ae.name;

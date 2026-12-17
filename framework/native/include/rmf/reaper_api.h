@@ -10,8 +10,10 @@
 #define REAPERAPI_WANT_AddTakeToMediaItem
 #define REAPERAPI_WANT_ColorToNative
 #define REAPERAPI_WANT_CountEnvelopePoints
+#define REAPERAPI_WANT_CountMediaItems
 #define REAPERAPI_WANT_CountProjectMarkers
 #define REAPERAPI_WANT_CountSelectedMediaItems
+#define REAPERAPI_WANT_CountTakes
 #define REAPERAPI_WANT_CountTempoTimeSigMarkers
 #define REAPERAPI_WANT_CountTrackEnvelopes
 #define REAPERAPI_WANT_CountTrackMediaItems
@@ -43,10 +45,14 @@
 #define REAPERAPI_WANT_GetLastTouchedFX
 #define REAPERAPI_WANT_GetLastTouchedTrack
 #define REAPERAPI_WANT_GetMainHwnd
+#define REAPERAPI_WANT_GetMediaItem
 #define REAPERAPI_WANT_GetMediaItemInfo_Value
 #define REAPERAPI_WANT_GetMediaItem_Track
 #define REAPERAPI_WANT_GetMediaItemTake_Item
+#define REAPERAPI_WANT_GetMediaItemTake_Source
 #define REAPERAPI_WANT_GetMediaItemTake_Track
+#define REAPERAPI_WANT_GetMediaItemTakeInfo_Value
+#define REAPERAPI_WANT_GetMediaSourceType
 #define REAPERAPI_WANT_GetMediaTrackInfo_Value
 #define REAPERAPI_WANT_GetParentTrack
 #define REAPERAPI_WANT_GetPlayPosition2Ex
@@ -66,6 +72,7 @@
 #define REAPERAPI_WANT_GetSetMediaTrackInfo_String
 #define REAPERAPI_WANT_GetSetProjectGrid
 #define REAPERAPI_WANT_GetSetTrackSendInfo
+#define REAPERAPI_WANT_GetTake
 #define REAPERAPI_WANT_GetTrack
 #define REAPERAPI_WANT_GetTrackColor
 #define REAPERAPI_WANT_GetTrackEnvelope
@@ -122,6 +129,7 @@
 #define REAPERAPI_WANT_SetTrackSendInfo_Value
 #define REAPERAPI_WANT_ShowMessageBox
 #define REAPERAPI_WANT_StuffMIDIMessage
+#define REAPERAPI_WANT_TakeIsMIDI
 #define REAPERAPI_WANT_TimeMap2_QNToTime
 #define REAPERAPI_WANT_TimeMap2_beatsToTime
 #define REAPERAPI_WANT_TimeMap2_timeToBeats

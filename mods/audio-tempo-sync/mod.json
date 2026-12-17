@@ -1,0 +1,13 @@
+{
+  "id": "audio-tempo-sync",
+  "displayName": "音频跟随速度",
+  "version": "1.0.0",
+  "priority": 36,
+  "enabled": true,
+  "description": "自动为音频对象启用节拍时间基准（位置/长度/速率）与变速自动拉伸，修改工程 BPM 或速度点时同步变速并保持原调。",
+  "native": {
+    "sources": [
+      "native/audio_tempo_sync_mod.cpp"
+    ]
+  }
+}

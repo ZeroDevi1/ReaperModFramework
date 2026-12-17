@@ -1017,27 +1017,69 @@ public:
     float DocWidth() const noexcept { return docW_; }
     float DocHeight() const noexcept { return docH_; }
     int CurrentMeasure() const noexcept { return curMeasure_; }
+    uint64_t LayoutVersion() const noexcept { return layoutVersion_; }
 
-    float ComputeAutoScrollY(int measureIndex, float viewH) const noexcept {
+    bool ComputeAutoScrollTarget(int measureIndex, float viewH, float baseScrollY, float& outTargetY) const noexcept {
+        outTargetY = baseScrollY;
+        if (viewH <= 1.0f || docH_ <= viewH + 1.0f) return false;
         auto it = measureBoxes_.find(measureIndex);
-        if (it == measureBoxes_.end()) return scrollY_;
+        if (it == measureBoxes_.end()) return false;
         const auto& mb = it->second;
         const float dpi = static_cast<float>(dpiScale_);
-        if (prefs_.layout == VerticalScoreLayout::PagedDorico) {
+        const float maxScrollY = (std::max)(0.0f, docH_ - viewH);
+
+        float curTop = mb.sysTop;
+        float curBot = mb.sysBottom;
+        float lookaheadBot = curBot;
+        bool hasNextSys = false;
+        const int sysIdx = mb.sysIndex;
+        if (sysIdx >= 0 && sysIdx < static_cast<int>(systems_.size())) {
+            const auto& curSys = systems_[static_cast<size_t>(sysIdx)];
+            curTop = curSys.contentTop;
+            curBot = curSys.contentBottom;
+            if (sysIdx + 1 < static_cast<int>(systems_.size())) {
+                hasNextSys = true;
+                lookaheadBot = systems_[static_cast<size_t>(sysIdx + 1)].contentBottom;
+            } else {
+                lookaheadBot = curBot;
+            }
+        }
+
+        const float topPad = std::clamp(viewH * 0.035f, 10.0f * dpi, 24.0f * dpi);
+        const float botPad = std::clamp(viewH * 0.04f, 12.0f * dpi, 28.0f * dpi);
+        const float visTop = baseScrollY + topPad;
+        const float visBot = baseScrollY + viewH - botPad;
+
+        // 当前行被顶/底裁切，或下一谱行尚未完整露出时立即提前滚动，保证视奏余量
+        const bool curOutTop = (curTop < visTop - 1.0f);
+        const bool curOutBot = (curBot > visBot + 1.0f);
+        const bool nextOutBot = hasNextSys && (lookaheadBot > visBot + 1.0f);
+        if (!curOutTop && !curOutBot && !nextOutBot) {
+            return false;
+        }
+
+        float desiredY = curTop - topPad;
+        if (sysIdx == 0 && lookaheadBot <= viewH - botPad) {
+            desiredY = 0.0f;
+        } else if (prefs_.layout == VerticalScoreLayout::PagedDorico) {
+            // 分页模式下仅当对齐页顶即可同时容纳当前行与下一行时保留完整页眉
             for (const auto& pg : pages_) {
-                if (mb.sysTop >= pg.top - 4.0f * dpi && mb.sysTop <= pg.bottom + 4.0f * dpi) {
-                    // 若当前页已大部分可见则微调系统位置，翻页时对齐页顶
-                    if (mb.sysTop < scrollY_ + 24.0f * dpi || mb.sysBottom > scrollY_ + viewH - 24.0f * dpi) {
-                        return (std::max)(0.0f, (mb.sysBottom - pg.top < viewH * 0.9f) ? (pg.top - 16.0f * dpi) : (mb.sysTop - 48.0f * dpi));
+                if (curTop >= pg.top - 4.0f * dpi && curTop <= pg.bottom + 4.0f * dpi) {
+                    const float pageAlignedY = (std::max)(0.0f, pg.top - 12.0f * dpi);
+                    if (curTop >= pageAlignedY + topPad && lookaheadBot <= pageAlignedY + viewH - botPad) {
+                        desiredY = pageAlignedY;
                     }
-                    return scrollY_;
+                    break;
                 }
             }
         }
-        if (mb.sysTop < scrollY_ + 40.0f * dpi || mb.sysBottom > scrollY_ + viewH - 40.0f * dpi) {
-            return (std::max)(0.0f, mb.sysTop - viewH * 0.22f);
+
+        desiredY = std::clamp(desiredY, 0.0f, maxScrollY);
+        if (std::abs(desiredY - baseScrollY) <= 1.5f) {
+            return false;
         }
-        return scrollY_;
+        outTargetY = desiredY;
+        return true;
     }
 
     struct HitInfo {
@@ -1235,6 +1277,7 @@ private:
         float right = 0.0f;
         float sysTop = 0.0f;
         float sysBottom = 0.0f;
+        int sysIndex = -1;
         std::vector<StaffBand> staffBands;
     };
     struct LineItem {
@@ -1276,6 +1319,8 @@ private:
     struct SystemBucket {
         float minY = 0.0f;
         float maxY = 0.0f;
+        float contentTop = 0.0f;
+        float contentBottom = 0.0f;
         std::vector<LineItem> staffLines;
         std::vector<LineItem> lines;
         std::vector<NoteheadItem> heads;
@@ -2185,6 +2230,8 @@ private:
             const double sysBotStaffY = curY + slots.back().bottomOff;
             bucket.minY = Z(curY - 26.0);
             bucket.maxY = Z(curY + sysTotalH + 18.0);
+            bucket.contentTop = Z(curY);
+            bucket.contentBottom = Z(curY + sysTotalH);
 
             // 1. 绘制本系统所有五线谱线、左端连谱线、总谱方括号、钢琴大括号、乐器名、谱号与调号
             if (activeTracks.size() >= 2) {
@@ -2334,6 +2381,7 @@ private:
                 mb.right = Z(mRight);
                 mb.sysTop = Z(sysTopStaffY);
                 mb.sysBottom = Z(sysBotStaffY);
+                mb.sysIndex = static_cast<int>(sIdx);
                 for (const auto& sl : slots) {
                     mb.staffBands.push_back(StaffBand{
                         Z(curY + sl.topOff), Z(curY + sl.bottomOff), sl.track->trackPtr, sl.track->firstItem
@@ -2748,6 +2796,7 @@ private:
 
         docW_ = Z(pageLogicW + kPageDeskPad * 2.0);
         docH_ = Z(finalPageBot + kPageDeskPad);
+        ++layoutVersion_;
         // 布局重建后立即重算播放头与当前小节高亮，避免缩放/重开后消失
         if (playheadValid_ || playPosSec_ >= 0.0) {
             UpdatePlayhead(playPosSec_, isPlaying_);
@@ -2780,6 +2829,7 @@ private:
     float viewH_ = 700.0f;
     float scrollX_ = 0.0f;
     float scrollY_ = 0.0f;
+    uint64_t layoutVersion_ = 0;
     float centerOffsetX_ = 0.0f;
     float docW_ = 1000.0f;
     float docH_ = 800.0f;
@@ -2844,6 +2894,11 @@ struct VerticalHookState {
     double lastDrawnSec = -1.0;
     bool lastDrawnPlaying = false;
     ULONGLONG lastManualScrollMs = 0;
+    bool autoScrollActive = false;
+    float autoScrollTargetY = 0.0f;
+    ULONGLONG lastAutoScrollTickMs = 0;
+    uint64_t lastAutoScrollLayoutVer = 0;
+    bool lastTickPlaying = false;
 
     uint64_t timerToken = 0;
     EventBus::Token modeEvtToken = 0;
@@ -2946,6 +3001,7 @@ void ClampScroll() {
     const float maxY = (std::max)(0.0f, g_vh.renderer->DocHeight() - vh);
     g_vh.scrollX = std::clamp(g_vh.scrollX, 0.0f, maxX);
     g_vh.scrollY = std::clamp(g_vh.scrollY, 0.0f, maxY);
+    g_vh.autoScrollTargetY = std::clamp(g_vh.autoScrollTargetY, 0.0f, maxY);
     g_vh.renderer->SetScroll(g_vh.scrollX, g_vh.scrollY);
 }
 
@@ -3136,7 +3192,7 @@ void ShowCanvasContextMenu(HWND hwnd, POINT screenPt) {
     AppendMenuW(menu, MF_STRING | (p.showLyrics ? MF_CHECKED : 0), 122, L"📝  歌词");
     AppendMenuW(menu, MF_STRING | (p.showDynamics ? MF_CHECKED : 0), 123, L"🎚️  力度");
     AppendMenuW(menu, MF_STRING | (p.showPedals ? MF_CHECKED : 0), 124, L"🦶  踏板");
-    AppendMenuW(menu, MF_STRING | (p.followPlayback ? MF_CHECKED : 0), 125, L"🔄  跟随播放翻页");
+    AppendMenuW(menu, MF_STRING | (p.followPlayback ? MF_CHECKED : 0), 125, L"🔄  跟随播放自动滚动");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING, 131, L"🔍  放大");
@@ -3780,18 +3836,52 @@ void SyncVerticalScoreOverlayTick() {
             g_vh.renderer->UpdatePlayhead(curSec, transportActive);
         }
 
-        const bool manualScrollCooldown = (GetTickCount64() - g_vh.lastManualScrollMs) < 2500;
+        const ULONGLONG nowMs = GetTickCount64();
+        const uint64_t curLayoutVer = g_vh.renderer->LayoutVersion();
+        if (curLayoutVer != g_vh.lastAutoScrollLayoutVer) {
+            g_vh.lastAutoScrollLayoutVer = curLayoutVer;
+            g_vh.autoScrollActive = false;
+        }
+        if (ps.isPlaying && !g_vh.lastTickPlaying) {
+            g_vh.lastManualScrollMs = 0;
+            g_vh.autoScrollActive = false;
+            g_vh.lastAutoScrollTickMs = nowMs;
+        }
+        g_vh.lastTickPlaying = ps.isPlaying;
+
+        const bool manualScrollCooldown = (g_vh.lastManualScrollMs != 0) && ((nowMs - g_vh.lastManualScrollMs) < 2500);
         if (ps.isPlaying && p.followPlayback && !manualScrollCooldown &&
             !g_vh.draggingScrollbar && !g_vh.draggingLoop) {
             RECT rc{};
             GetClientRect(g_vh.canvasHwnd, &rc);
-            const float targetY = g_vh.renderer->ComputeAutoScrollY(
-                g_vh.renderer->CurrentMeasure(), static_cast<float>(rc.bottom - rc.top));
-            if (std::abs(targetY - g_vh.scrollY) > 2.0f) {
-                g_vh.scrollY += (targetY - g_vh.scrollY) * 0.28f;
+            const float viewH = static_cast<float>(rc.bottom - rc.top);
+            // 动画进行中以已锁定的目标位置判定是否需要再翻滚，避免进入死区后提前中止
+            const float baseY = g_vh.autoScrollActive ? g_vh.autoScrollTargetY : g_vh.scrollY;
+            float nextTargetY = baseY;
+            if (g_vh.renderer->ComputeAutoScrollTarget(
+                    g_vh.renderer->CurrentMeasure(), viewH, baseY, nextTargetY)) {
+                g_vh.autoScrollTargetY = nextTargetY;
+                g_vh.autoScrollActive = true;
+            }
+            if (g_vh.autoScrollActive) {
+                const float diff = g_vh.autoScrollTargetY - g_vh.scrollY;
+                if (std::abs(diff) <= 0.75f) {
+                    g_vh.scrollY = g_vh.autoScrollTargetY;
+                    g_vh.autoScrollActive = false;
+                } else {
+                    const float dtSec = (g_vh.lastAutoScrollTickMs != 0)
+                                            ? std::clamp(static_cast<float>(nowMs - g_vh.lastAutoScrollTickMs) * 0.001f, 0.008f, 0.08f)
+                                            : 0.033f;
+                    const float alpha = 1.0f - std::exp(-11.0f * dtSec);
+                    g_vh.scrollY += diff * alpha;
+                }
                 ClampScroll();
                 scrolled = true;
             }
+            g_vh.lastAutoScrollTickMs = nowMs;
+        } else {
+            g_vh.autoScrollActive = false;
+            g_vh.lastAutoScrollTickMs = 0;
         }
 
         if (needPlayheadRedraw || scrolled) {
