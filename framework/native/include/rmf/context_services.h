@@ -25,6 +25,15 @@ const char* ModDomainName(ModDomain domain) noexcept;
 // ============================================================================
 // 共享服务 1：Project State（统一工程状态快照，集中 30Hz 采集避免各 Mod 重复轮询）
 // ============================================================================
+struct ProjectMarkerItem {
+    bool isRegion = false;
+    double startSec = 0.0;
+    double endSec = 0.0;
+    int number = 0;
+    int colorNative = 0;
+    std::string name;
+};
+
 struct ProjectSnapshot {
     ReaProject* project = nullptr;
     int stateChangeCount = 0;
@@ -40,12 +49,25 @@ struct ProjectSnapshot {
     int trackCount = 0;
     std::string projectName;
     uint64_t version = 0;
+    uint64_t markersVersion = 0;
 };
 
 class ProjectContext {
 public:
     static ProjectSnapshot Snapshot();
+    static std::vector<ProjectMarkerItem> Markers();
     static void RefreshNow();
+
+    // 绘制热路径直读听感对齐时钟（严格使用 GetPlayPositionEx，禁用超前缓冲 GetPlayPosition2Ex）
+    static int LivePlayState(ReaProject* proj = nullptr) noexcept;
+    static bool IsPlayheadVisible(int playState) noexcept { return (playState & 3) != 0; }
+    static double LivePlayPosSec(ReaProject* proj = nullptr) noexcept;
+    static double LiveEditCursorSec(ReaProject* proj = nullptr) noexcept;
+    static int ArrangeTimeToX(HWND trackView,
+                              double sec,
+                              double* outStartSec = nullptr,
+                              double* outSpanSec = nullptr) noexcept;
+    static std::string TrackGuid(MediaTrack* track);
 };
 
 // ============================================================================
@@ -81,6 +103,7 @@ public:
     static HarmonySnapshot Snapshot();
     static std::vector<TimedChord> ChordTimeline();
     static bool ChordAtTime(double sec, TimedChord& out);
+    static void ResolveEffectiveScale(int& outRootPc, uint16_t& outMask, std::string* outScaleId = nullptr);
 
     static void SetKeyScale(int rootPc,
                             const std::string& scaleId,
@@ -125,6 +148,7 @@ struct MidiEditorSnapshot {
     int editableTakeCount = 0;
     bool activeItemOnlyFocus = false;
     uint64_t version = 0;
+    uint64_t visibleTakesVersion = 0;
 };
 
 class MidiEditorContext {
@@ -166,7 +190,28 @@ public:
 };
 
 // ============================================================================
-// 共享服务 5：Native UI（跨 Mod 复用的 Win32/DWM 暗色主题、DPI 与图标工具）
+// 共享服务 5：Articulation Context（跨 Mod 共享轨道演奏法时间线：表达映射 -> 垂直乐谱/编曲）
+// ============================================================================
+struct TimedArticulation {
+    double startSec = 0.0;
+    double endSec = 0.0;
+    std::string name;
+    std::string shortName;
+    uint32_t colorRgb = 0x58A6FF;
+};
+
+class ArticulationContext {
+public:
+    static void SetTrackArticulations(const std::string& trackGuid,
+                                      std::vector<TimedArticulation> items,
+                                      const std::string& source = {});
+    static std::vector<TimedArticulation> TrackArticulations(const std::string& trackGuid);
+    static void ClearAll();
+    static uint64_t Version() noexcept;
+};
+
+// ============================================================================
+// 共享服务 6：Native UI（跨 Mod 复用的 Win32/DWM 暗色主题、DPI 与图标工具）
 // ============================================================================
 class NativeUi {
 public:

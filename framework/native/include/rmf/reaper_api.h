@@ -37,6 +37,7 @@
 #define REAPERAPI_WANT_GetEnvelopeScalingMode
 #define REAPERAPI_WANT_GetEnvelopeStateChunk
 #define REAPERAPI_WANT_GetFXEnvelope
+#define REAPERAPI_WANT_GetHZoomLevel
 #define REAPERAPI_WANT_GetItemFromPoint
 #define REAPERAPI_WANT_GetItemStateChunk
 #define REAPERAPI_WANT_GetLastTouchedFX

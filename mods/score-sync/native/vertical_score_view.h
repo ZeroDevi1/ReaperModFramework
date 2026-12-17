@@ -23,6 +23,7 @@ struct VerticalScorePrefs {
     bool enabled = true;
     VerticalScoreLayout layout = VerticalScoreLayout::PagedDorico;
     VerticalScoreTheme theme = VerticalScoreTheme::LightPaper;
+    bool followEditorTrackList = true;
     bool followPlayback = true;
     bool showChords = true;
     bool showLyrics = true;

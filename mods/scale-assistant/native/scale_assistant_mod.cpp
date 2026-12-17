@@ -427,6 +427,9 @@ void SyncNativeEditorScaleIfChanged(void* editor) noexcept {
             PublishPackedRenderStateLocked();
         }
         RepaintAllMidiEditors();
+        const std::string effectiveId = !matchedId.empty() ? matchedId : "custom";
+        HarmonyContext::SetKeyScale(nativeRoot, effectiveId, nativeMask, "scale-assistant");
+        HarmonyContext::SetFollowChordTrack(false, "scale-assistant");
         if (!matchedId.empty()) {
             EventBus::Publish("scale_assistant.scale_changed", {
                 {"root", std::to_string(nativeRoot)},
@@ -497,6 +500,18 @@ void LoadProjectScaleState() {
         } catch (...) {
         }
     }
+    int root = 0;
+    std::string scId = "major";
+    bool follow = false;
+    {
+        std::lock_guard<std::mutex> lock(g_saMutex);
+        root = g_saState.lockedRoot;
+        scId = g_saState.lockedScaleId;
+        follow = (g_saState.mode == ScaleFollowMode::FollowChordTrack);
+    }
+    const auto* scObj = theory::FindScaleById(scId);
+    HarmonyContext::SetKeyScale(root, scId, scObj ? scObj->mask : 0x0AB5, "scale-assistant");
+    HarmonyContext::SetFollowChordTrack(follow, "scale-assistant");
 }
 
 constexpr bool kIsBlackKeyPc[12] = {
@@ -1094,8 +1109,9 @@ bool TryInstallNativeHooks() {
 // MIDI 音符吸附 / 筛选 + 快捷调性弹出菜单（全简体中文）
 // ============================================================================
 void SnapSelectedNotesToCurrentScale() {
-    if (!MIDIEditor_GetActive || !MIDI_CountEvts || !MIDI_GetNote || !MIDI_SetNote) return;
-    HWND ed = MIDIEditor_GetActive();
+    if (!MIDI_CountEvts || !MIDI_GetNote || !MIDI_SetNote) return;
+    HWND ed = MidiEditorContext::Snapshot().editorHwnd;
+    if ((!ed || !IsWindow(ed)) && MIDIEditor_GetActive) ed = MIDIEditor_GetActive();
     if (!ed) return;
     const auto takes = CollectEditableMidiTakes(ed);
     if (takes.empty()) return;
@@ -1133,8 +1149,9 @@ void SnapSelectedNotesToCurrentScale() {
 }
 
 void SelectOutOfScaleNotes() {
-    if (!MIDIEditor_GetActive || !MIDI_CountEvts || !MIDI_GetNote || !MIDI_SetNote) return;
-    HWND ed = MIDIEditor_GetActive();
+    if (!MIDI_CountEvts || !MIDI_GetNote || !MIDI_SetNote) return;
+    HWND ed = MidiEditorContext::Snapshot().editorHwnd;
+    if ((!ed || !IsWindow(ed)) && MIDIEditor_GetActive) ed = MIDIEditor_GetActive();
     if (!ed) return;
     const auto takes = CollectEditableMidiTakes(ed);
     if (takes.empty()) return;
@@ -1352,13 +1369,11 @@ void OnLightweightTimerTick() {
         }
     }
 
-    if (EnumProjects) {
-        ReaProject* curProj = EnumProjects(-1, nullptr, 0);
-        if (curProj != g_lastProject) {
-            g_lastProject = curProj;
-            LoadProjectScaleState();
-            RepaintAllMidiEditors();
-        }
+    ReaProject* curProj = ProjectContext::Snapshot().project;
+    if (curProj != g_lastProject) {
+        g_lastProject = curProj;
+        LoadProjectScaleState();
+        RepaintAllMidiEditors();
     }
 }
 
@@ -1484,13 +1499,16 @@ public:
             "RMF_SA_MIDI_CYCLE_MODE",
             "RMF：音阶助理 - 跟随和弦轨",
             []() {
+                bool nowFollow = false;
                 {
                     std::lock_guard<std::mutex> lock(g_saMutex);
                     g_saState.mode = (g_saState.mode == ScaleFollowMode::LockScale)
                                          ? ScaleFollowMode::FollowChordTrack
                                          : ScaleFollowMode::LockScale;
+                    nowFollow = (g_saState.mode == ScaleFollowMode::FollowChordTrack);
                     PublishPackedRenderStateLocked();
                 }
+                HarmonyContext::SetFollowChordTrack(nowFollow, "scale-assistant");
                 SaveProjectScaleState();
                 RepaintAllMidiEditors();
             },
@@ -1530,15 +1548,15 @@ public:
             []() { SelectOutOfScaleNotes(); },
             "🎯  选中调外音符");
 
-        chordEventToken_ = EventBus::Subscribe("chord_track.active_chord_changed", [](const EventPayload& ev) {
+        auto applyActiveChord = [](const EventPayload& ev) {
             bool changed = false;
             {
                 std::lock_guard<std::mutex> lock(g_saMutex);
-                const bool hasChord = ev.GetBool("has_chord", false);
+                const bool hasChord = ev.GetBool("has_chord", ev.GetBool("active", false));
                 const int root = std::clamp(ev.GetInt("root", 0), 0, 11);
                 const std::string scaleId = ev.GetString("scale_id", "major");
                 const std::string label = ev.GetString("label", "");
-                const uint16_t chordMask = static_cast<uint16_t>(ev.GetInt("chord_mask", 0) & 0x0FFF);
+                const uint16_t chordMask = static_cast<uint16_t>(ev.GetInt("chord_mask", ev.GetInt("mask", 0)) & 0x0FFF);
                 if (g_saState.hasActiveChord != hasChord ||
                     g_saState.chordRoot != root ||
                     g_saState.chordScaleId != scaleId ||
@@ -1554,6 +1572,29 @@ public:
                 }
             }
             if (changed) {
+                RepaintAllMidiEditors();
+            }
+        };
+        chordEventToken_ = EventBus::Subscribe("chord_track.active_chord_changed", applyActiveChord);
+        harmonyChordToken_ = EventBus::Subscribe("harmony.chord_changed", applyActiveChord);
+
+        harmonyScaleToken_ = EventBus::Subscribe("harmony.scale_changed", [](const EventPayload& ev) {
+            if (ev.GetString("source") == "scale-assistant") return;
+            const int root = std::clamp(ev.GetInt("root", 0), 0, 11);
+            const std::string scId = ev.GetString("scale_id", "major");
+            bool changed = false;
+            {
+                std::lock_guard<std::mutex> lock(g_saMutex);
+                if (g_saState.lockedRoot != root || g_saState.lockedScaleId != scId) {
+                    g_saState.lockedRoot = root;
+                    g_saState.lockedScaleId = scId;
+                    g_saState.customMask = 0;
+                    PublishPackedRenderStateLocked();
+                    changed = true;
+                }
+            }
+            if (changed) {
+                SaveProjectScaleState();
                 RepaintAllMidiEditors();
             }
         });
@@ -1624,6 +1665,14 @@ public:
             EventBus::Unsubscribe(chordEventToken_);
             chordEventToken_ = 0;
         }
+        if (harmonyChordToken_) {
+            EventBus::Unsubscribe(harmonyChordToken_);
+            harmonyChordToken_ = 0;
+        }
+        if (harmonyScaleToken_) {
+            EventBus::Unsubscribe(harmonyScaleToken_);
+            harmonyScaleToken_ = 0;
+        }
         if (lockEventToken_) {
             EventBus::Unsubscribe(lockEventToken_);
             lockEventToken_ = 0;
@@ -1641,6 +1690,8 @@ public:
 private:
     uint64_t timerToken_ = 0;
     EventBus::Token chordEventToken_ = 0;
+    EventBus::Token harmonyChordToken_ = 0;
+    EventBus::Token harmonyScaleToken_ = 0;
     EventBus::Token lockEventToken_ = 0;
 };
 

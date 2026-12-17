@@ -172,8 +172,6 @@ int g_cmdCreateAndOpen = 0;
 int g_cmdOpenWorkbench = 0;
 HWND g_arrangeViewHwnd = nullptr;
 bool g_arrangeSubclassed = false;
-int g_arrangeLastPlayX = -10000;
-int g_arrangeLastEditX = -10000;
 ULONGLONG g_ctActivateTickMs = 0;
 bool g_wbPrewarmed = false;
 bool g_tcpHookInstalled = false;
@@ -186,7 +184,8 @@ constexpr float kCofOuterR = 148.0f;
 constexpr float kCofMidR = 100.0f;
 constexpr float kCofInnerR = 54.0f;
 
-// 极低开销轮询缓存（停播且光标未移动时直接返回）
+void SyncChordTimelineToHarmonyContext(bool force = false);
+void PollActiveChordAndBroadcast();
 std::string g_lastBroadcastSig;
 ULONGLONG g_lastPollTick = 0;
 double g_lastPolledPos = -9999.0;
@@ -518,16 +517,22 @@ bool InsertChordSymbolAtCursor(const std::string& symbol, bool respectAutoAdvanc
     SelectReferenceChord(label, true);
     g_lastBroadcastSig.clear();
     g_lastPolledPos = -9999.0;
+    g_lastPollTick = 0;
+    SyncChordTimelineToHarmonyContext(true);
+    PollActiveChordAndBroadcast();
     return true;
 }
 
 bool DetectSelectedMidiToChordTrack() {
-    if (!MIDIEditor_GetActive || !MIDIEditor_GetTake || !MIDI_CountEvts || !MIDI_GetNote || !MIDI_GetProjTimeFromPPQPos) {
+    if (!MIDI_CountEvts || !MIDI_GetNote || !MIDI_GetProjTimeFromPPQPos) {
         return false;
     }
-    HWND ed = MIDIEditor_GetActive();
-    if (!ed) return false;
-    MediaItem_Take* take = MIDIEditor_GetTake(ed);
+    MediaItem_Take* take = MidiEditorContext::Snapshot().activeTake;
+    if (!take && MIDIEditor_GetActive && MIDIEditor_GetTake) {
+        if (HWND ed = MIDIEditor_GetActive()) {
+            take = MIDIEditor_GetTake(ed);
+        }
+    }
     if (!take) return false;
 
     int noteCount = 0, ccCount = 0, textCount = 0;
@@ -588,6 +593,9 @@ bool DetectSelectedMidiToChordTrack() {
     SelectReferenceChord(label, true);
     g_lastBroadcastSig.clear();
     g_lastPolledPos = -9999.0;
+    g_lastPollTick = 0;
+    SyncChordTimelineToHarmonyContext(true);
+    PollActiveChordAndBroadcast();
     return true;
 }
 
@@ -642,10 +650,13 @@ bool GenerateMidiFromChordTrackToSelectedTrack() {
 enum class VoicingOp { InvertUp = 0, InvertDown = 1, Drop2 = 2, AddBassOctave = 3 };
 
 void ApplyMidiVoicingOp(VoicingOp op) {
-    if (!MIDIEditor_GetActive || !MIDIEditor_GetTake || !MIDI_CountEvts || !MIDI_GetNote || !MIDI_SetNote) return;
-    HWND ed = MIDIEditor_GetActive();
-    if (!ed) return;
-    MediaItem_Take* take = MIDIEditor_GetTake(ed);
+    if (!MIDI_CountEvts || !MIDI_GetNote || !MIDI_SetNote) return;
+    MediaItem_Take* take = MidiEditorContext::Snapshot().activeTake;
+    if (!take && MIDIEditor_GetActive && MIDIEditor_GetTake) {
+        if (HWND ed = MIDIEditor_GetActive()) {
+            take = MIDIEditor_GetTake(ed);
+        }
+    }
     if (!take) return;
 
     struct SelNote {
@@ -699,59 +710,70 @@ void ApplyMidiVoicingOp(VoicingOp op) {
     if (UpdateArrange) UpdateArrange();
 }
 
-// 极低开销轮询：停播且光标未变化时 0 轨道遍历、0 Item 读取
+void SyncChordTimelineToHarmonyContext(bool force) {
+    static int s_lastSyncedProjState = -1;
+    static MediaTrack* s_lastSyncedChordTrack = nullptr;
+    if (force && !g_cachedChordTrack) {
+        g_cachedChordTrack = FindChordTrack(nullptr);
+    }
+    const ProjectSnapshot ps = ProjectContext::Snapshot();
+    const int projState = ps.stateChangeCount;
+    if (!force && g_cachedChordTrack == s_lastSyncedChordTrack && projState == s_lastSyncedProjState) {
+        return;
+    }
+    s_lastSyncedChordTrack = g_cachedChordTrack;
+    s_lastSyncedProjState = projState;
+    std::vector<TimedChord> timeline;
+    if (g_cachedChordTrack && CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value) {
+        const int cnt = CountTrackMediaItems(g_cachedChordTrack);
+        timeline.reserve(static_cast<size_t>((std::max)(0, cnt)));
+        for (int i = 0; i < cnt; ++i) {
+            MediaItem* item = GetTrackMediaItem(g_cachedChordTrack, i);
+            if (!item) continue;
+            theory::ChordSpec sp;
+            if (!ReadChordFromItem(item, sp)) continue;
+            const double pos = GetMediaItemInfo_Value(item, "D_POSITION");
+            const double len = GetMediaItemInfo_Value(item, "D_LENGTH");
+            const std::string lbl = sp.FormatLabel(false);
+            theory::ParsedChord pc;
+            const uint16_t mask = theory::ParseChordSymbol(lbl, pc) ? pc.mask : 0;
+            timeline.push_back(TimedChord{
+                pos, pos + (std::max)(0.05, len), lbl, sp.root, mask, sp.suggestedScaleId
+            });
+        }
+    }
+    std::sort(timeline.begin(), timeline.end(), [](const TimedChord& a, const TimedChord& b) {
+        return a.startSec < b.startSec;
+    });
+    HarmonyContext::SetChordTimeline(std::move(timeline), "chord-track");
+}
+
+// 极低开销轮询：复用统一 ProjectContext 快照，停播且光标未变化时 0 轨道遍历、0 Item 读取
 void PollActiveChordAndBroadcast() {
     if (!g_ctEnabled.load(std::memory_order_acquire)) return;
     const ULONGLONG now = GetTickCount64();
     if (now - g_lastPollTick < 100) return;
     g_lastPollTick = now;
 
-    const int playState = GetPlayStateEx ? GetPlayStateEx(nullptr) : 0;
-    const bool playing = (playState & 1) != 0;
-    const double curPos = (playing && GetPlayPositionEx)
-                              ? GetPlayPositionEx(nullptr)
-                              : (GetCursorPositionEx ? GetCursorPositionEx(nullptr) : 0.0);
+    const ProjectSnapshot ps = ProjectContext::Snapshot();
+    const int playState = ps.playState;
+    const bool transportActive = ps.isPlaying || ps.isPaused;
+    const double curPos = transportActive ? ps.playPosSec : ps.editCursorSec;
 
-    if (!playing && playState == g_lastPlayState && std::fabs(curPos - g_lastPolledPos) < 1e-6) {
+    // 每 1.5s 或工程切换/变更时验证缓存轨道指针
+    static int s_lastCheckedProjState = -1;
+    if (!g_cachedChordTrack || ps.stateChangeCount != s_lastCheckedProjState || now - g_lastTrackLookupTick >= 1500) {
+        g_cachedChordTrack = FindChordTrack(nullptr);
+        s_lastCheckedProjState = ps.stateChangeCount;
+        g_lastTrackLookupTick = now;
+        SyncChordTimelineToHarmonyContext(false);
+    }
+
+    if (!transportActive && playState == g_lastPlayState && std::fabs(curPos - g_lastPolledPos) < 1e-6) {
         return; // 静止且光标未动，直接退出
     }
     g_lastPlayState = playState;
     g_lastPolledPos = curPos;
-
-    // 每 1.5s 验证一次缓存轨道指针，避免每帧扫描全部轨道名
-    if (!g_cachedChordTrack || now - g_lastTrackLookupTick >= 1500) {
-        g_cachedChordTrack = FindChordTrack(nullptr);
-        g_lastTrackLookupTick = now;
-    }
-
-    // 同步整条和弦轨时间线到共享 HarmonyContext（工程变更计数变化时才重建，零热路径开销）
-    static int s_lastSyncedProjState = -1;
-    static MediaTrack* s_lastSyncedChordTrack = nullptr;
-    const int projState = ProjectContext::Snapshot().stateChangeCount;
-    if (g_cachedChordTrack != s_lastSyncedChordTrack || projState != s_lastSyncedProjState) {
-        s_lastSyncedChordTrack = g_cachedChordTrack;
-        s_lastSyncedProjState = projState;
-        std::vector<TimedChord> timeline;
-        if (g_cachedChordTrack && CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value) {
-            const int cnt = CountTrackMediaItems(g_cachedChordTrack);
-            timeline.reserve(static_cast<size_t>((std::max)(0, cnt)));
-            for (int i = 0; i < cnt; ++i) {
-                MediaItem* item = GetTrackMediaItem(g_cachedChordTrack, i);
-                if (!item) continue;
-                theory::ChordSpec sp;
-                if (!ReadChordFromItem(item, sp)) continue;
-                const double pos = GetMediaItemInfo_Value(item, "D_POSITION");
-                const double len = GetMediaItemInfo_Value(item, "D_LENGTH");
-                const std::string lbl = sp.FormatLabel(false);
-                theory::ParsedChord pc;
-                const uint16_t mask = theory::ParseChordSymbol(lbl, pc) ? pc.mask : 0;
-                timeline.push_back(TimedChord{
-                    pos, pos + (std::max)(0.05, len), lbl, sp.root, mask, sp.suggestedScaleId
-                });
-            }
-        }
-        HarmonyContext::SetChordTimeline(std::move(timeline), "chord-track");
-    }
 
     bool found = false;
     theory::ChordSpec activeSpec;
@@ -1720,95 +1742,9 @@ void ShowChordWorkbench() {
 
 // ============================================================================
 // 主编排视图 (trackview, ID=1000) 子类化：
-// 1. 零闪烁拦截双击和弦块（在 REAPER 弹出「备注：空对象」前直接吞掉 WM_LBUTTONDBLCLK）
-// 2. 加粗主视图播放线 (3px) 与编辑光标 (2px) 并按 9px 局部条带刷新（零拖影）
+// 零闪烁拦截双击和弦块（在 REAPER 弹出「备注：空对象」前直接吞掉 WM_LBUTTONDBLCLK）
+// （播放线完全交由 REAPER 原生离屏 LICE 渲染，通过 Appearance -> 播放光标宽度调节）
 // ============================================================================
-int ArrangeTimeToX(HWND trackView, double sec) noexcept {
-    if (!trackView || !GetSet_ArrangeView2) return -10000;
-    RECT rc = {};
-    if (!GetClientRect(trackView, &rc) || rc.right <= 4) return -10000;
-    double startT = 0.0, endT = 0.0;
-    GetSet_ArrangeView2(nullptr, false, 0, 0, &startT, &endT);
-    const double span = endT - startT;
-    if (span <= 1e-6) return -10000;
-    return static_cast<int>(std::round((sec - startT) / span * static_cast<double>(rc.right)));
-}
-
-void DrawBoldArrangeCursors(HWND trackView) noexcept {
-    if (!trackView || !GetSet_ArrangeView2) return;
-    RECT rc = {};
-    if (!GetClientRect(trackView, &rc) || rc.right <= 4 || rc.bottom <= 4) return;
-
-    const int editX = GetCursorPositionEx ? ArrangeTimeToX(trackView, GetCursorPositionEx(nullptr)) : -10000;
-    const bool playing = GetPlayStateEx && ((GetPlayStateEx(nullptr) & 1) != 0);
-    const double playSec = (playing && (GetPlayPosition2Ex || GetPlayPositionEx))
-                               ? (GetPlayPosition2Ex ? GetPlayPosition2Ex(nullptr) : GetPlayPositionEx(nullptr))
-                               : -1.0;
-    const int playX = (playing && playSec >= 0.0) ? ArrangeTimeToX(trackView, playSec) : -10000;
-    g_arrangeLastEditX = editX;
-    g_arrangeLastPlayX = playX;
-
-    HDC hdc = GetDC(trackView);
-    if (!hdc) return;
-
-    // 1. 清晰 2px 编辑光标（柔和亮蓝）
-    const int clientW = static_cast<int>(rc.right);
-    if (editX >= 0 && editX < clientW) {
-        HBRUSH editBr = CreateSolidBrush(RGB(66, 168, 255));
-        RECT er{editX, 0, (std::min)(clientW, editX + 2), rc.bottom};
-        FillRect(hdc, &er, editBr);
-        DeleteObject(editBr);
-    }
-
-    // 2. 醒目 3px 播放线（亮琥珀金芯 + 暖橙外缘）
-    if (playing && playX >= 0 && playX < clientW) {
-        HBRUSH edgeBr = CreateSolidBrush(RGB(210, 108, 0));
-        HBRUSH coreBr = CreateSolidBrush(RGB(255, 178, 36));
-        RECT outer{(std::max)(0, playX - 1), 0, (std::min)(clientW, playX + 2), rc.bottom};
-        FillRect(hdc, &outer, edgeBr);
-        RECT inner{playX, 0, (std::min)(clientW, playX + 1), rc.bottom};
-        FillRect(hdc, &inner, coreBr);
-        DeleteObject(coreBr);
-        DeleteObject(edgeBr);
-    }
-
-    ReleaseDC(trackView, hdc);
-}
-
-void RefreshArrangeBoldCursors() noexcept {
-    if (!g_arrangeSubclassed || !g_arrangeViewHwnd || !IsWindow(g_arrangeViewHwnd) || !IsWindowVisible(g_arrangeViewHwnd)) {
-        return;
-    }
-    RECT rc = {};
-    if (!GetClientRect(g_arrangeViewHwnd, &rc) || rc.right <= 4) return;
-
-    const bool playing = GetPlayStateEx && ((GetPlayStateEx(nullptr) & 1) != 0);
-    const double playSec = (playing && (GetPlayPosition2Ex || GetPlayPositionEx))
-                               ? (GetPlayPosition2Ex ? GetPlayPosition2Ex(nullptr) : GetPlayPositionEx(nullptr))
-                               : -1.0;
-    const int newPlayX = (playing && playSec >= 0.0) ? ArrangeTimeToX(g_arrangeViewHwnd, playSec) : -10000;
-    const int newEditX = GetCursorPositionEx ? ArrangeTimeToX(g_arrangeViewHwnd, GetCursorPositionEx(nullptr)) : -10000;
-
-    auto invalidateStrip = [&](int cx) {
-        if (cx >= -6 && cx <= rc.right + 6) {
-            RECT sr{(std::max)(0L, static_cast<LONG>(cx - 4)), 0,
-                    (std::min)(rc.right, static_cast<LONG>(cx + 5)), rc.bottom};
-            InvalidateRect(g_arrangeViewHwnd, &sr, FALSE);
-        }
-    };
-
-    if (newPlayX != g_arrangeLastPlayX) {
-        invalidateStrip(g_arrangeLastPlayX);
-        invalidateStrip(newPlayX);
-        g_arrangeLastPlayX = newPlayX;
-    }
-    if (newEditX != g_arrangeLastEditX) {
-        invalidateStrip(g_arrangeLastEditX);
-        invalidateStrip(newEditX);
-        g_arrangeLastEditX = newEditX;
-    }
-}
-
 LRESULT CALLBACK ArrangeViewChordSubclassProc(
     HWND hwnd,
     UINT msg,
@@ -1821,14 +1757,6 @@ LRESULT CALLBACK ArrangeViewChordSubclassProc(
         g_arrangeViewHwnd = nullptr;
         RemoveWindowSubclass(hwnd, ArrangeViewChordSubclassProc, kArrangeViewSubclassId);
         return DefSubclassProc(hwnd, msg, wParam, lParam);
-    }
-
-    if (msg == WM_PAINT) {
-        LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
-        if (g_ctEnabled.load(std::memory_order_acquire)) {
-            DrawBoldArrangeCursors(hwnd);
-        }
-        return res;
     }
 
     if (msg == WM_LBUTTONDBLCLK && g_ctEnabled.load(std::memory_order_acquire) &&
@@ -2010,25 +1938,29 @@ public:
         int actions = 0;
 
         {
+            const HarmonySnapshot hs = HarmonyContext::Snapshot();
             std::lock_guard<std::mutex> lock(g_ctMutex);
             g_wb.autoAdvanceCursor = StateStore::GetBool("ct_auto_advance", true);
+            g_wb.keyRoot = std::clamp(hs.keyRoot, 0, 11);
+            g_wb.isMinor = (hs.scaleId.find("minor") != std::string::npos ||
+                            hs.scaleId == "dorian" || hs.scaleId == "phrygian" || hs.scaleId == "locrian");
             theory::ParseChordSymbol("Cmaj7", g_wb.currentChord);
             MarkAllTabsDirtyLocked();
         }
 
         auto regMain = [&](const std::string& id, const std::string& desc,
                            std::function<void()> cb, const std::string& menu) -> int {
-            const int cmdId = ReaperBridge::RegisterAction(id, desc, std::move(cb), menu, "🎼  和弦轨道", 0);
+            const int cmdId = CommandRegistry::Register(ModDomain::Harmony, id, desc, std::move(cb), menu, "🎼  和弦轨道", 0);
             if (cmdId > 0) ++actions;
             return cmdId;
         };
 
         auto regBoth = [&](const std::string& idMain, const std::string& idMidi,
                            const std::string& desc, std::function<void()> cb, const std::string& menu) {
-            if (ReaperBridge::RegisterAction(idMain, desc, cb, menu, "🎼  和弦轨道", 0) > 0) {
+            if (CommandRegistry::Register(ModDomain::Harmony, idMain, desc, cb, menu, "🎼  和弦轨道", 0) > 0) {
                 ++actions;
             }
-            if (ReaperBridge::RegisterAction(idMidi, desc, cb, "", "", 32060) > 0) {
+            if (CommandRegistry::Register(ModDomain::Harmony, idMidi, desc, cb, "", "", 32060) > 0) {
                 ++actions;
             }
         };
@@ -2068,7 +2000,8 @@ public:
                 "RMF：低音倍八度",
                 []() { ApplyMidiVoicingOp(VoicingOp::AddBassOctave); }, "⏬  低音倍八度");
 
-        scaleSyncToken_ = EventBus::Subscribe("scale_assistant.scale_changed", [](const EventPayload& ev) {
+        auto applyScaleUpdate = [](const EventPayload& ev) {
+            if (ev.GetString("source") == "chord-track") return;
             {
                 std::lock_guard<std::mutex> lock(g_ctMutex);
                 g_wb.keyRoot = std::clamp(ev.GetInt("root", 0), 0, 11);
@@ -2079,7 +2012,9 @@ public:
             if (g_wbHwnd && IsWindow(g_wbHwnd)) {
                 InvalidateRect(g_wbHwnd, nullptr, FALSE);
             }
-        });
+        };
+        scaleSyncToken_ = EventBus::Subscribe("scale_assistant.scale_changed", applyScaleUpdate);
+        harmonyScaleSyncToken_ = EventBus::Subscribe("harmony.scale_changed", applyScaleUpdate);
 
         refreshToken_ = EventBus::Subscribe("chord_track.refresh", [](const EventPayload& ev) {
             const std::string firstChord = ev.GetString("first_chord");
@@ -2113,6 +2048,7 @@ public:
                     SelectReferenceChord(targetSym, false);
                 }
                 g_lastPollTick = 0;
+                SyncChordTimelineToHarmonyContext(true);
                 PollActiveChordAndBroadcast();
             });
         });
@@ -2155,7 +2091,6 @@ public:
                 }
             }
             EnsureArrangeViewSubclassed();
-            RefreshArrangeBoldCursors();
             // 推迟到启动 4.5 秒且鼠标未按下时再静默预热隐藏和弦工作台，杜绝启动后前几秒的卡顿感
             if (!g_wbPrewarmed && g_ctEnabled.load(std::memory_order_acquire) &&
                 elapsed >= 4500 &&
@@ -2198,6 +2133,10 @@ public:
             EventBus::Unsubscribe(scaleSyncToken_);
             scaleSyncToken_ = 0;
         }
+        if (harmonyScaleSyncToken_) {
+            EventBus::Unsubscribe(harmonyScaleSyncToken_);
+            harmonyScaleSyncToken_ = 0;
+        }
         if (refreshToken_) {
             EventBus::Unsubscribe(refreshToken_);
             refreshToken_ = 0;
@@ -2224,6 +2163,7 @@ private:
     uint64_t timerToken_ = 0;
     Win32DialogObserver::Token dialogToken_ = 0;
     EventBus::Token scaleSyncToken_ = 0;
+    EventBus::Token harmonyScaleSyncToken_ = 0;
     EventBus::Token refreshToken_ = 0;
     EventBus::Token openWbToken_ = 0;
 };

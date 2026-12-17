@@ -569,6 +569,7 @@ ScoreImportReport ExecuteImportScoreIntoReaper(const ScoreDocument& doc, const S
         if (TrackList_AdjustWindows) TrackList_AdjustWindows(false);
         if (UpdateArrange) UpdateArrange();
         if (UpdateTimeline) UpdateTimeline();
+        ProjectContext::RefreshNow();
 
         if (rep.chords > 0) {
             EventBus::Publish("chord_track.refresh", {
@@ -585,8 +586,11 @@ ScoreImportReport ExecuteImportScoreIntoReaper(const ScoreDocument& doc, const S
             }
         }
         if (opt.syncScaleKey) {
+            const int rootPc = KeyFifthsToRootPc(doc.keyFifths);
+            HarmonyContext::SetKeyScale(rootPc, "major", 0x0AB5, "score-sync");
+            HarmonyContext::SetFollowChordTrack(false, "score-sync");
             EventBus::Publish("scale_assistant.lock_scale", {
-                {"root", std::to_string(KeyFifthsToRootPc(doc.keyFifths))},
+                {"root", std::to_string(rootPc)},
                 {"scale_id", "major"},
             });
         }

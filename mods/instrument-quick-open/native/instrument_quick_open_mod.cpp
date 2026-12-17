@@ -119,14 +119,20 @@ void CollectTrackInstruments(MediaTrack* tr, const char* routeHint, std::vector<
 
 // 解析当前应操作的轨道：钢琴卷帘触发或处于前台时优先追踪当前编辑 MIDI Take 所在轨
 MediaTrack* ResolveActiveTargetTrack(bool fromMidiEditor) {
-    HWND activeMidi = MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr;
+    const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
+    HWND activeMidi = (ms.editorHwnd && IsWindow(ms.editorHwnd))
+                          ? ms.editorHwnd
+                          : (MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr);
     HWND fg = GetForegroundWindow();
     const bool midiIsContext = fromMidiEditor ||
                                (activeMidi && fg && (fg == activeMidi || IsChild(activeMidi, fg)));
-    if (midiIsContext && activeMidi && MIDIEditor_GetTake && GetMediaItemTake_Track) {
-        if (MediaItem_Take* take = MIDIEditor_GetTake(activeMidi)) {
-            if (MediaTrack* tr = GetMediaItemTake_Track(take)) {
-                return tr;
+    if (midiIsContext) {
+        if (ms.activeTrack) return ms.activeTrack;
+        if (activeMidi && MIDIEditor_GetTake && GetMediaItemTake_Track) {
+            if (MediaItem_Take* take = MIDIEditor_GetTake(activeMidi)) {
+                if (MediaTrack* tr = GetMediaItemTake_Track(take)) {
+                    return tr;
+                }
             }
         }
     }
@@ -342,8 +348,13 @@ void ShowNoInstrumentMenu(MediaTrack* targetTrack, HWND ownerHwnd) {
 
 void ExecuteSmartToggleInstrument(bool fromMidiEditor) {
     if (!g_modEnabled) return;
-    HWND returnHwnd = fromMidiEditor && MIDIEditor_GetActive ? MIDIEditor_GetActive()
-                                                             : (GetMainHwnd ? GetMainHwnd() : nullptr);
+    const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
+    HWND activeMidi = (ms.editorHwnd && IsWindow(ms.editorHwnd))
+                          ? ms.editorHwnd
+                          : (MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr);
+    HWND returnHwnd = (fromMidiEditor && activeMidi)
+                          ? activeMidi
+                          : (GetMainHwnd ? GetMainHwnd() : nullptr);
     MediaTrack* target = ResolveActiveTargetTrack(fromMidiEditor);
     if (!target) {
         ShowNoInstrumentMenu(nullptr, returnHwnd);
@@ -384,7 +395,8 @@ public:
         ModActivationResult res;
         int actions = 0;
 
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::Workflow,
                 "RMF_INST_TOGGLE_MAIN",
                 "RMF：开关当前轨音源界面",
                 []() { ExecuteSmartToggleInstrument(false); },
@@ -395,7 +407,8 @@ public:
             ++actions;
         }
 
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::Workflow,
                 "RMF_INST_TOGGLE_MIDI",
                 "RMF：开关当前轨音源界面",
                 []() { ExecuteSmartToggleInstrument(true); },
@@ -406,7 +419,8 @@ public:
             ++actions;
         }
 
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::Workflow,
                 "RMF_INST_SINGLE_MODE",
                 "RMF：音源独显模式",
                 []() {

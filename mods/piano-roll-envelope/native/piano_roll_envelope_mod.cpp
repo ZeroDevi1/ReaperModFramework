@@ -187,8 +187,6 @@ struct EditorRecord {
     bool subclassed = false;
     bool frameSubclassed = false;
     bool toolbarSubclassed = false;
-    int lastPlayX = -10000;
-    int lastEditX = -10000;
 };
 
 struct DragState {
@@ -2349,79 +2347,56 @@ void RenderGlobalChordAndMarkerStrip(void* editor, void* liceBmp, int viewW) {
     void* font = EnsureBadgeFont(fontPx);
     if (!font) return;
 
-    // 1. 在顶部暗色标尺最上方的空白区 (y = 2..20) 绘制全局 RMF Chord Track 和弦块
-    if (CountTracks && GetTrack && GetSetMediaTrackInfo_String && CountTrackMediaItems &&
-        GetTrackMediaItem && GetMediaItemInfo_Value && GetSetMediaItemInfo_String) {
-        MediaTrack* chordTr = nullptr;
-        const int tc = CountTracks(nullptr);
-        for (int i = 0; i < tc; ++i) {
-            MediaTrack* tr = GetTrack(nullptr, i);
-            if (!tr) continue;
-            char tag[32] = {};
-            if (GetSetMediaTrackInfo_String(tr, "P_EXT:RMF_CHORD_TRACK", tag, false) && tag[0] == '1') {
-                chordTr = tr;
-                break;
-            }
-            char nm[128] = {};
-            if (GetSetMediaTrackInfo_String(tr, "P_NAME", nm, false) && std::strcmp(nm, "RMF Chord Track") == 0) {
-                chordTr = tr;
-                break;
-            }
-        }
-        if (chordTr) {
-            const int ic = CountTrackMediaItems(chordTr);
-            const int bandY = 2;
-            const int bandH = (std::max)(16, (rulerH - 26) / 2);
-            for (int i = 0; i < ic; ++i) {
-                MediaItem* it = GetTrackMediaItem(chordTr, i);
-                if (!it) continue;
-                const double pos = GetMediaItemInfo_Value(it, "D_POSITION");
-                const double len = GetMediaItemInfo_Value(it, "D_LENGTH");
-                if (len <= 0.01) continue;
-                const int x0 = static_cast<int>(std::round(EditorProjTimeToX(editor, pos)));
-                const int x1 = static_cast<int>(std::round(EditorProjTimeToX(editor, pos + len)));
-                if (x1 < 0 || x0 > viewW) continue;
-                const int cx0 = std::clamp(x0, 0, viewW - 1);
-                const int cx1 = std::clamp(x1, 0, viewW - 1);
-                const int cw = cx1 - cx0;
-                if (cw < 6) continue;
+    // 1. 在顶部暗色标尺最上方的空白区 (y = 2..20) 绘制共享 HarmonyContext 和弦轨时间线
+    // （避免在绘制热路径重复遍历全工程轨道与 Item，并高亮当前活跃和弦）
+    const auto chordTimeline = HarmonyContext::ChordTimeline();
+    const HarmonySnapshot harmSnap = HarmonyContext::Snapshot();
+    if (!chordTimeline.empty()) {
+        const int bandY = 2;
+        const int bandH = (std::max)(16, (rulerH - 26) / 2);
+        for (const auto& c : chordTimeline) {
+            if (c.label.empty() || c.endSec - c.startSec <= 0.01) continue;
+            const int x0 = static_cast<int>(std::round(EditorProjTimeToX(editor, c.startSec)));
+            const int x1 = static_cast<int>(std::round(EditorProjTimeToX(editor, c.endSec)));
+            if (x1 < 0 || x0 > viewW) continue;
+            const int cx0 = std::clamp(x0, 0, viewW - 1);
+            const int cx1 = std::clamp(x1, 0, viewW - 1);
+            const int cw = cx1 - cx0;
+            if (cw < 6) continue;
 
-                char chordTxt[96] = {};
-                if (!GetSetMediaItemInfo_String(it, "P_NOTES", chordTxt, false) || chordTxt[0] == '\0') continue;
+            const bool isActive = harmSnap.hasActiveChord &&
+                                  std::fabs(c.startSec - harmSnap.activeChordStartSec) < 0.02 &&
+                                  std::fabs(c.endSec - harmSnap.activeChordEndSec) < 0.02;
+            const uint32_t fillCol = isActive ? LiceRgb(64, 122, 192) : LiceRgb(46, 82, 128);
+            const uint32_t borderCol = isActive ? LiceRgb(164, 212, 255) : LiceRgb(96, 152, 224);
 
-                g_lice.fillRect(liceBmp, cx0 + 1, bandY, (std::max)(2, cw - 2), bandH, LiceRgb(46, 82, 128), 0.88f, 0);
-                DrawLiceRectOutline(liceBmp, cx0 + 1, bandY, (std::max)(2, cw - 2), bandH, LiceRgb(96, 152, 224), 0.9f);
-                if (cw >= 18) {
-                    RECT tr{cx0 + 5, bandY, cx1 - 3, bandY + bandH};
-                    g_lice.setTextColor(font, LiceRgb(242, 247, 255));
-                    g_lice.drawText(font, liceBmp, chordTxt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                }
+            g_lice.fillRect(liceBmp, cx0 + 1, bandY, (std::max)(2, cw - 2), bandH, fillCol, isActive ? 0.96f : 0.88f, 0);
+            DrawLiceRectOutline(liceBmp, cx0 + 1, bandY, (std::max)(2, cw - 2), bandH, borderCol, 0.95f);
+            if (cw >= 18) {
+                RECT tr{cx0 + 5, bandY, cx1 - 3, bandY + bandH};
+                g_lice.setTextColor(font, LiceRgb(248, 251, 255));
+                g_lice.drawText(font, liceBmp, c.label.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
             }
         }
     }
 
-    // 2. 在标尺第二行 (y = 21..37) 绘制全局工程标记与区域名称
-    if (EnumProjectMarkers3) {
+    // 2. 在标尺第二行 (y = 21..37) 绘制共享 ProjectContext 缓存的全局工程标记与区域名称
+    const auto markers = ProjectContext::Markers();
+    if (!markers.empty()) {
         const int bandY = 2 + (std::max)(16, (rulerH - 26) / 2) + 1;
         const int bandH = (std::max)(14, rulerH - 24 - bandY);
         if (bandH >= 12) {
-            int idx = 0;
-            bool isRgn = false;
-            double pos = 0.0, rgnEnd = 0.0;
-            const char* name = nullptr;
-            int num = 0, col = 0;
-            while (EnumProjectMarkers3(nullptr, idx, &isRgn, &pos, &rgnEnd, &name, &num, &col) > 0) {
-                ++idx;
-                const int x0 = static_cast<int>(std::round(EditorProjTimeToX(editor, pos)));
-                if (isRgn) {
-                    const int x1 = static_cast<int>(std::round(EditorProjTimeToX(editor, rgnEnd)));
+            for (const auto& m : markers) {
+                const int x0 = static_cast<int>(std::round(EditorProjTimeToX(editor, m.startSec)));
+                if (m.isRegion) {
+                    const int x1 = static_cast<int>(std::round(EditorProjTimeToX(editor, m.endSec)));
                     if (x1 < 0 || x0 > viewW) continue;
                     const int cx0 = std::clamp(x0, 0, viewW - 1);
                     const int cx1 = std::clamp(x1, 0, viewW - 1);
                     if (cx1 - cx0 >= 6) {
                         g_lice.fillRect(liceBmp, cx0 + 1, bandY, cx1 - cx0 - 2, bandH, LiceRgb(48, 108, 86), 0.80f, 0);
                         char label[128] = {};
-                        sprintf_s(label, sizeof(label), "%d:%s", num, (name && *name) ? name : "");
+                        sprintf_s(label, sizeof(label), "%d:%s", m.number, m.name.c_str());
                         RECT tr{cx0 + 4, bandY, cx1 - 2, bandY + bandH};
                         g_lice.setTextColor(font, LiceRgb(230, 246, 238));
                         g_lice.drawText(font, liceBmp, label, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -2430,7 +2405,7 @@ void RenderGlobalChordAndMarkerStrip(void* editor, void* liceBmp, int viewW) {
                     if (x0 < -4 || x0 > viewW + 4) continue;
                     g_lice.lineInt(liceBmp, x0, bandY, x0, rulerH - 1, LiceRgb(235, 162, 54), 0.9f, 0, false);
                     char label[128] = {};
-                    sprintf_s(label, sizeof(label), "M%d %s", num, (name && *name) ? name : "");
+                    sprintf_s(label, sizeof(label), "M%d %s", m.number, m.name.c_str());
                     RECT tr{x0 + 3, bandY, (std::min)(viewW - 2, x0 + 120), bandY + bandH};
                     g_lice.setTextColor(font, LiceRgb(245, 206, 134));
                     g_lice.drawText(font, liceBmp, label, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -2654,97 +2629,6 @@ void ComputeDragTimeBounds(const std::vector<EnvPointData>& pts, int hitIdx, dou
     }
 }
 
-void DrawBoldPianoRollCursors(HWND hwnd, void* editor) noexcept {
-    if (!hwnd || !editor || !g_abi.valid) return;
-    RECT rc = {};
-    if (!GetClientRect(hwnd, &rc) || rc.right <= 4 || rc.bottom <= 4) return;
-    const int rulerH = (GetEditorDpiScale256(editor) << 6) / 256;
-    const int topY = (std::min)(rulerH, static_cast<int>(rc.bottom));
-
-    int editX = -10000;
-    if (GetCursorPositionEx) {
-        editX = static_cast<int>(std::round(EditorProjTimeToX(editor, GetCursorPositionEx(nullptr))));
-    }
-    int playX = -10000;
-    const bool playing = GetPlayStateEx && ((GetPlayStateEx(nullptr) & 1) != 0);
-    if (playing && (GetPlayPosition2Ex || GetPlayPositionEx)) {
-        const double playSec = GetPlayPosition2Ex ? GetPlayPosition2Ex(nullptr) : GetPlayPositionEx(nullptr);
-        playX = static_cast<int>(std::round(EditorProjTimeToX(editor, playSec)));
-    }
-
-    for (auto& rec : g_editors) {
-        if (rec.midiViewHwnd == hwnd) {
-            rec.lastEditX = editX;
-            rec.lastPlayX = playX;
-            break;
-        }
-    }
-
-    HDC hdc = GetDC(hwnd);
-    if (!hdc) return;
-
-    // 1. 清晰 2px 编辑光标（深炭黑，浅色纸面钢琴卷帘上清晰醒目）
-    const int clientW = static_cast<int>(rc.right);
-    if (editX >= 0 && editX < clientW) {
-        HBRUSH editBr = CreateSolidBrush(RGB(22, 28, 38));
-        RECT er{editX, topY, (std::min)(clientW, editX + 2), rc.bottom};
-        FillRect(hdc, &er, editBr);
-        DeleteObject(editBr);
-    }
-
-    // 2. 醒目 3px 播放线（亮琥珀橙芯 + 清晰边界，一眼锁定播放进度）
-    if (playing && playX >= 0 && playX < clientW) {
-        HBRUSH edgeBr = CreateSolidBrush(RGB(205, 98, 0));
-        HBRUSH coreBr = CreateSolidBrush(RGB(255, 152, 16));
-        RECT outer{(std::max)(0, playX - 1), topY, (std::min)(clientW, playX + 2), rc.bottom};
-        FillRect(hdc, &outer, edgeBr);
-        RECT inner{playX, topY, (std::min)(clientW, playX + 1), rc.bottom};
-        FillRect(hdc, &inner, coreBr);
-        DeleteObject(coreBr);
-        DeleteObject(edgeBr);
-    }
-
-    ReleaseDC(hwnd, hdc);
-}
-
-void RefreshPlayingMidiViewCursors() noexcept {
-    if (!g_abi.valid || !GetPlayStateEx || (!GetPlayPosition2Ex && !GetPlayPositionEx)) return;
-    const bool playing = ((GetPlayStateEx(nullptr) & 1) != 0);
-    const double playSec = playing ? (GetPlayPosition2Ex ? GetPlayPosition2Ex(nullptr) : GetPlayPositionEx(nullptr)) : -1.0;
-    const double editSec = GetCursorPositionEx ? GetCursorPositionEx(nullptr) : -1.0;
-
-    for (auto& rec : g_editors) {
-        if (!rec.subclassed || !rec.editor || !rec.midiViewHwnd || !IsWindow(rec.midiViewHwnd) || !IsWindowVisible(rec.midiViewHwnd)) {
-            continue;
-        }
-        RECT rc = {};
-        if (!GetClientRect(rec.midiViewHwnd, &rc) || rc.right <= 4) continue;
-        const int rulerH = (GetEditorDpiScale256(rec.editor) << 6) / 256;
-
-        const int newPlayX = playing ? static_cast<int>(std::round(EditorProjTimeToX(rec.editor, playSec))) : -10000;
-        const int newEditX = (editSec >= 0.0) ? static_cast<int>(std::round(EditorProjTimeToX(rec.editor, editSec))) : -10000;
-
-        auto invalidateStrip = [&](int cx) {
-            if (cx >= -6 && cx <= rc.right + 6) {
-                RECT sr{(std::max)(0L, static_cast<LONG>(cx - 4)), static_cast<LONG>(rulerH),
-                        (std::min)(rc.right, static_cast<LONG>(cx + 5)), rc.bottom};
-                InvalidateRect(rec.midiViewHwnd, &sr, FALSE);
-            }
-        };
-
-        if (newPlayX != rec.lastPlayX) {
-            invalidateStrip(rec.lastPlayX);
-            invalidateStrip(newPlayX);
-            rec.lastPlayX = newPlayX;
-        }
-        if (newEditX != rec.lastEditX) {
-            invalidateStrip(rec.lastEditX);
-            invalidateStrip(newEditX);
-            rec.lastEditX = newEditX;
-        }
-    }
-}
-
 LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
     HWND hwnd,
     UINT msg,
@@ -2764,14 +2648,6 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
         }
         RemoveWindowSubclass(hwnd, MidiViewEnvelopeSubclassProc, kMidiViewSubclassId);
         return DefSubclassProc(hwnd, msg, wParam, lParam);
-    }
-
-    if (msg == WM_PAINT) {
-        LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
-        if (g_modEnabled && g_abi.valid) {
-            DrawBoldPianoRollCursors(hwnd, editor);
-        }
-        return res;
     }
 
     if (msg == WM_CAPTURECHANGED) {
@@ -3967,9 +3843,6 @@ void SelectToolAndNotify(EnvTool tool) {
 }
 
 void OnLightweightTimerTick() {
-    // 播放中按帧刷新钢琴卷帘加粗播放线的 9px 局部脏条带（零拖影、零整屏重绘开销）
-    RefreshPlayingMidiViewCursors();
-
     const ULONGLONG now = GetTickCount64();
     if (g_lastTickMs != 0 && now - g_lastTickMs < 250) return;
     g_lastTickMs = now;
@@ -3979,13 +3852,11 @@ void OnLightweightTimerTick() {
         TryInstallNativeHooks();
     }
 
-    if (EnumProjects) {
-        ReaProject* proj = EnumProjects(-1, nullptr, 0);
-        if (proj != g_lastProject) {
-            g_lastProject = proj;
-            LoadProjectBindings();
-            InvalidateAllKnownEditors();
-        }
+    const ProjectSnapshot ps = ProjectContext::Snapshot();
+    if (ps.project != g_lastProject) {
+        g_lastProject = ps.project;
+        LoadProjectBindings();
+        InvalidateAllKnownEditors();
     }
 }
 
@@ -4003,11 +3874,12 @@ public:
         ModActivationResult res;
         int actions = 0;
 
-        g_lastProject = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+        g_lastProject = ProjectContext::Snapshot().project;
         LoadProjectBindings();
         const bool hookedNow = false;
 
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::MidiEditing,
                 "RMF_PRE_TOGGLE_AUTO_CC_ENV",
                 "RMF：CC 默认包络模式",
                 []() {
@@ -4022,7 +3894,8 @@ public:
             ++actions;
         }
 
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::MidiEditing,
                 "RMF_PRE_TOGGLE_MOD",
                 "RMF：启用包络通道",
                 []() {
@@ -4037,7 +3910,8 @@ public:
             ++actions;
         }
 
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::MidiEditing,
                 "RMF_PRE_SIMPLIFY",
                 "RMF：简化当前包络点",
                 []() {
@@ -4062,7 +3936,8 @@ public:
         }
 
         auto regMidiTool = [&](const char* id, const char* desc, EnvTool tool) {
-            if (ReaperBridge::RegisterAction(
+            if (CommandRegistry::Register(
+                    ModDomain::MidiEditing,
                     id, desc, [tool]() { SelectToolAndNotify(tool); }, "", "", 32060,
                     [tool]() -> int { return g_activeTool == tool ? 1 : 0; }) > 0) {
                 ++actions;
@@ -4076,6 +3951,22 @@ public:
         regMidiTool("RMF_PRE_MIDI_TOOL_TRIANGLE", "RMF 包络工具：三角波", EnvTool::Triangle);
         regMidiTool("RMF_PRE_MIDI_TOOL_SQUARE", "RMF 包络工具：方波", EnvTool::Square);
         regMidiTool("RMF_PRE_MIDI_TOOL_ERASE", "RMF 包络工具：擦除", EnvTool::Erase);
+
+        harmonyTimelineToken_ = EventBus::Subscribe("harmony.timeline_changed", [](const EventPayload&) {
+            ReaperBridge::PostUiTask([]() { InvalidateAllKnownEditors(); });
+        });
+        harmonyChordToken_ = EventBus::Subscribe("harmony.chord_changed", [](const EventPayload&) {
+            ReaperBridge::PostUiTask([]() { InvalidateAllKnownEditors(); });
+        });
+        projectStateToken_ = EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
+            if (ev.GetBool("project_switched", false)) {
+                ReaperBridge::PostUiTask([]() {
+                    g_lastProject = ProjectContext::Snapshot().project;
+                    LoadProjectBindings();
+                    InvalidateAllKnownEditors();
+                });
+            }
+        });
 
         timerToken_ = ReaperBridge::AddTimerCallback([]() {
             OnLightweightTimerTick();
@@ -4116,6 +4007,18 @@ public:
             ReaperBridge::RemoveTimerCallback(timerToken_);
             timerToken_ = 0;
         }
+        if (harmonyTimelineToken_) {
+            EventBus::Unsubscribe(harmonyTimelineToken_);
+            harmonyTimelineToken_ = 0;
+        }
+        if (harmonyChordToken_) {
+            EventBus::Unsubscribe(harmonyChordToken_);
+            harmonyChordToken_ = 0;
+        }
+        if (projectStateToken_) {
+            EventBus::Unsubscribe(projectStateToken_);
+            projectStateToken_ = 0;
+        }
         for (auto& rec : g_editors) {
             if (rec.subclassed && rec.midiViewHwnd && IsWindow(rec.midiViewHwnd)) {
                 RemoveWindowSubclass(rec.midiViewHwnd, MidiViewEnvelopeSubclassProc, kMidiViewSubclassId);
@@ -4144,6 +4047,9 @@ public:
 
 private:
     uint64_t timerToken_ = 0;
+    EventBus::Token harmonyTimelineToken_ = 0;
+    EventBus::Token harmonyChordToken_ = 0;
+    EventBus::Token projectStateToken_ = 0;
 };
 
 } // namespace

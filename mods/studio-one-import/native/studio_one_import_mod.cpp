@@ -3559,6 +3559,7 @@ ImportReport ExecuteImportIntoReaper(const ParsedSong& song, const ImportOptions
     if (TrackList_AdjustWindows) TrackList_AdjustWindows(false);
     if (UpdateArrange) UpdateArrange();
     if (UpdateTimeline) UpdateTimeline();
+    ProjectContext::RefreshNow();
 
     // 广播和弦轨刷新事件，让 chord-track 与 scale-assistant 立即同步；并按勾选自动呼出和弦工作台
     EventBus::Publish("chord_track.refresh", {
@@ -3950,7 +3951,8 @@ public:
         ModActivationResult res;
         int actions = 0;
 
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::Workflow,
                 "RMF_S1_IMPORT_SONG",
                 "RMF：导入 Studio One / DAWproject 工程",
                 []() { OpenProjectFilePickerAndShowDialog(1); },
@@ -3960,7 +3962,8 @@ public:
             ++actions;
         }
 
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::Workflow,
                 "RMF_DAWPROJECT_IMPORT",
                 "RMF：导入 DAWproject 工程",
                 []() { OpenProjectFilePickerAndShowDialog(3); },
@@ -3970,7 +3973,8 @@ public:
             ++actions;
         }
 
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::Workflow,
                 "RMF_S1_IMPORT_FROM_EXTSTATE",
                 "RMF：从 ExtState 导入工程",
                 []() {

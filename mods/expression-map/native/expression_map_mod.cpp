@@ -499,12 +499,7 @@ uint32_t RgbToLice(uint32_t rgb, uint8_t a = 255) noexcept {
 }
 
 std::string GetTrackGuidStr(MediaTrack* tr) {
-    if (!tr || !GetTrackGUID || !guidToString) return {};
-    GUID* g = GetTrackGUID(tr);
-    if (!g) return {};
-    char buf[64] = {};
-    guidToString(g, buf);
-    return std::string(buf);
+    return ProjectContext::TrackGuid(tr);
 }
 
 std::string GetTrackDisplayName(MediaTrack* tr) {
@@ -519,6 +514,8 @@ std::string GetTrackDisplayName(MediaTrack* tr) {
 }
 
 MediaTrack* GetActiveTargetTrack() noexcept {
+    const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
+    if (ms.activeTrack) return ms.activeTrack;
     if (MIDIEditor_GetActive && MIDIEditor_GetTake && GetMediaItemTake_Track) {
         if (HWND ed = MIDIEditor_GetActive()) {
             if (MediaItem_Take* tk = MIDIEditor_GetTake(ed)) {
@@ -852,6 +849,8 @@ void LoadCustomMaps() {
     }
 }
 
+void SyncBoundTrackArticulationsToContext(bool force = false);
+
 void SaveProjectBindings() {
     if (!SetProjExtState) return;
     std::ostringstream oss;
@@ -865,6 +864,7 @@ void SaveProjectBindings() {
         loss << lk.trackGuid << "|" << lk.laneType << "\n";
     }
     SetProjExtState(nullptr, "RMF_EXPR_MAP", "explicit_lanes", loss.str().c_str());
+    SyncBoundTrackArticulationsToContext(true);
 }
 
 void LoadProjectBindings() {
@@ -1872,13 +1872,7 @@ void RenderExpressionMapLane(
         g_lice.fillRect(liceBmp, viewW - 6, thumbY, 5, thumbH, LiceRgb(96, 102, 112), 0.95f, 0);
     }
 
-    // 4. 统一单条 3px 播放线
-    if (GetPlayStateEx && GetPlayPosition2Ex && (GetPlayStateEx(nullptr) & 1) != 0) {
-        const int px = static_cast<int>(std::lround(ProjTimeToEditorX(editor, GetPlayPosition2Ex(nullptr))));
-        if (px >= 0 && px < viewW) {
-            g_lice.fillRect(liceBmp, px - 1, laneTopY, 3, laneH, LiceRgb(255, 198, 72), 0.95f, 0);
-        }
-    }
+    // 4. 播放线完全交由 REAPER 原生在 DrawAllEvents 之后于离屏 LICE 统一绘制，避免错相双线
 }
 
 // ============================================================================
@@ -3792,6 +3786,93 @@ bool TryInstallHooks() {
     return true;
 }
 
+void SyncBoundTrackArticulationsToContext(bool force) {
+    static int s_lastStateCount = -1;
+    static ReaProject* s_lastProj = nullptr;
+    const ProjectSnapshot ps = ProjectContext::Snapshot();
+    if (!force && ps.project == s_lastProj && ps.stateChangeCount == s_lastStateCount) {
+        return;
+    }
+    s_lastProj = ps.project;
+    s_lastStateCount = ps.stateChangeCount;
+
+    if (!CountTracks || !GetTrack || !CountTrackMediaItems || !GetTrackMediaItem ||
+        !GetActiveTake || !GetMediaItemInfo_Value) {
+        return;
+    }
+
+    auto makeShortLabel = [](const std::string& name) -> std::string {
+        std::string low = name;
+        for (char& ch : low) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (low.find("staccatissimo") != std::string::npos) return "stacc.mo";
+        if (low.find("staccato") != std::string::npos) return "stacc.";
+        if (low.find("spiccato") != std::string::npos) return "spicc.";
+        if (low.find("pizzicato") != std::string::npos) return "pizz.";
+        if (low.find("pizz") != std::string::npos) return "pizz.";
+        if (low.find("tremolo") != std::string::npos) return "trem.";
+        if (low.find("trill") != std::string::npos) return "tr";
+        if (low.find("marcato") != std::string::npos) return "marc.";
+        if (low.find("legato") != std::string::npos) return "legato";
+        if (low.find("sustain") != std::string::npos) return "sust.";
+        if (low.find("col legno") != std::string::npos) return "col legno";
+        if (low.find("con sord") != std::string::npos) return "con sord.";
+        if (low.find("arco") != std::string::npos) return "arco";
+        if (low.find("harm") != std::string::npos) return "harm.";
+        if (low.find("tenuto") != std::string::npos) return "ten.";
+        if (low.find("portato") != std::string::npos) return "port.";
+        return name;
+    };
+
+    const int tc = CountTracks(nullptr);
+    for (int i = 0; i < tc; ++i) {
+        MediaTrack* tr = GetTrack(nullptr, i);
+        if (!tr) continue;
+        const ExpressionMapDef* map = GetTrackBoundMap(tr);
+        const std::string guid = GetTrackGuidStr(tr);
+        if (guid.empty()) continue;
+        if (!map) {
+            ArticulationContext::SetTrackArticulations(guid, {}, "expression-map");
+            continue;
+        }
+        std::vector<TimedArticulation> spans;
+        const int ic = CountTrackMediaItems(tr);
+        for (int k = 0; k < ic; ++k) {
+            MediaItem* item = GetTrackMediaItem(tr, k);
+            if (!item) continue;
+            MediaItem_Take* take = GetActiveTake(item);
+            if (!take) continue;
+            const double itemPos = GetMediaItemInfo_Value(item, "D_POSITION");
+            const double itemLen = GetMediaItemInfo_Value(item, "D_LENGTH");
+            const double itemEnd = itemPos + (std::max)(0.05, itemLen);
+            const auto evs = ReadTakeArticulations(take, *map);
+            std::vector<ActiveArticulationEvent> primary;
+            for (const auto& ev : evs) {
+                if (ev.group == 1) primary.push_back(ev);
+            }
+            if (primary.empty()) primary = evs;
+            for (size_t e = 0; e < primary.size(); ++e) {
+                const auto& ev = primary[e];
+                if (ev.slotIdx < 0 || ev.slotIdx >= static_cast<int>(map->slots.size())) continue;
+                const auto& slot = map->slots[static_cast<size_t>(ev.slotIdx)];
+                double st = ev.projTime;
+                if (MIDI_GetProjTimeFromPPQPos) {
+                    const double snappedPpq = std::round(ev.ppq / 120.0) * 120.0;
+                    if (snappedPpq > ev.ppq && (snappedPpq - ev.ppq) <= 5.0) {
+                        st = MIDI_GetProjTimeFromPPQPos(take, snappedPpq);
+                    }
+                }
+                const double et = (e + 1 < primary.size()) ? primary[e + 1].projTime : itemEnd;
+                spans.push_back(TimedArticulation{
+                    st, (std::max)(st + 0.02, et), slot.name, makeShortLabel(slot.name), slot.colorRgb
+                });
+            }
+        }
+        ArticulationContext::SetTrackArticulations(guid, std::move(spans), "expression-map");
+    }
+}
+
 void OnTimerTick() {
     const ULONGLONG now = GetTickCount64();
     if (g_lastTickMs != 0 && now - g_lastTickMs < 250) return;
@@ -3802,13 +3883,14 @@ void OnTimerTick() {
         TryInstallHooks();
     }
 
-    if (EnumProjects) {
-        ReaProject* proj = EnumProjects(-1, nullptr, 0);
-        if (proj != g_lastProject) {
-            g_lastProject = proj;
-            LoadProjectBindings();
-            InvalidateAllEditors();
-        }
+    const ProjectSnapshot ps = ProjectContext::Snapshot();
+    if (ps.project != g_lastProject) {
+        g_lastProject = ps.project;
+        LoadProjectBindings();
+        SyncBoundTrackArticulationsToContext(true);
+        InvalidateAllEditors();
+    } else if (g_modEnabled) {
+        SyncBoundTrackArticulationsToContext(false);
     }
 }
 
@@ -3830,7 +3912,8 @@ public:
         LoadProjectBindings();
 
         int actions = 0;
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::Orchestration,
                 "RMF_EXPR_OPEN_SETUP",
                 "RMF：表达映射管理器",
                 []() { OpenSetupWindow(); },
@@ -3839,14 +3922,16 @@ public:
                 0) > 0) {
             ++actions;
         }
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::Orchestration,
                 "RMF_EXPR_OPEN_SETUP_MIDI",
                 "RMF：表达映射管理器",
                 []() { OpenSetupWindow(); },
                 "", "", 32060) > 0) {
             ++actions;
         }
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::Orchestration,
                 "RMF_EXPR_IMPORT_CUBASE",
                 "RMF：导入 Cubase .expressionmap",
                 []() { TriggerImportDialog(true); },
@@ -3855,7 +3940,8 @@ public:
                 0) > 0) {
             ++actions;
         }
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::Orchestration,
                 "RMF_EXPR_IMPORT_REABANK",
                 "RMF：导入 Reabank",
                 []() { TriggerImportDialog(false); },
@@ -3864,7 +3950,8 @@ public:
                 0) > 0) {
             ++actions;
         }
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::Orchestration,
                 "RMF_EXPR_IMPORT_FOLDER",
                 "RMF：导入表达映射文件夹",
                 []() { TriggerBatchFolderImport(); },
@@ -3873,7 +3960,8 @@ public:
                 0) > 0) {
             ++actions;
         }
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                ModDomain::Orchestration,
                 "RMF_EXPR_TOGGLE_MOD",
                 "RMF：启用表达映射通道",
                 []() {
@@ -3888,6 +3976,30 @@ public:
             ++actions;
         }
 
+        midiChangedToken_ = EventBus::Subscribe("midi_editor.changed", [](const EventPayload&) {
+            ReaperBridge::PostUiTask([]() {
+                if (g_ui.hwnd && IsWindow(g_ui.hwnd) && IsWindowVisible(g_ui.hwnd)) {
+                    RefreshManagerAll();
+                }
+                InvalidateAllEditors();
+            });
+        });
+        projectStateToken_ = EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
+            const bool switched = ev.GetBool("project_switched", false);
+            ReaperBridge::PostUiTask([switched]() {
+                if (switched) {
+                    g_lastProject = ProjectContext::Snapshot().project;
+                    LoadProjectBindings();
+                }
+                SyncBoundTrackArticulationsToContext(switched);
+                if (switched) {
+                    InvalidateAllEditors();
+                }
+            });
+        });
+
+        g_lastProject = ProjectContext::Snapshot().project;
+        SyncBoundTrackArticulationsToContext(true);
         timerToken_ = ReaperBridge::AddTimerCallback([]() { OnTimerTick(); });
 
         SettingsUi::RegisterSection(SettingsSection{
@@ -3914,6 +4026,14 @@ public:
             ReaperBridge::RemoveTimerCallback(timerToken_);
             timerToken_ = 0;
         }
+        if (midiChangedToken_) {
+            EventBus::Unsubscribe(midiChangedToken_);
+            midiChangedToken_ = 0;
+        }
+        if (projectStateToken_) {
+            EventBus::Unsubscribe(projectStateToken_);
+            projectStateToken_ = 0;
+        }
         for (auto& rec : g_editors) {
             if (rec.subclassed && rec.midiViewHwnd && IsWindow(rec.midiViewHwnd)) {
                 RemoveWindowSubclass(rec.midiViewHwnd, ExprMidiViewSubclassProc, kExprMidiViewSubclassId);
@@ -3936,6 +4056,8 @@ public:
 
 private:
     uint64_t timerToken_ = 0;
+    EventBus::Token midiChangedToken_ = 0;
+    EventBus::Token projectStateToken_ = 0;
 };
 
 } // namespace
