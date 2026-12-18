@@ -146,7 +146,7 @@ struct MidiEditorSnapshot {
     MediaTrack* activeTrack = nullptr;
     int visibleTakeCount = 0;
     int editableTakeCount = 0;
-    bool activeItemOnlyFocus = false;
+    bool activeItemOnlyFocus = true;
     uint64_t version = 0;
     uint64_t visibleTakesVersion = 0;
 };
@@ -160,6 +160,13 @@ public:
     static bool IsActiveItemOnlyFocus() noexcept;
     static void SetActiveItemOnlyFocus(bool enabled, bool applyNow = true);
     static void ApplyActiveItemOnlyFocus(HWND editorHwnd);
+
+    // 共享多轨可见性 / 可编辑性 / 活动轨同步（基于官方 Action ID，零 AOB 脆性）
+    static bool SyncVisibleItems(HWND editorHwnd, const std::vector<MediaItem*>& items);
+    static bool SyncEditableItems(HWND editorHwnd, const std::vector<MediaItem*>& items);
+    static bool LockOtherTracksReadOnly(HWND editorHwnd, bool includeSameTrackItems = true);
+    static bool ActivateTrackInEditor(HWND editorHwnd, MediaTrack* track);
+    static void NotifyManualColorModeChange() noexcept;
     static void RefreshNow();
 };
 

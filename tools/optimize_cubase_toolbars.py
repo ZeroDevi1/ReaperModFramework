@@ -53,45 +53,39 @@ def replace_ini_section(text: str, section_name: str, new_body_lines: list[str])
 
 
 def build_main_toolbar_1() -> list[str]:
-    # 1:1 复刻 Cubase 14 主界面顶栏：全部统一扁平单色三态图标（零老旧彩色 REAPER v3 图标、零挤压文字按钮）
+    # 统一 Cubase / Studio One 主界面顶栏（全套自绘扁平矢量三态图标，零外部失效脚本）
     entries: list[tuple[str | None, str, int | None]] = [
-        # 1. 撤销 / 重做
-        ("toolbar_cubase_39.png", "40029 撤销", None),
-        ("toolbar_cubase_38.png", "40030 重做", None),
+        ("rmf_tb_undo.png", "40029 撤销", None),
+        ("rmf_tb_redo.png", "40030 重做", None),
         (None, "-1", None),
-        # 2. Cubase 全局状态区：M / S / R / W / A（统一字形粗细与扁平配色）
-        ("rmf_tb_mute_all.png", "40339 M 取消全部静音", None),
-        ("rmf_tb_solo_all.png", "40340 S 取消全部独奏", None),
-        ("toolbar_cubase_51.png", "40086 R 全局自动化读取", None),
-        ("toolbar_cubase_58.png", "40090 W 全局自动化写入", None),
-        ("toolbar_cubase_62.png", "40908 A 旁通全部自动化", 5),
+        ("rmf_tb_mute_all.png", "40339 取消全部静音", None),
+        ("rmf_tb_solo_all.png", "40340 取消全部独奏", None),
+        ("rmf_tb_auto_r.png", "40086 全局自动化读取", None),
+        ("rmf_tb_auto_w.png", "40090 全局自动化写入", None),
+        ("rmf_tb_auto_a.png", "40908 旁通全部自动化", 5),
         (None, "-1", None),
-        # 3. 核心编辑操作
-        ("toolbar_cubase_41.png", "40012 分割对象", None),
-        ("toolbar_cubase_14.png", "40362 粘合对象", None),
-        ("rmf_tb_erase.png", "40697 删除选中对象/包络点", None),
-        ("toolbar_cubase_19.png", "40183 静音选中对象", None),
-        ("toolbar_cubase_57.png", "_RSfe1bf0553d60e2f504fd56d950deb851eeb1d084 调色板", None),
+        ("rmf_tb_split.png", "40012 分割对象", None),
+        ("rmf_tb_glue.png", "40362 粘合对象", None),
+        ("rmf_tb_erase.png", "40697 删除选中对象", None),
+        ("rmf_tb_mute_item.png", "40183 静音选中对象", None),
+        ("rmf_tb_palette.png", "40357 轨道颜色", None),
         (None, "-1", None),
-        # 4. 磁力吸附、网格精度、节拍器、循环与走带辅助
-        ("rmf_tb_snap.png", "1157 磁力吸附开关", None),
-        ("toolbar_cubase_15.png", "_RS0cb3efd98a7774d07c59590428d364fbd9ae171e 网格精度", None),
-        ("rmf_tb_metro.png", "40364 节拍器开关", None),
+        ("rmf_tb_snap.png", "1157 磁力吸附", None),
+        ("rmf_tb_grid.png", "40071 网格设置", None),
+        ("rmf_tb_metro.png", "40364 节拍器", None),
         ("rmf_tb_loop.png", "40621 循环播放", None),
-        ("toolbar_cubase_36.png", "40036 播放自动滚屏", None),
-        ("rmf_tb_markers.png", "40326 标记/区域管理器", None),
+        ("rmf_tb_follow_play.png", "40036 播放滚屏", None),
+        ("rmf_tb_markers.png", "40326 标记管理器", None),
         (None, "-1", None),
-        # 5. RMF 作曲核心快捷区（高辨识度扁平矢量图标）
-        ("toolbar_cubase_50.png", "_RMF_INST_TOGGLE_MAIN 智能开关音源 (I)", None),
-        ("rmf_tb_chord.png", "_RMF_CT_OPEN_WORKBENCH 打开和弦轨道工作台", None),
-        ("toolbar_cubase_21.png", "40345 发送 Note-Off", None),
+        ("rmf_tb_instrument.png", "_RMF_INST_TOGGLE_MAIN 音源", None),
+        ("rmf_tb_chord.png", "_RMF_CT_OPEN_WORKBENCH 和弦工作台", None),
+        ("rmf_tb_panic.png", "40345 停止发声", None),
         (None, "-1", None),
-        # 6. Cubase 14 最右「窗口布局区」四连开关 + 控制室监听 + 性能监测
-        ("rmf_tb_zone_left.png", "40906 左区：轨道管理器", None),
-        ("rmf_tb_zone_bottom.png", "40078 下区：调音台 (Mixer)", None),
-        ("rmf_tb_zone_right.png", "50124 右区：媒体与音色库", None),
-        ("rmf_tb_zone_docker.png", "40279 窗口布局：切换停靠区", None),
-        ("toolbar_cubase_24.png", "41882 控制室：监听 FX 链", None),
+        ("rmf_tb_zone_left.png", "40906 轨道管理器", None),
+        ("rmf_tb_zone_bottom.png", "40078 调音台", None),
+        ("rmf_tb_zone_right.png", "50124 媒体库", None),
+        ("rmf_tb_zone_docker.png", "40279 停靠区", None),
+        ("rmf_tb_monitor_fx.png", "41882 监听 FX", None),
         ("rmf_tb_perf.png", "40240 性能监测", None),
     ]
 
@@ -109,33 +103,34 @@ def build_main_toolbar_1() -> list[str]:
 
 
 def build_midi_toolbar_1() -> list[str]:
-    # 1:1 复刻 Cubase 14 钢琴卷帘顶栏：全套扁平单色矢量三态图标（零挤压文字按钮、高辨识度高亮反馈）
+    # 统一 Cubase / Studio One 钢琴卷帘顶栏（全套自绘扁平矢量三态图标，零外部失效脚本）
     entries: list[tuple[str | None, str]] = [
-        # 1. 撤销 / 重做
-        ("toolbar_cubase_39.png", "40013 撤销"),
-        ("toolbar_cubase_38.png", "40014 重做"),
+        ("rmf_tb_undo.png", "40013 撤销"),
+        ("rmf_tb_redo.png", "40014 重做"),
         (None, "-1"),
-        # 2. Cubase 钢琴卷帘原生包络工具条（1~8 联动高亮）
-        ("rmf_tb_select.png", "_RMF_PRE_MIDI_TOOL_SELECT 对象选择 (1)"),
-        ("rmf_tb_pencil.png", "_RMF_PRE_MIDI_TOOL_PENCIL 画笔自动抽稀 (2)"),
-        ("rmf_tb_line.png", "_RMF_PRE_MIDI_TOOL_LINE 两点直线 (3)"),
-        ("rmf_tb_parabola.png", "_RMF_PRE_MIDI_TOOL_PARABOLA 两点抛物线 (4)"),
-        ("rmf_tb_sine.png", "_RMF_PRE_MIDI_TOOL_SINE 正弦波 (5)"),
-        ("rmf_tb_erase.png", "_RMF_PRE_MIDI_TOOL_ERASE 擦除工具 (8)"),
+        ("rmf_tb_select.png", "_RMF_PRE_MIDI_TOOL_SELECT 对象选择"),
+        ("rmf_tb_pencil.png", "_RMF_PRE_MIDI_TOOL_PENCIL 画笔"),
+        ("rmf_tb_line.png", "_RMF_PRE_MIDI_TOOL_LINE 直线"),
+        ("rmf_tb_parabola.png", "_RMF_PRE_MIDI_TOOL_PARABOLA 抛物线"),
+        ("rmf_tb_sine.png", "_RMF_PRE_MIDI_TOOL_SINE 正弦波"),
+        ("rmf_tb_erase.png", "_RMF_PRE_MIDI_TOOL_ERASE 擦除"),
         (None, "-1"),
-        # 3. 磁力吸附 / 网格 / 量化 / 步进输入 / CC 跟随音符
-        ("rmf_tb_snap.png", "1014 磁力吸附到网格"),
-        ("toolbar_cubase_15.png", "_RS7d3c_e8fa520f41e41b79c248c4e4aad6737352bf3ac7 网格精度"),
-        ("toolbar_quant_off.png", "_RS7d3c_01c1c9578170bbbfa4bbfd772e5eb5f701269f88 量化"),
-        ("toolbar_cubase_34.png", "40481 步进输入"),
-        ("toolbar_cubase_event_follow.png", "40472 CC 选择跟随音符"),
+        ("rmf_tb_focus_lock.png", "_RMF_MIDI_EDITOR_ACTIVE_ITEM_ONLY 仅编辑当前片段"),
+        ("rmf_tb_color_mode.png", "_RMF_MIDI_EDITOR_COLOR_BY_TRACK 按轨道着色"),
+        ("rmf_tb_item_lane.png", "40819 片段泳道"),
         (None, "-1"),
-        # 4. 作曲核心 & 窗口布局开关
-        ("toolbar_cubase_50.png", "_RMF_INST_TOGGLE_MIDI 智能开关音源 (I)"),
-        ("rmf_tb_scale.png", "_RMF_SA_MIDI_PICK_SCALE 音阶与调式助理"),
-        ("rmf_tb_zone_left.png", "40818 轨道列表（多轨可见）"),
-        ("toolbar_cubase_12.png", "_RS7d3c_d6c38dbd105c274d45496ee1b56d77777e720178 事件过滤"),
-        ("toolbar_cubase_21.png", "40435 发送 Note-Off"),
+        ("rmf_tb_snap.png", "1014 磁力吸附"),
+        ("rmf_tb_grid.png", "_RMF_MVP_MIDI_GRID_MENU 网格精度"),
+        ("rmf_tb_quantize.png", "40009 量化"),
+        ("rmf_tb_step.png", "40481 步进输入"),
+        ("rmf_tb_cc_follow.png", "40472 CC 跟随音符"),
+        (None, "-1"),
+        ("rmf_tb_instrument.png", "_RMF_INST_TOGGLE_MIDI 音源"),
+        ("rmf_tb_scale.png", "_RMF_SA_MIDI_PICK_SCALE 音阶助理"),
+        ("rmf_tb_zone_left.png", "_RMF_MVP_MIDI_TOGGLE 可见通道栏"),
+        ("rmf_tb_filter.png", "40762 事件过滤"),
+        ("rmf_tb_notation.png", "40954 乐谱视图"),
+        ("rmf_tb_panic.png", "40435 停止发声"),
     ]
 
     lines = ["default=2bcb4157b56ed885"]
@@ -147,27 +142,40 @@ def build_midi_toolbar_1() -> list[str]:
     return lines
 
 
-def update_keybindings(kb_path: Path) -> None:
+def update_keybindings(kb_path: Path) -> int:
     text = kb_path.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
 
-    # 移除冗余的主界面 1~5 与钢琴卷帘 1~4 鼠标模式切换绑定、以及旧的 I 键占位/RMF 旧绑定
+    registered_rs: set[str] = set()
+    for line in lines:
+        m = re.match(r"^(?:SCR|ACT)\s+\d+\s+\d+\s+(\S+)", line)
+        if m:
+            registered_rs.add("_" + m.group(1))
+
+    # 移除冗余的主界面 1~5 与钢琴卷帘 1~4 鼠标模式切换绑定、旧的 I/Q 键与 RMF 旧绑定
     remove_patterns = [
         re.compile(r"^KEY\s+1\s+(49|50|51|52|53)\s+_RS\S+\s+0\b"),
         re.compile(r"^KEY\s+1\s+(49|50|51|52)\s+_RS7d3c_\S+\s+32060\b"),
         re.compile(r"^KEY\s+1\s+73\s+\S+\s+(0|32060)\b"),
+        re.compile(r"^KEY\s+1\s+81\s+\S+\s+32060\b"),
         re.compile(r"^KEY\s+1\s+(49|50|51|52|53|54|55|56)\s+_RMF_PRE_MIDI_TOOL_\S+\s+32060\b"),
     ]
 
     filtered: list[str] = []
+    removed_orphans = 0
     for line in lines:
         if any(p.match(line) for p in remove_patterns):
+            continue
+        km = re.match(r"^KEY\s+\d+\s+\d+\s+(_RS\S+)\s+\d+", line)
+        if km and km.group(1) not in registered_rs:
+            removed_orphans += 1
             continue
         filtered.append(line)
 
     additions = [
         "KEY 1 73 _RMF_INST_TOGGLE_MAIN 0",
         "KEY 1 73 _RMF_INST_TOGGLE_MIDI 32060",
+        "KEY 1 81 40009 32060",
         "KEY 1 49 _RMF_PRE_MIDI_TOOL_SELECT 32060",
         "KEY 1 50 _RMF_PRE_MIDI_TOOL_PENCIL 32060",
         "KEY 1 51 _RMF_PRE_MIDI_TOOL_LINE 32060",
@@ -179,6 +187,7 @@ def update_keybindings(kb_path: Path) -> None:
     ]
     filtered.extend(additions)
     kb_path.write_text("\r\n".join(filtered) + "\r\n", encoding="utf-8")
+    return removed_orphans
 
 
 def update_reaper_ini_multitrack(ini_path: Path) -> None:
@@ -188,16 +197,27 @@ def update_reaper_ini_multitrack(ini_path: Path) -> None:
     lines = text.splitlines()
     out: list[str] = []
     updated = False
+    in_midiedit = False
     for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_midiedit = (stripped == "[midiedit]")
         if line.startswith("midieditor="):
             try:
                 val = int(line.split("=", 1)[1].strip())
             except ValueError:
                 val = 197377
-            # 保留单工程单编辑器(0x1) + 选中联动可见(0x100) + 避免自动将其他轨设为可编辑(0x20000)
-            # 关闭“选中联动可编辑”(0x200)与“默认令次要片段可编辑”(0x10000)，实现多轨可见但仅编辑当前选中轨
-            val = (val | 0x20101) & ~0x10200
+            # REAPER midieditor 位极性（部分为低电平有效 0=ON, 1=OFF）：
+            #   &0x1 = 1 (单工程单编辑器), &0x2 = 0
+            #   &0x100 = 0 (仅同轨可编辑 = ON)
+            #   &0x200 = 1 (选择联动可编辑 40891 = OFF)
+            #   &0x400 = 1 (选择联动可见性 40892 = OFF)
+            #   &0x1000 = 0 (默认次要项可编辑 42430 = OFF)
+            val = ((val & ~0x1102) | 0x601)
             out.append(f"midieditor={val}")
+            updated = True
+        elif in_midiedit and line.startswith("lastkeysnap="):
+            out.append("lastkeysnap=0")
             updated = True
         else:
             out.append(line)
@@ -228,13 +248,13 @@ def main() -> int:
     menu_text = replace_ini_section(menu_text, "Floating MIDI toolbar 1", build_midi_toolbar_1())
     menu_path.write_text(menu_text, encoding="utf-8")
 
-    update_keybindings(kb_path)
+    removed_orphans = update_keybindings(kb_path)
     update_reaper_ini_multitrack(ini_path)
 
     print(f"[ok] 原配置已备份至: {backup_dir}")
-    print("[ok] 已优化主界面顶栏 [Floating toolbar 1] 与钢琴卷帘顶栏 [Floating MIDI toolbar 1]")
-    print("[ok] 已配置多轨编辑：其他轨可作鬼音参考，仅允许编辑当前选中轨音符 (midieditor=0x20101)")
-    print("[ok] 已绑定快捷键: I = 主界面/钢琴卷帘智能开关音源；钢琴卷帘 1~8 = Cubase 原生包络工具")
+    print("[ok] 已重建主界面顶栏 [Floating toolbar 1] 与钢琴卷帘顶栏 [Floating MIDI toolbar 1]（全统一矢量图标、零死链）")
+    print("[ok] 已修正多轨只读位掩码并关闭 lastkeysnap（仅同轨可编辑 ON，选择联动可见/可编辑 OFF）")
+    print(f"[ok] 已清理孤立 _RS 快捷键 {removed_orphans} 条，并修复 Q=量化(40009)、I=音源、1~8=包络工具")
     return 0
 
 

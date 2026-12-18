@@ -94,7 +94,7 @@ struct ScaleRuntimeState {
     bool highlightTonic = true;
     bool highlightChordTones = true;
     bool freeInputMode = true;       // 开启时即使勾选底部「吸附到调式」也允许自由输入调外音（仅变色不强锁）
-    bool multiTrackNoteNames = true; // 开启时自动关闭 REAPER「仅活动片段显示音符名」(40956)，多轨视图所有轨道均显示音符名称
+    bool multiTrackNoteNames = false; // 默认仅活动片段显示音符名 (40956)，避免多轨只读参考时文字重叠
 };
 
 struct PackedRenderState {
@@ -1337,6 +1337,7 @@ void ShowQuickScalePickerMenu() {
         RepaintAllMidiEditors();
     } else if (chosen == 408) {
         if (HWND ed = FindAnyOpenMidiEditor(true); ed && MIDIEditor_OnCommand) {
+            MidiEditorContext::NotifyManualColorModeChange();
             const bool isTrack = (GetToggleCommandStateEx && GetToggleCommandStateEx(kMidiSectionId, kCmdColorByTrack) == 1);
             MIDIEditor_OnCommand(ed, isTrack ? kCmdColorByVelocity : kCmdColorByTrack);
             RepaintAllMidiEditors();
@@ -1477,6 +1478,7 @@ public:
             "RMF：钢琴卷帘 - 按轨道着色",
             []() {
                 if (HWND ed = FindAnyOpenMidiEditor(true); ed && MIDIEditor_OnCommand) {
+                    MidiEditorContext::NotifyManualColorModeChange();
                     const bool isTrack = (GetToggleCommandStateEx && GetToggleCommandStateEx(kMidiSectionId, kCmdColorByTrack) == 1);
                     MIDIEditor_OnCommand(ed, isTrack ? kCmdColorByVelocity : kCmdColorByTrack);
                     RepaintAllMidiEditors();
@@ -1650,7 +1652,7 @@ public:
             g_saState.highlightTonic = state.GetBool("sa_highlight_tonic", true);
             g_saState.highlightChordTones = state.GetBool("sa_highlight_chord_tones", true);
             g_saState.freeInputMode = state.GetBool("sa_free_input_mode", true);
-            g_saState.multiTrackNoteNames = state.GetBool("sa_multitrack_note_names", true);
+            g_saState.multiTrackNoteNames = state.GetBool("sa_multitrack_note_names", false);
             PublishPackedRenderStateLocked();
         }
         RepaintAllMidiEditors();

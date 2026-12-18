@@ -218,6 +218,128 @@ def _draw_perf(d: ImageDraw.ImageDraw, fg, _active):
     d.rectangle([_p(18.6, 10), _p(21.1, 21)], fill=fg)
 
 
+def _draw_undo(d: ImageDraw.ImageDraw, fg, _active):
+    w = int(2.0 * S)
+    d.arc([_p(8.5, 10.5), _p(22.5, 23.5)], start=190, end=20, fill=fg, width=w)
+    d.polygon([_p(6.2, 13.0), _p(11.8, 9.2), _p(11.8, 16.5)], fill=fg)
+
+
+def _draw_redo(d: ImageDraw.ImageDraw, fg, _active):
+    w = int(2.0 * S)
+    d.arc([_p(7.5, 10.5), _p(21.5, 23.5)], start=160, end=350, fill=fg, width=w)
+    d.polygon([_p(23.8, 13.0), _p(18.2, 9.2), _p(18.2, 16.5)], fill=fg)
+
+
+def _draw_split(d: ImageDraw.ImageDraw, fg, _active):
+    w = int(1.9 * S)
+    d.line([_p(15, 6), _p(15, 24)], fill=fg, width=w)
+    d.rounded_rectangle([_p(6.5, 10), _p(12.2, 20)], radius=1.5 * S, outline=fg, width=int(1.6 * S))
+    d.rounded_rectangle([_p(17.8, 10), _p(23.5, 20)], radius=1.5 * S, outline=fg, width=int(1.6 * S))
+
+
+def _draw_glue(d: ImageDraw.ImageDraw, fg, _active):
+    d.rounded_rectangle([_p(6.5, 10), _p(23.5, 20)], radius=2 * S, outline=fg, width=int(1.8 * S))
+    d.line([_p(11.5, 15), _p(18.5, 15)], fill=fg, width=int(2.0 * S))
+    d.ellipse([_p(9.8, 13.3), _p(13.2, 16.7)], fill=fg)
+    d.ellipse([_p(16.8, 13.3), _p(20.2, 16.7)], fill=fg)
+
+
+def _draw_mute_item(d: ImageDraw.ImageDraw, fg, _active):
+    d.rounded_rectangle([_p(6.5, 8.5), _p(23.5, 21.5)], radius=2 * S, outline=fg, width=int(1.7 * S))
+    d.line([_p(8.5, 20.0), _p(21.5, 10.0)], fill=fg, width=int(2.0 * S))
+
+
+def _draw_palette(d: ImageDraw.ImageDraw, fg, _active):
+    d.ellipse([_p(6.5, 6.5), _p(23.5, 23.5)], outline=fg, width=int(1.8 * S))
+    for cx, cy in ((11.5, 11.5), (16.5, 10.5), (19.0, 14.8), (11.5, 16.8)):
+        d.ellipse([_p(cx - 1.5, cy - 1.5), _p(cx + 1.5, cy + 1.5)], fill=fg)
+
+
+def _draw_grid(d: ImageDraw.ImageDraw, fg, _active):
+    w = int(1.6 * S)
+    for pos in (9.0, 15.0, 21.0):
+        d.line([_p(pos, 6.5), _p(pos, 23.5)], fill=fg, width=w)
+        d.line([_p(6.5, pos), _p(23.5, pos)], fill=fg, width=w)
+
+
+def _draw_quantize(d: ImageDraw.ImageDraw, fg, _active):
+    font = _load_bold_font(15 * S)
+    bbox = d.textbbox((0, 0), "Q", font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    d.text(((CELL - tw) / 2 - bbox[0], (CELL - th) / 2 - bbox[1] - S), "Q", fill=fg, font=font)
+
+
+def _draw_step_input(d: ImageDraw.ImageDraw, fg, _active):
+    d.ellipse([_p(10.0, 10.0), _p(20.0, 20.0)], outline=fg, width=int(2.0 * S))
+    d.ellipse([_p(12.8, 12.8), _p(17.2, 17.2)], fill=fg)
+
+
+def _draw_cc_follow(d: ImageDraw.ImageDraw, fg, _active):
+    d.rounded_rectangle([_p(7.0, 8.0), _p(17.5, 12.5)], radius=1.2 * S, fill=fg)
+    d.line([_p(9.0, 22.0), _p(9.0, 15.0)], fill=fg, width=int(2.0 * S))
+    d.line([_p(15.0, 22.0), _p(15.0, 17.0)], fill=fg, width=int(2.0 * S))
+    d.line([_p(21.0, 22.0), _p(21.0, 14.0)], fill=fg, width=int(2.0 * S))
+    d.line([_p(6.5, 22.0), _p(23.5, 22.0)], fill=fg, width=int(1.4 * S))
+
+
+def _draw_instrument(d: ImageDraw.ImageDraw, fg, _active):
+    # 极简钢琴键盘图标
+    d.rounded_rectangle([_p(6.0, 8.0), _p(24.0, 22.0)], radius=2 * S, outline=fg, width=int(1.7 * S))
+    for x in (10.5, 15.0, 19.5):
+        d.line([_p(x, 8.5), _p(x, 21.5)], fill=fg, width=int(1.3 * S))
+    for x in (9.0, 13.5, 18.0):
+        d.rectangle([_p(x, 8.5), _p(x + 2.8, 15.8)], fill=fg)
+
+
+def _draw_filter(d: ImageDraw.ImageDraw, fg, _active):
+    pts = [_p(6.5, 7.5), _p(23.5, 7.5), _p(17.2, 15.0), _p(17.2, 22.0), _p(12.8, 20.0), _p(12.8, 15.0)]
+    d.polygon(pts, outline=fg, width=int(1.7 * S))
+
+
+def _draw_panic(d: ImageDraw.ImageDraw, fg, _active):
+    d.ellipse([_p(6.5, 6.5), _p(23.5, 23.5)], outline=fg, width=int(1.8 * S))
+    d.rectangle([_p(13.8, 10.2), _p(16.2, 16.5)], fill=fg)
+    d.rectangle([_p(13.8, 18.2), _p(16.2, 20.4)], fill=fg)
+
+
+def _draw_follow_play(d: ImageDraw.ImageDraw, fg, _active):
+    d.line([_p(15.0, 6.5), _p(15.0, 23.5)], fill=fg, width=int(1.9 * S))
+    d.polygon([_p(8.0, 15.0), _p(12.5, 11.5), _p(12.5, 18.5)], fill=fg)
+    d.polygon([_p(22.0, 15.0), _p(17.5, 11.5), _p(17.5, 18.5)], fill=fg)
+
+
+def _draw_monitor_fx(d: ImageDraw.ImageDraw, fg, _active):
+    d.polygon([_p(7.5, 12.0), _p(11.5, 12.0), _p(16.0, 8.2), _p(16.0, 21.8), _p(11.5, 18.0), _p(7.5, 18.0)], fill=fg)
+    d.arc([_p(15.5, 10.5), _p(21.0, 19.5)], start=-50, end=50, fill=fg, width=int(1.8 * S))
+    d.arc([_p(17.5, 8.0), _p(24.0, 22.0)], start=-55, end=55, fill=fg, width=int(1.6 * S))
+
+
+def _draw_focus_lock(d: ImageDraw.ImageDraw, fg, _active):
+    # Cubase 仅编辑激活片段：背景淡条 + 前景锁扣
+    d.rounded_rectangle([_p(8.5, 13.5), _p(21.5, 22.5)], radius=2 * S, fill=fg)
+    d.arc([_p(10.5, 7.0), _p(19.5, 16.5)], start=180, end=360, fill=fg, width=int(2.1 * S))
+
+
+def _draw_color_mode(d: ImageDraw.ImageDraw, fg, _active):
+    # 三个重叠色块条（按轨道/力度着色切换）
+    d.rounded_rectangle([_p(6.5, 8.0), _p(19.5, 11.8)], radius=1.2 * S, fill=fg)
+    d.rounded_rectangle([_p(10.5, 13.2), _p(23.5, 17.0)], radius=1.2 * S, outline=fg, width=int(1.6 * S))
+    d.rounded_rectangle([_p(6.5, 18.4), _p(18.5, 22.2)], radius=1.2 * S, fill=fg)
+
+
+def _draw_item_lane(d: ImageDraw.ImageDraw, fg, _active):
+    d.rounded_rectangle([_p(6.0, 7.0), _p(24.0, 23.0)], radius=2 * S, outline=fg, width=int(1.7 * S))
+    d.rectangle([_p(7.5, 8.8), _p(22.5, 12.6)], fill=fg)
+    d.line([_p(7.5, 15.0), _p(22.5, 15.0)], fill=fg, width=int(1.2 * S))
+
+
+def _draw_notation(d: ImageDraw.ImageDraw, fg, _active):
+    # 极简八分音符
+    d.line([_p(16.5, 8.0), _p(16.5, 19.5)], fill=fg, width=int(2.0 * S))
+    d.line([_p(16.5, 8.0), _p(21.5, 10.5)], fill=fg, width=int(2.2 * S))
+    d.ellipse([_p(10.5, 17.0), _p(17.5, 22.0)], fill=fg)
+
+
 def generate_all_icons(icon_dir: Path) -> list[str]:
     icon_dir.mkdir(parents=True, exist_ok=True)
     specs = {
@@ -240,6 +362,28 @@ def generate_all_icons(icon_dir: Path) -> list[str]:
         "rmf_tb_zone_right.png": (_draw_zone("right"), COL_ACTIVE_BLUE),
         "rmf_tb_zone_docker.png": (_draw_zone("all"), COL_ACTIVE_BLUE),
         "rmf_tb_perf.png": (_draw_perf, COL_ACTIVE_GREEN),
+        "rmf_tb_undo.png": (_draw_undo, COL_ACTIVE_BLUE),
+        "rmf_tb_redo.png": (_draw_redo, COL_ACTIVE_BLUE),
+        "rmf_tb_split.png": (_draw_split, COL_ACTIVE_BLUE),
+        "rmf_tb_glue.png": (_draw_glue, COL_ACTIVE_BLUE),
+        "rmf_tb_mute_item.png": (_draw_mute_item, COL_ACTIVE_RED),
+        "rmf_tb_palette.png": (_draw_palette, COL_ACTIVE_AMBER),
+        "rmf_tb_grid.png": (_draw_grid, COL_ACTIVE_BLUE),
+        "rmf_tb_quantize.png": (_draw_quantize, COL_ACTIVE_BLUE),
+        "rmf_tb_step.png": (_draw_step_input, COL_ACTIVE_RED),
+        "rmf_tb_cc_follow.png": (_draw_cc_follow, COL_ACTIVE_BLUE),
+        "rmf_tb_instrument.png": (_draw_instrument, COL_ACTIVE_AMBER),
+        "rmf_tb_filter.png": (_draw_filter, COL_ACTIVE_BLUE),
+        "rmf_tb_panic.png": (_draw_panic, COL_ACTIVE_RED),
+        "rmf_tb_follow_play.png": (_draw_follow_play, COL_ACTIVE_BLUE),
+        "rmf_tb_monitor_fx.png": (_draw_monitor_fx, COL_ACTIVE_AMBER),
+        "rmf_tb_auto_r.png": (_draw_letter_badge("R"), COL_ACTIVE_GREEN),
+        "rmf_tb_auto_w.png": (_draw_letter_badge("W"), COL_ACTIVE_RED),
+        "rmf_tb_auto_a.png": (_draw_letter_badge("A"), COL_ACTIVE_AMBER),
+        "rmf_tb_focus_lock.png": (_draw_focus_lock, COL_ACTIVE_AMBER),
+        "rmf_tb_color_mode.png": (_draw_color_mode, COL_ACTIVE_BLUE),
+        "rmf_tb_item_lane.png": (_draw_item_lane, COL_ACTIVE_BLUE),
+        "rmf_tb_notation.png": (_draw_notation, COL_ACTIVE_BLUE),
     }
     written: list[str] = []
     for name, (fn, col) in specs.items():

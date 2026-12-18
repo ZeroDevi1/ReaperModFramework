@@ -8,6 +8,7 @@
 #define REAPERAPI_WANT_AddMediaItemToTrack
 #define REAPERAPI_WANT_AddProjectMarker2
 #define REAPERAPI_WANT_AddTakeToMediaItem
+#define REAPERAPI_WANT_ColorFromNative
 #define REAPERAPI_WANT_ColorToNative
 #define REAPERAPI_WANT_CountEnvelopePoints
 #define REAPERAPI_WANT_CountMediaItems
@@ -125,6 +126,7 @@
 #define REAPERAPI_WANT_SetMediaItemTakeInfo_Value
 #define REAPERAPI_WANT_SetMediaItemTake_Source
 #define REAPERAPI_WANT_SetMediaTrackInfo_Value
+#define REAPERAPI_WANT_SetMIDIEditorGrid
 #define REAPERAPI_WANT_SetOnlyTrackSelected
 #define REAPERAPI_WANT_SetProjExtState
 #define REAPERAPI_WANT_SetTempoTimeSigMarker

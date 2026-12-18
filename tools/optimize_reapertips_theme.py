@@ -225,10 +225,10 @@ def patch_velocity_colormap_png(data: bytes) -> bytes:
     half = h // 2  # 65px 未选中 + 65px 选中
     for x in range(128):
         base = _cubase_velocity_rgb(x)
-        # 未选中（y = 0 .. half-1）：柔和立体渐变 + 细深边框
-        border_un = tuple(max(0, int(c * 0.58)) for c in base)
-        top_un = tuple(min(255, int(c * 1.10 + 10)) for c in base)
-        bot_un = tuple(max(0, int(c * 0.88)) for c in base)
+        # 未选中（y = 0 .. half-1）：柔和立体渐变 + 清晰深色细边框（增强活动轨与只读淡化轨边界反差）
+        border_un = tuple(max(0, int(c * 0.36)) for c in base)
+        top_un = tuple(min(255, int(c * 1.12 + 8)) for c in base)
+        bot_un = tuple(max(0, int(c * 0.84)) for c in base)
         for y in range(half):
             if y == 0 or y == half - 1:
                 rgb = border_un

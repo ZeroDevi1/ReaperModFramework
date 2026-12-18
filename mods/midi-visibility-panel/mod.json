@@ -1,0 +1,13 @@
+{
+  "id": "midi-visibility-panel",
+  "displayName": "可见通道面板 (MIDI Visibility Panel)",
+  "version": "1.0.0",
+  "priority": 30,
+  "enabled": true,
+  "description": "在钢琴卷帘左侧内嵌原生 Win32 可见通道面板（支持勾选只读参考、单击切换活动轨、独立锁/M/S 与拖拽调宽），并提供快速网格精度菜单。",
+  "native": {
+    "sources": [
+      "native/midi_visibility_panel_mod.cpp"
+    ]
+  }
+}

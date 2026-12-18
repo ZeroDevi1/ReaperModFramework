@@ -15,14 +15,23 @@
 namespace rmf {
 namespace {
 
+constexpr int kMainCmdUnselectAllItems = 40289;     // Item: Unselect all items
+constexpr int kMainCmdOpenInMidiEditor = 40153;     // Item: Open in built-in MIDI editor
 constexpr int kMidiSectionId = 32060;
 constexpr int kMidiCmdModePianoRoll = 40042;
 constexpr int kMidiCmdModeNamedNotes = 40043;
 constexpr int kMidiCmdModeEventList = 40056;
 constexpr int kMidiCmdModeNotation = 40954;
-constexpr int kMidiCmdTrackListLinkEdit = 40891;    // Options: MIDI track list selection is linked to editability
-constexpr int kMidiCmdAvoidOtherTrackEdit = 40901;  // Options: Avoid setting MIDI items on other tracks editable
-constexpr int kMidiCmdSecondaryEditableDef = 42430; // Options: Make secondary items editable by default
+constexpr int kMidiCmdColorByVelocity = 40738;      // View: Color notes by velocity
+constexpr int kMidiCmdColorByTrack = 40768;         // View: Color notes by track
+constexpr int kMidiCmdActiveFollowsItemSel = 40826; // Active MIDI item follows media item selection
+constexpr int kMidiCmdTrackListLinkEdit = 40891;    // Selection is linked to editability
+constexpr int kMidiCmdTrackListLinkVis = 40892;     // Selection is linked to visibility
+constexpr int kMidiCmdAvoidOtherTrackEdit = 40901;  // Avoid setting MIDI items on other tracks editable
+constexpr int kMidiCmdActiveOnlyNoteNames = 40956;  // Show velocity and names only on the active media item
+constexpr int kMidiCmdSecondaryEditableDef = 42430; // Make secondary items editable by default
+constexpr int kMidiCmdNoCCNonEditable = 42468;      // Do not show CC events in non-editable contexts
+constexpr int kMidiCmdNoCCSecondary = 42475;        // Do not show CC events in secondary contexts
 constexpr UINT_PTR kDarkLvHeaderSubclassId = 0x524D4844u;
 
 std::mutex g_projMutex;
@@ -41,7 +50,10 @@ std::mutex g_midiMutex;
 MidiEditorSnapshot g_midi;
 std::vector<MediaItem_Take*> g_visibleTakes;
 std::vector<MediaItem_Take*> g_editableTakes;
-std::atomic<bool> g_activeItemOnlyFocus{false};
+std::atomic<bool> g_activeItemOnlyFocus{true};
+std::atomic<bool> g_inMidiSync{false};
+std::atomic<bool> g_autoSwitchedToTrackColor{false};
+std::atomic<bool> g_userPinnedColorMode{false};
 
 std::mutex g_cmdMutex;
 std::vector<RegisteredCommand> g_commands;
@@ -112,20 +124,101 @@ MidiViewMode QueryMidiViewMode(HWND ed, HWND scoreViewHwnd) noexcept {
     return MidiViewMode::PianoRoll;
 }
 
-void EnforceActiveItemOnlyOnEditor(HWND ed) {
+bool SetMidiToggle(HWND ed, int cmd, bool wantOn) noexcept {
+    if (!ed || !IsWindow(ed) || !GetToggleCommandStateEx || !MIDIEditor_OnCommand) return false;
+    const int cur = GetToggleCommandStateEx(kMidiSectionId, cmd);
+    if (cur == -1) return false;
+    if ((cur == 1) != wantOn) {
+        return MIDIEditor_OnCommand(ed, cmd);
+    }
+    return true;
+}
+
+std::vector<MediaItem*> SaveSelectedItems(ReaProject* proj) {
+    std::vector<MediaItem*> saved;
+    if (!CountSelectedMediaItems || !GetSelectedMediaItem) return saved;
+    const int n = CountSelectedMediaItems(proj);
+    saved.reserve(static_cast<size_t>((std::max)(0, n)));
+    for (int i = 0; i < n; ++i) {
+        if (MediaItem* it = GetSelectedMediaItem(proj, i)) {
+            saved.push_back(it);
+        }
+    }
+    return saved;
+}
+
+void RestoreSelectedItems(ReaProject* proj, const std::vector<MediaItem*>& items) {
+    if (Main_OnCommandEx) {
+        Main_OnCommandEx(kMainCmdUnselectAllItems, 0, proj);
+    }
+    if (!SetMediaItemSelected) return;
+    for (MediaItem* it : items) {
+        if (it) SetMediaItemSelected(it, true);
+    }
+}
+
+void RefreshMidiEditorSnapshot(bool fullTakeEnum);
+
+int CountDistinctTracks(const std::vector<MediaItem_Take*>& takes) noexcept {
+    if (!GetMediaItemTake_Track || takes.empty()) return 0;
+    std::vector<MediaTrack*> tracks;
+    tracks.reserve(takes.size());
+    for (MediaItem_Take* tk : takes) {
+        if (!tk) continue;
+        if (MediaTrack* tr = GetMediaItemTake_Track(tk)) {
+            if (std::find(tracks.begin(), tracks.end(), tr) == tracks.end()) {
+                tracks.push_back(tr);
+            }
+        }
+    }
+    return static_cast<int>(tracks.size());
+}
+
+void SyncMultiTrackVisualClarity(HWND ed, int visibleTrackCount) {
     if (!ed || !IsWindow(ed) || !GetToggleCommandStateEx || !MIDIEditor_OnCommand) return;
 
-    // 1. 开启「避免将其他轨道上的对象设为可编辑」
-    if (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdAvoidOtherTrackEdit) == 0) {
-        MIDIEditor_OnCommand(ed, kMidiCmdAvoidOtherTrackEdit);
+    const bool multi = visibleTrackCount > 1;
+    // 始终隔离次要/不可编辑轨道的 CC 与力度栏，避免多轨叠加糊成一团
+    SetMidiToggle(ed, kMidiCmdNoCCNonEditable, true);
+    SetMidiToggle(ed, kMidiCmdNoCCSecondary, true);
+
+    if (multi && !StateStore::GetBool("sa_multitrack_note_names", false)) {
+        SetMidiToggle(ed, kMidiCmdActiveOnlyNoteNames, true);
     }
-    // 2. 关闭「默认让次要对象可编辑」
-    if (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdSecondaryEditableDef) == 1) {
-        MIDIEditor_OnCommand(ed, kMidiCmdSecondaryEditableDef);
+
+    if (!g_userPinnedColorMode.load(std::memory_order_acquire) &&
+        StateStore::GetBool("midi_auto_color_by_track_multitrack", true)) {
+        const bool isTrackColor = (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdColorByTrack) == 1);
+        if (multi && !isTrackColor) {
+            if (MIDIEditor_OnCommand(ed, kMidiCmdColorByTrack)) {
+                g_autoSwitchedToTrackColor.store(true, std::memory_order_release);
+            }
+        } else if (!multi && g_autoSwitchedToTrackColor.load(std::memory_order_acquire) && isTrackColor) {
+            if (MIDIEditor_OnCommand(ed, kMidiCmdColorByVelocity)) {
+                g_autoSwitchedToTrackColor.store(false, std::memory_order_release);
+            }
+        }
     }
-    // 3. 关闭「选择与可编辑性联动」
-    if (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdTrackListLinkEdit) == 1) {
-        MIDIEditor_OnCommand(ed, kMidiCmdTrackListLinkEdit);
+}
+
+void EnforceActiveItemOnlyOnEditor(HWND ed, MidiViewMode mode, bool lockExistingOthers) {
+    if (!ed || !IsWindow(ed) || !GetToggleCommandStateEx || !MIDIEditor_OnCommand) return;
+    if (g_inMidiSync.load(std::memory_order_acquire)) return;
+
+    // 1. 避免自动将其他轨道设为可编辑
+    SetMidiToggle(ed, kMidiCmdAvoidOtherTrackEdit, true);
+    // 2. 默认不让次要对象可编辑
+    SetMidiToggle(ed, kMidiCmdSecondaryEditableDef, false);
+    // 3. 关闭选择与可编辑性联动（40891）
+    SetMidiToggle(ed, kMidiCmdTrackListLinkEdit, false);
+    // 4. 关闭选择与可见性联动（40892），防止切轨隐藏参考轨
+    SetMidiToggle(ed, kMidiCmdTrackListLinkVis, false);
+    // 5. 仅在活动轨道显示 CC/力度
+    SetMidiToggle(ed, kMidiCmdNoCCNonEditable, true);
+    SetMidiToggle(ed, kMidiCmdNoCCSecondary, true);
+
+    if (lockExistingOthers && mode == MidiViewMode::PianoRoll) {
+        MidiEditorContext::LockOtherTracksReadOnly(ed, true);
     }
 }
 
@@ -238,6 +331,7 @@ void RefreshProjectSnapshot() {
 }
 
 void RefreshMidiEditorSnapshot(bool fullTakeEnum) {
+    if (g_inMidiSync.load(std::memory_order_acquire)) return;
     HWND ed = MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr;
     if (ed && !IsWindow(ed)) ed = nullptr;
 
@@ -340,8 +434,22 @@ void RefreshMidiEditorSnapshot(bool fullTakeEnum) {
         }
     }
 
-    if (ed && g_activeItemOnlyFocus.load(std::memory_order_acquire) && (editorChanged || activeTakeChanged)) {
-        EnforceActiveItemOnlyOnEditor(ed);
+    int visTrackCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_midiMutex);
+        visTrackCount = CountDistinctTracks(g_visibleTakes);
+    }
+
+    if (ed && (editorChanged || activeTakeChanged)) {
+        if (g_activeItemOnlyFocus.load(std::memory_order_acquire)) {
+            EnforceActiveItemOnlyOnEditor(ed, mode, true);
+        } else {
+            // 即使关闭专注模式，也保持 40892 关闭以避免切轨丢失参考轨
+            SetMidiToggle(ed, kMidiCmdTrackListLinkVis, false);
+        }
+    }
+    if (ed && mode == MidiViewMode::PianoRoll && (editorChanged || visibleTakesChanged || activeTakeChanged)) {
+        SyncMultiTrackVisualClarity(ed, visTrackCount);
     }
 
     if (modeChanged) {
@@ -687,8 +795,187 @@ void MidiEditorContext::SetActiveItemOnlyFocus(bool enabled, bool applyNow) {
 void MidiEditorContext::ApplyActiveItemOnlyFocus(HWND editorHwnd) {
     if (!editorHwnd && MIDIEditor_GetActive) editorHwnd = MIDIEditor_GetActive();
     if (editorHwnd && IsWindow(editorHwnd)) {
-        EnforceActiveItemOnlyOnEditor(editorHwnd);
+        const MidiEditorSnapshot snap = Snapshot();
+        EnforceActiveItemOnlyOnEditor(editorHwnd, snap.mode, true);
     }
+}
+
+bool MidiEditorContext::SyncVisibleItems(HWND editorHwnd, const std::vector<MediaItem*>& items) {
+    if (!editorHwnd && MIDIEditor_GetActive) editorHwnd = MIDIEditor_GetActive();
+    if (!editorHwnd || !IsWindow(editorHwnd) || !SetMediaItemSelected || !MIDIEditor_OnCommand) return false;
+    if (items.empty()) return false;
+    if (g_inMidiSync.exchange(true, std::memory_order_acq_rel)) return false;
+
+    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    const auto savedSel = SaveSelectedItems(proj);
+    const bool prevFollow = GetToggleCommandStateEx &&
+                            GetToggleCommandStateEx(kMidiSectionId, kMidiCmdActiveFollowsItemSel) == 1;
+
+    if (PreventUIRefresh) PreventUIRefresh(1);
+    SetMidiToggle(editorHwnd, kMidiCmdAvoidOtherTrackEdit, true);
+    SetMidiToggle(editorHwnd, kMidiCmdSecondaryEditableDef, false);
+    SetMidiToggle(editorHwnd, kMidiCmdTrackListLinkEdit, false);
+    SetMidiToggle(editorHwnd, kMidiCmdTrackListLinkVis, false);
+    SetMidiToggle(editorHwnd, kMidiCmdActiveFollowsItemSel, false);
+
+    if (Main_OnCommandEx) Main_OnCommandEx(kMainCmdUnselectAllItems, 0, proj);
+    for (MediaItem* it : items) {
+        if (it) SetMediaItemSelected(it, true);
+    }
+    SetMidiToggle(editorHwnd, kMidiCmdTrackListLinkVis, true);
+    if (UpdateArrange) UpdateArrange();
+    SetMidiToggle(editorHwnd, kMidiCmdTrackListLinkVis, false);
+
+    RestoreSelectedItems(proj, savedSel);
+    SetMidiToggle(editorHwnd, kMidiCmdActiveFollowsItemSel, prevFollow);
+    if (PreventUIRefresh) PreventUIRefresh(-1);
+
+    g_inMidiSync.store(false, std::memory_order_release);
+    RefreshNow();
+    return true;
+}
+
+bool MidiEditorContext::SyncEditableItems(HWND editorHwnd, const std::vector<MediaItem*>& items) {
+    if (!editorHwnd && MIDIEditor_GetActive) editorHwnd = MIDIEditor_GetActive();
+    if (!editorHwnd || !IsWindow(editorHwnd) || !SetMediaItemSelected || !MIDIEditor_OnCommand) return false;
+    if (items.empty()) return false;
+    if (g_inMidiSync.exchange(true, std::memory_order_acq_rel)) return false;
+
+    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    const auto savedSel = SaveSelectedItems(proj);
+    const bool prevFollow = GetToggleCommandStateEx &&
+                            GetToggleCommandStateEx(kMidiSectionId, kMidiCmdActiveFollowsItemSel) == 1;
+
+    if (PreventUIRefresh) PreventUIRefresh(1);
+    SetMidiToggle(editorHwnd, kMidiCmdTrackListLinkVis, false);
+    SetMidiToggle(editorHwnd, kMidiCmdTrackListLinkEdit, false);
+    SetMidiToggle(editorHwnd, kMidiCmdActiveFollowsItemSel, false);
+
+    if (Main_OnCommandEx) Main_OnCommandEx(kMainCmdUnselectAllItems, 0, proj);
+    for (MediaItem* it : items) {
+        if (it) SetMediaItemSelected(it, true);
+    }
+    SetMidiToggle(editorHwnd, kMidiCmdTrackListLinkEdit, true);
+    if (UpdateArrange) UpdateArrange();
+    SetMidiToggle(editorHwnd, kMidiCmdTrackListLinkEdit, false);
+
+    RestoreSelectedItems(proj, savedSel);
+    SetMidiToggle(editorHwnd, kMidiCmdActiveFollowsItemSel, prevFollow);
+    if (PreventUIRefresh) PreventUIRefresh(-1);
+
+    g_inMidiSync.store(false, std::memory_order_release);
+    RefreshNow();
+    return true;
+}
+
+bool MidiEditorContext::LockOtherTracksReadOnly(HWND editorHwnd, bool includeSameTrackItems) {
+    if (!editorHwnd && MIDIEditor_GetActive) editorHwnd = MIDIEditor_GetActive();
+    if (!editorHwnd || !IsWindow(editorHwnd) || !MIDIEditor_GetTake || !MIDIEditor_EnumTakes) return false;
+    if (!GetMediaItemTake_Item || !GetMediaItemTake_Track) return false;
+
+    MediaItem_Take* activeTake = MIDIEditor_GetTake(editorHwnd);
+    if (!activeTake) return false;
+    MediaItem* activeItem = GetMediaItemTake_Item(activeTake);
+    MediaTrack* activeTrack = GetMediaItemTake_Track(activeTake);
+    if (!activeItem || !activeTrack) return false;
+
+    bool hasOtherEditable = false;
+    std::vector<MediaItem*> keepEditable;
+    keepEditable.push_back(activeItem);
+
+    for (int i = 0; i < 256; ++i) {
+        MediaItem_Take* tk = MIDIEditor_EnumTakes(editorHwnd, i, true);
+        if (!tk) break;
+        MediaTrack* tr = GetMediaItemTake_Track(tk);
+        MediaItem* it = GetMediaItemTake_Item(tk);
+        if (!tr || !it) continue;
+        if (tr != activeTrack) {
+            hasOtherEditable = true;
+        } else if (includeSameTrackItems && std::find(keepEditable.begin(), keepEditable.end(), it) == keepEditable.end()) {
+            keepEditable.push_back(it);
+        }
+    }
+
+    if (!hasOtherEditable) return true;
+    return SyncEditableItems(editorHwnd, keepEditable);
+}
+
+bool MidiEditorContext::ActivateTrackInEditor(HWND editorHwnd, MediaTrack* track) {
+    if (!track || !CountTrackMediaItems || !GetTrackMediaItem || !GetActiveTake || !TakeIsMIDI) return false;
+    if (!editorHwnd && MIDIEditor_GetActive) editorHwnd = MIDIEditor_GetActive();
+    if (!editorHwnd || !IsWindow(editorHwnd)) return false;
+
+    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    const double curSec = GetCursorPositionEx ? GetCursorPositionEx(proj) : 0.0;
+
+    MediaItem* bestItem = nullptr;
+    double bestDist = 1e30;
+    const int n = CountTrackMediaItems(track);
+    for (int i = 0; i < n; ++i) {
+        MediaItem* it = GetTrackMediaItem(track, i);
+        if (!it) continue;
+        MediaItem_Take* tk = GetActiveTake(it);
+        if (!tk || !TakeIsMIDI(tk)) continue;
+        const double pos = GetMediaItemInfo_Value ? GetMediaItemInfo_Value(it, "D_POSITION") : 0.0;
+        const double len = GetMediaItemInfo_Value ? GetMediaItemInfo_Value(it, "D_LENGTH") : 0.0;
+        double dist = 0.0;
+        if (curSec < pos) dist = pos - curSec;
+        else if (curSec > pos + len) dist = curSec - (pos + len);
+        if (!bestItem || dist < bestDist) {
+            bestItem = it;
+            bestDist = dist;
+        }
+    }
+    if (!bestItem) return false;
+
+    // 保留现有全部可见项，确保目标项也在可见集合内
+    std::vector<MediaItem*> desiredVisible;
+    if (MIDIEditor_EnumTakes && GetMediaItemTake_Item) {
+        for (int i = 0; i < 256; ++i) {
+            MediaItem_Take* tk = MIDIEditor_EnumTakes(editorHwnd, i, false);
+            if (!tk) break;
+            if (MediaItem* it = GetMediaItemTake_Item(tk)) {
+                if (std::find(desiredVisible.begin(), desiredVisible.end(), it) == desiredVisible.end()) {
+                    desiredVisible.push_back(it);
+                }
+            }
+        }
+    }
+    if (std::find(desiredVisible.begin(), desiredVisible.end(), bestItem) == desiredVisible.end()) {
+        desiredVisible.push_back(bestItem);
+    }
+
+    SyncVisibleItems(editorHwnd, desiredVisible);
+
+    g_inMidiSync.store(true, std::memory_order_release);
+    if (PreventUIRefresh) PreventUIRefresh(1);
+    SetMidiToggle(editorHwnd, kMidiCmdTrackListLinkVis, false);
+    SetMidiToggle(editorHwnd, kMidiCmdTrackListLinkEdit, false);
+    SetMidiToggle(editorHwnd, kMidiCmdAvoidOtherTrackEdit, true);
+    SetMidiToggle(editorHwnd, kMidiCmdSecondaryEditableDef, false);
+    SetMidiToggle(editorHwnd, kMidiCmdActiveFollowsItemSel, true);
+
+    if (Main_OnCommandEx) Main_OnCommandEx(kMainCmdUnselectAllItems, 0, proj);
+    if (SetMediaItemSelected) SetMediaItemSelected(bestItem, true);
+    if (UpdateArrange) UpdateArrange();
+    if (MIDIEditor_GetTake && GetActiveTake && MIDIEditor_GetTake(editorHwnd) != GetActiveTake(bestItem)) {
+        if (Main_OnCommandEx) Main_OnCommandEx(kMainCmdOpenInMidiEditor, 0, proj);
+    }
+    if (SetOnlyTrackSelected) SetOnlyTrackSelected(track);
+    if (PreventUIRefresh) PreventUIRefresh(-1);
+    g_inMidiSync.store(false, std::memory_order_release);
+
+    if (IsActiveItemOnlyFocus()) {
+        LockOtherTracksReadOnly(editorHwnd, true);
+    }
+    RefreshNow();
+    if (IsWindow(editorHwnd)) SetFocus(editorHwnd);
+    return true;
+}
+
+void MidiEditorContext::NotifyManualColorModeChange() noexcept {
+    g_userPinnedColorMode.store(true, std::memory_order_release);
+    g_autoSwitchedToTrackColor.store(false, std::memory_order_release);
 }
 
 void MidiEditorContext::RefreshNow() {
@@ -883,7 +1170,7 @@ void NativeUi::ApplyDarkListViewHeader(HWND listView) noexcept {
 // ============================================================================
 void ContextServices::Initialize() {
     if (g_servicesActive.exchange(true, std::memory_order_acq_rel)) return;
-    g_activeItemOnlyFocus.store(StateStore::GetBool("midi_active_item_only_focus", false), std::memory_order_release);
+    g_activeItemOnlyFocus.store(StateStore::GetBool("midi_active_item_only_focus", true), std::memory_order_release);
     RefreshProjectSnapshot();
     RefreshMidiEditorSnapshot(true);
     g_timerToken = ReaperBridge::AddTimerCallback(OnContextTick);
