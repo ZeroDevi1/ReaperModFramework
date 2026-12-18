@@ -127,7 +127,7 @@ def build_midi_toolbar_1() -> list[str]:
         (None, "-1"),
         ("rmf_tb_instrument.png", "_RMF_INST_TOGGLE_MIDI 音源"),
         ("rmf_tb_scale.png", "_RMF_SA_MIDI_PICK_SCALE 音阶助理"),
-        ("rmf_tb_zone_left.png", "_RMF_MVP_MIDI_TOGGLE 可见通道栏"),
+        ("rmf_tb_zone_left.png", "40818 轨道列表"),
         ("rmf_tb_filter.png", "40762 事件过滤"),
         ("rmf_tb_notation.png", "40954 乐谱视图"),
         ("rmf_tb_panic.png", "40435 停止发声"),

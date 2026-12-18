@@ -8,7 +8,6 @@
 #define REAPERAPI_WANT_AddMediaItemToTrack
 #define REAPERAPI_WANT_AddProjectMarker2
 #define REAPERAPI_WANT_AddTakeToMediaItem
-#define REAPERAPI_WANT_ColorFromNative
 #define REAPERAPI_WANT_ColorToNative
 #define REAPERAPI_WANT_CountEnvelopePoints
 #define REAPERAPI_WANT_CountMediaItems
