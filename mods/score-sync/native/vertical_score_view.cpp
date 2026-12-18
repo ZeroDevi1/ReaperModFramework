@@ -414,9 +414,10 @@ struct LiveScoreSnapshot {
 
     int FindMeasureAtSec(double sec) const noexcept {
         if (measures.empty()) return 0;
+        constexpr double kSecEps = 1e-5; // 容忍非整除速度在 .rpp 中的浮点向下舍入
         if (sec <= measures.front().startSec) return 0;
-        if (sec >= measures.back().endSec) return static_cast<int>(measures.size()) - 1;
-        auto it = std::upper_bound(measures.begin(), measures.end(), sec,
+        if (sec >= measures.back().endSec - kSecEps) return static_cast<int>(measures.size()) - 1;
+        auto it = std::upper_bound(measures.begin(), measures.end(), sec + kSecEps,
                                    [](double s, const LiveMeasure& m) { return s < m.endSec; });
         if (it == measures.end()) return static_cast<int>(measures.size()) - 1;
         return it->index;
@@ -433,9 +434,10 @@ struct LiveScoreSnapshot {
 
     int FindMeasureAtQn(double qn) const noexcept {
         if (measures.empty()) return 0;
+        constexpr double kQnEps = 1e-6;
         if (qn <= measures.front().startQn) return 0;
-        if (qn >= measures.back().endQn) return static_cast<int>(measures.size()) - 1;
-        auto it = std::upper_bound(measures.begin(), measures.end(), qn,
+        if (qn >= measures.back().endQn - kQnEps) return static_cast<int>(measures.size()) - 1;
+        auto it = std::upper_bound(measures.begin(), measures.end(), qn + kQnEps,
                                    [](double q, const LiveMeasure& m) { return q < m.endQn; });
         if (it == measures.end()) return static_cast<int>(measures.size()) - 1;
         return it->index;
@@ -2443,10 +2445,34 @@ private:
             sl.topOff = curOff;
             sl.staff0Off = curOff;
             if (tr->isGrandStaff) {
-                sl.staff1Off = curOff + kStaffH + kGrandInnerGap;
+                double grandInnerGap = kGrandInnerGap;
+                if (trHasDynamics) {
+                    // 仅按力度记号邻近的右手下加线与左手上加线按需扩距，避免孤立极值过度拉大谱表
+                    for (const auto& [dtk, _dtxt] : tr->dynamics) {
+                        double rhLow = 0.0;
+                        double lhHigh = 0.0;
+                        for (const auto& n : tr->notes) {
+                            if (std::abs(n.onsetTick - dtk) > kTPQ / 2) continue;
+                            if (n.staff == 0) {
+                                const auto [dia, _alt] = SpellMidi(n.midi, doc_->keyFifths);
+                                const double relY = DiatonicToStaffY(dia, "G", 0.0);
+                                if (relY > kStaffH) rhLow = (std::max)(rhLow, relY - kStaffH + 5.0);
+                            } else if (n.staff == 1) {
+                                const auto [dia, _alt] = SpellMidi(n.midi, doc_->keyFifths);
+                                const double relY = DiatonicToStaffY(dia, "F", 0.0);
+                                if (relY < 0.0) lhHigh = (std::max)(lhHigh, -relY + 5.0);
+                            }
+                        }
+                        if (rhLow > 0.0 || lhHigh > 0.0) {
+                            grandInnerGap = (std::max)(grandInnerGap, rhLow + lhHigh + 24.0);
+                        }
+                    }
+                    grandInnerGap = std::clamp(grandInnerGap, kGrandInnerGap, 84.0);
+                }
+                sl.staff1Off = curOff + kStaffH + grandInnerGap;
                 sl.bottomOff = sl.staff1Off + kStaffH;
                 // 钢琴大谱表力度按出版规范居中排在高低音谱表之间，远离左手低音与踏板
-                sl.dynamicOff = sl.staff0Off + kStaffH + (kGrandInnerGap - 14.0) * 0.5;
+                sl.dynamicOff = sl.staff0Off + kStaffH + (grandInnerGap - 14.0) * 0.5;
             } else {
                 sl.bottomOff = sl.staff0Off + kStaffH;
                 sl.dynamicOff = sl.bottomOff + (std::max)(8.0, extraLow + 6.0);
@@ -3042,10 +3068,14 @@ private:
                 // 共享和弦轨和弦标注（动态抬高至所有上加线与向上符干/连杠之上，杜绝横穿遮挡）
                 if (prefs_.showChords) {
                     double lastChordRightX = -1e9;
+                    const double maxChordRightX = pageRightX - 8.0;
                     for (const auto* ch : chordsByMeasure[static_cast<size_t>(mi)]) {
                         double cx = tickToLogicX(ch->tick);
                         if (cx < lastChordRightX + 6.0) cx = lastChordRightX + 6.0;
                         const double estW = (std::max)(26.0, static_cast<double>(ch->symbol.size()) * 7.8);
+                        if (mi == sp.lastM && cx + estW > maxChordRightX) {
+                            cx = (std::max)(noteLeft, maxChordRightX - estW);
+                        }
                         lastChordRightX = cx + estW;
                         bucket.texts.push_back(TextItem{
                             ReaperBridge::Utf8ToWide(ch->symbol),
@@ -3062,6 +3092,8 @@ private:
                     const auto& sl = slots[ti];
                     const auto& mSegs = segsByTrackMeasure[ti][static_cast<size_t>(mi)];
                     const int staffCount = sl.track->isGrandStaff ? 2 : 1;
+                    struct StaffNoteBox { double left, right, top, bot; };
+                    std::vector<StaffNoteBox> staffNoteBoxes[2];
 
                     for (int stIdx = 0; stIdx < staffCount; ++stIdx) {
                         const double stY = curY + (stIdx == 0 ? sl.staff0Off : sl.staff1Off);
@@ -3516,6 +3548,21 @@ private:
                                 });
                             }
                         }
+                        // 记录本谱表音符列外包盒，供力度记号做局部避让
+                        if (stIdx < 2) {
+                            staffNoteBoxes[stIdx].reserve(cols.size());
+                            for (const auto& cc : cols) {
+                                const double padX = cc.isGrace ? 6.0 : 8.5;
+                                const double padY = cc.isGrace ? 3.5 : 4.5;
+                                double topY = cc.minY - padY;
+                                double botY = cc.maxY + padY;
+                                if (cc.voiceKind != 0) {
+                                    topY = (std::min)(topY, cc.stemTipY - 1.5);
+                                    botY = (std::max)(botY, cc.stemTipY + 1.5);
+                                }
+                                staffNoteBoxes[stIdx].push_back(StaffNoteBox{cc.x - padX, cc.x + padX, topY, botY});
+                            }
+                        }
                     }
 
                     // 表达映射演奏法标注（来自共享 ArticulationContext，位于本轨顶谱表上方）
@@ -3527,13 +3574,42 @@ private:
                         });
                     }
 
-                    // 力度与踏板标注（钢琴力度居中于高低音谱表之间，Ped. 位于动态低音避让线之下）
+                    // 力度与踏板标注（钢琴力度居中于高低音谱表之间并避让邻近音符/加线/符干，Ped. 位于动态低音避让线之下）
                     if (prefs_.showDynamics) {
+                        constexpr double kDynH = 13.5;
                         for (const auto& [dtk, dtxt] : sl.track->dynamics) {
                             if (dtk < m.startTick || dtk >= m.endTick) continue;
+                            const double dx = tickToLogicX(dtk);
+                            const double estW = (std::max)(12.0, static_cast<double>(dtxt.size()) * 7.5);
+                            double dy = curY + sl.dynamicOff - 1.0;
+                            if (sl.track->isGrandStaff) {
+                                double topLimit = curY + sl.staff0Off + kStaffH + 2.0;
+                                double botLimit = curY + sl.staff1Off - 2.0;
+                                for (const auto& nb : staffNoteBoxes[0]) {
+                                    if (nb.right >= dx - 2.0 && nb.left <= dx + estW + 2.0) {
+                                        topLimit = (std::max)(topLimit, nb.bot + 2.5);
+                                    }
+                                }
+                                for (const auto& nb : staffNoteBoxes[1]) {
+                                    if (nb.right >= dx - 2.0 && nb.left <= dx + estW + 2.0) {
+                                        botLimit = (std::min)(botLimit, nb.top - 2.5);
+                                    }
+                                }
+                                if (topLimit + kDynH <= botLimit) {
+                                    dy = std::clamp(dy, topLimit, botLimit - kDynH);
+                                } else {
+                                    dy = topLimit + (botLimit - topLimit - kDynH) * 0.5;
+                                }
+                            } else {
+                                for (const auto& nb : staffNoteBoxes[0]) {
+                                    if (nb.right >= dx - 2.0 && nb.left <= dx + estW + 2.0) {
+                                        dy = (std::max)(dy, nb.bot + 3.0);
+                                    }
+                                }
+                            }
                             bucket.texts.push_back(TextItem{
                                 ReaperBridge::Utf8ToWide(dtxt),
-                                Z(tickToLogicX(dtk)), Z(curY + sl.dynamicOff - 1.0), Z(48.0), (std::max)(11.5f, Z(12.5)), 0, true, true, true, 0, false, nullptr,
+                                Z(dx), Z(dy), Z(48.0), (std::max)(11.5f, Z(12.5)), 0, true, true, true, 0, false, nullptr,
                             });
                         }
                     }
