@@ -48,6 +48,9 @@ public:
     static void RequestRebuild();
     static void SyncNow();
     static void SetImportCallback(std::function<void()> cb);
+
+    // 标记接下来短时间内为显式乐谱打开（避免被默认钢琴卷帘保护逻辑回切）
+    static void AllowNextNotationOpen(uint64_t durationMs = 1500) noexcept;
 };
 
 } // namespace rmf::score

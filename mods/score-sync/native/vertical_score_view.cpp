@@ -33,8 +33,12 @@ using D2D1CreateFactoryFn = HRESULT(WINAPI*)(D2D1_FACTORY_TYPE, REFIID, const D2
 using DWriteCreateFactoryFn = HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
 
 constexpr UINT_PTR kMidiViewHookSubclassId = 0x524D5653u; // "RMVS"
+constexpr UINT_PTR kEditorGuardSubclassId = 0x524D5654u; // "RMVT"
+constexpr UINT_PTR kScoreViewSuppressSubclassId = 0x524D5655u; // "RMVU"
+constexpr UINT_PTR kMidiViewKeepVisibleSubclassId = 0x524D5656u; // "RMVV"
 constexpr wchar_t kCanvasWndClass[] = L"RMF_NativeVerticalScoreCanvas";
 constexpr UINT kMsgDpiChanged = 0x02E0u;
+constexpr UINT kMsgForcePianoRoll = WM_APP + 0x41u;
 constexpr int kMidiSectionId = 32060;
 constexpr int kMidiCmdModePianoRoll = 40042;
 constexpr int kMidiCmdModeNamedNotes = 40043;
@@ -456,6 +460,19 @@ std::string TrackGuidStr(MediaTrack* tr) {
     return buf;
 }
 
+bool IsScoreImportedTrack(MediaTrack* tr) noexcept {
+    if (!tr || !GetSetMediaTrackInfo_String) return false;
+    char ext[16] = {};
+    if (!GetSetMediaTrackInfo_String(tr, "P_EXT:RMF_SCORE_TRACK", ext, false) || ext[0] != '1') {
+        return false;
+    }
+    char chordExt[16] = {};
+    if (GetSetMediaTrackInfo_String(tr, "P_EXT:RMF_CHORD_TRACK", chordExt, false) && chordExt[0] == '1') {
+        return false;
+    }
+    return true;
+}
+
 bool IsChordOrLyricHelperTrack(MediaTrack* tr, const std::string& name) {
     if (tr && GetSetMediaTrackInfo_String) {
         char ext[16] = {};
@@ -699,7 +716,7 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(bool followTrackList,
             GetSetMediaTrackInfo_String(tr, "P_NAME", nbuf, false);
         }
         std::string trName = nbuf[0] ? std::string(nbuf) : ("Track " + std::to_string(ti + 1));
-        if (IsChordOrLyricHelperTrack(tr, trName)) continue;
+        if (IsChordOrLyricHelperTrack(tr, trName) || !IsScoreImportedTrack(tr)) continue;
 
         RawTrackRef ref;
         ref.tr = tr;
@@ -3728,9 +3745,515 @@ struct VerticalHookState {
     EventBus::Token harmScaleEvtToken = 0;
     EventBus::Token artEvtToken = 0;
     std::function<void()> onImportCb;
+
+    struct EditorOpenGuard {
+        ULONGLONG firstSeenMs = 0;
+        bool handled = false;
+        bool suppressNotation = false;
+        bool notationAttempted = false;
+        bool forcePosted = false;
+        int restoreModeCmd = 0;
+        MediaTrack* lastTrack = nullptr;
+        bool hasLastTrack = false;
+        bool lastTrackWasScore = false;
+        HWND scoreView = nullptr;
+        HWND midiView = nullptr;
+        HWND pianoView = nullptr;
+    };
+    std::unordered_map<HWND, EditorOpenGuard> seenEditors;
+    std::atomic<ULONGLONG> allowNotationUntilMs{0};
+    int lastNormalModeCmd = kMidiCmdModePianoRoll; // 普通 MIDI 轨最近一次模式（跟随 REAPER）
+    int lastScoreModeCmd = kMidiCmdModeNotation;   // 导入乐谱轨最近一次模式（默认乐谱视图）
+    bool scorePollutedEditor = false;              // 单工程编辑器是否曾被导入乐谱轨切入乐谱模式
+    bool inInternalModeSwitch = false;
+    bool preCmdHookRegistered = false;
+    bool postCmdHookRegistered = false;
+    HHOOK cbtHook = nullptr;
 };
 
 VerticalHookState g_vh;
+
+constexpr ULONGLONG kNewEditorPianoRollGuardMs = 450;
+
+bool IsModeCommand(int cmd) noexcept {
+    return cmd == kMidiCmdModePianoRoll || cmd == kMidiCmdModeNamedNotes ||
+           cmd == kMidiCmdModeEventList || cmd == kMidiCmdModeNotation;
+}
+
+MediaTrack* GetEditorActiveTrack(HWND ed) noexcept {
+    if (!ed || !IsWindow(ed) || !MIDIEditor_GetTake || !GetMediaItemTake_Track) return nullptr;
+    MediaItem_Take* tk = MIDIEditor_GetTake(ed);
+    return tk ? GetMediaItemTake_Track(tk) : nullptr;
+}
+
+bool IsSelectedTargetScoreTrack() noexcept {
+    if (!CountSelectedMediaItems || !GetSelectedMediaItem || !GetMediaItem_Track) return false;
+    const int cnt = CountSelectedMediaItems(nullptr);
+    for (int i = 0; i < cnt; ++i) {
+        MediaItem* item = GetSelectedMediaItem(nullptr, i);
+        if (!item) continue;
+        MediaItem_Take* tk = GetActiveTake ? GetActiveTake(item) : nullptr;
+        if (tk && TakeIsMIDI && !TakeIsMIDI(tk)) continue;
+        return IsScoreImportedTrack(GetMediaItem_Track(item));
+    }
+    return false;
+}
+
+bool IsNotationOpenAllowed() noexcept {
+    const ULONGLONG until = g_vh.allowNotationUntilMs.load(std::memory_order_acquire);
+    return until != 0 && GetTickCount64() <= until;
+}
+
+void PruneDeadSeenEditors() {
+    for (auto it = g_vh.seenEditors.begin(); it != g_vh.seenEditors.end(); ) {
+        if (!it->first || !IsWindow(it->first)) {
+            it = g_vh.seenEditors.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void MarkEditorGuardHandled(HWND ed) {
+    if (!ed || !IsWindow(ed)) return;
+    auto& guard = g_vh.seenEditors[ed];
+    if (guard.firstSeenMs == 0) guard.firstSeenMs = GetTickCount64();
+    guard.handled = true;
+    guard.suppressNotation = false;
+    guard.notationAttempted = false;
+    guard.forcePosted = false;
+    guard.restoreModeCmd = 0;
+}
+
+void ArmEditorSuppression(HWND ed, int restoreCmd) {
+    if (!ed || !IsWindow(ed)) return;
+    auto& guard = g_vh.seenEditors[ed];
+    guard.firstSeenMs = GetTickCount64();
+    guard.handled = false;
+    guard.suppressNotation = (restoreCmd != 0 && restoreCmd != kMidiCmdModeNotation);
+    guard.notationAttempted = false;
+    guard.forcePosted = false;
+    guard.restoreModeCmd = restoreCmd;
+}
+
+bool IsEditorInNotationMode(HWND ed, HWND knownScoreView = nullptr) noexcept {
+    if (!ed || !IsWindow(ed)) return false;
+    if (knownScoreView && IsWindow(knownScoreView) && IsWindowVisible(knownScoreView)) return true;
+    if (MIDIEditor_GetMode && MIDIEditor_GetMode(ed) == 4) return true;
+    if (MIDIEditor_GetActive && MIDIEditor_GetActive() == ed &&
+        GetToggleCommandStateEx && GetToggleCommandStateEx(kMidiSectionId, kMidiCmdModeNotation) == 1) {
+        return true;
+    }
+    return false;
+}
+
+int QueryEditorModeCmd(HWND ed, HWND knownScoreView = nullptr) noexcept {
+    if (!ed || !IsWindow(ed)) return kMidiCmdModePianoRoll;
+    if (IsEditorInNotationMode(ed, knownScoreView)) return kMidiCmdModeNotation;
+    if (MIDIEditor_GetActive && MIDIEditor_GetActive() == ed && GetToggleCommandStateEx) {
+        if (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdModeEventList) == 1) return kMidiCmdModeEventList;
+        if (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdModeNamedNotes) == 1) return kMidiCmdModeNamedNotes;
+        if (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdModePianoRoll) == 1) return kMidiCmdModePianoRoll;
+    }
+    if (MIDIEditor_GetMode) {
+        const int m = MIDIEditor_GetMode(ed);
+        if (m == 1 || m == 2) return kMidiCmdModeEventList;
+    }
+    return kMidiCmdModePianoRoll;
+}
+
+bool ShouldSuppressNotationOverlay(HWND ed) {
+    if (!ed || !IsWindow(ed) || IsNotationOpenAllowed()) return false;
+    if (IsScoreImportedTrack(GetEditorActiveTrack(ed))) return false;
+    auto it = g_vh.seenEditors.find(ed);
+    if (it == g_vh.seenEditors.end()) return false;
+    if (it->second.handled || !it->second.suppressNotation) return false;
+    if (it->second.notationAttempted) return true;
+    return (GetTickCount64() - it->second.firstSeenMs) <= kNewEditorPianoRollGuardMs;
+}
+
+bool ShouldKeepMidiViewVisible(HWND ed) {
+    if (!ShouldSuppressNotationOverlay(ed)) return false;
+    auto it = g_vh.seenEditors.find(ed);
+    if (it != g_vh.seenEditors.end() && it->second.restoreModeCmd == kMidiCmdModeEventList) return false;
+    if (it != g_vh.seenEditors.end() && it->second.notationAttempted) return true;
+    return IsEditorInNotationMode(ed);
+}
+
+bool ApplyEditorModeCmd(HWND ed, int cmd) {
+    if (!ed || !IsWindow(ed) || !MIDIEditor_OnCommand || !IsModeCommand(cmd)) return false;
+    if (g_vh.inInternalModeSwitch) return false;
+    g_vh.inInternalModeSwitch = true;
+    MIDIEditor_OnCommand(ed, cmd);
+    g_vh.inInternalModeSwitch = false;
+    return true;
+}
+
+void RecordUserModeChoice(HWND ed, int cmd) {
+    if (g_vh.inInternalModeSwitch || !IsModeCommand(cmd)) return;
+    MediaTrack* tr = GetEditorActiveTrack(ed);
+    if (IsScoreImportedTrack(tr)) {
+        g_vh.lastScoreModeCmd = cmd;
+        if (cmd == kMidiCmdModeNotation) {
+            g_vh.scorePollutedEditor = true;
+            NativeNotationVerticalHook::AllowNextNotationOpen(600);
+            MarkEditorGuardHandled(ed);
+        }
+    } else if (tr != nullptr) {
+        g_vh.lastNormalModeCmd = cmd;
+        g_vh.scorePollutedEditor = false;
+        if (cmd == kMidiCmdModeNotation) {
+            NativeNotationVerticalHook::AllowNextNotationOpen(600);
+            MarkEditorGuardHandled(ed);
+        }
+    }
+}
+
+void ScheduleRestoreNormalMode(HWND ed) {
+    if (!ed || !IsWindow(ed)) return;
+    auto& guard = g_vh.seenEditors[ed];
+    const int targetCmd = guard.restoreModeCmd ? guard.restoreModeCmd : g_vh.lastNormalModeCmd;
+    if (targetCmd == kMidiCmdModeNotation) {
+        MarkEditorGuardHandled(ed);
+        return;
+    }
+    if (guard.firstSeenMs == 0) guard.firstSeenMs = GetTickCount64();
+    guard.notationAttempted = true;
+    if (targetCmd == kMidiCmdModePianoRoll || targetCmd == kMidiCmdModeNamedNotes) {
+        if (guard.midiView && IsWindow(guard.midiView) && !IsWindowVisible(guard.midiView)) {
+            ShowWindow(guard.midiView, SW_SHOWNA);
+        }
+        if (guard.pianoView && IsWindow(guard.pianoView) && !IsWindowVisible(guard.pianoView)) {
+            ShowWindow(guard.pianoView, SW_SHOWNA);
+        }
+    }
+    if (!guard.forcePosted) {
+        guard.forcePosted = true;
+        // PostMessageW 优先级高于 WM_PAINT，可在首帧绘制前无重入地恢复普通轨模式
+        PostMessageW(ed, kMsgForcePianoRoll, 0, 0);
+    }
+}
+
+LRESULT CALLBACK EditorGuardSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR uid, DWORD_PTR /*ref*/) {
+    if (msg == kMsgForcePianoRoll) {
+        auto it = g_vh.seenEditors.find(hwnd);
+        if (it != g_vh.seenEditors.end()) {
+            const int targetCmd = it->second.restoreModeCmd ? it->second.restoreModeCmd : g_vh.lastNormalModeCmd;
+            it->second.forcePosted = false;
+            if (!IsNotationOpenAllowed() && !IsScoreImportedTrack(GetEditorActiveTrack(hwnd)) &&
+                targetCmd != kMidiCmdModeNotation &&
+                (it->second.notationAttempted || IsEditorInNotationMode(hwnd, it->second.scoreView))) {
+                ApplyEditorModeCmd(hwnd, targetCmd);
+                g_vh.scorePollutedEditor = false;
+            }
+            MarkEditorGuardHandled(hwnd);
+        }
+        return 0;
+    }
+    if (msg == WM_COMMAND && IsModeCommand(static_cast<int>(LOWORD(wp)))) {
+        RecordUserModeChoice(hwnd, static_cast<int>(LOWORD(wp)));
+    } else if (msg == WM_CLOSE) {
+        // 仅当关闭导入乐谱轨且处于乐谱模式时静默恢复普通轨模式，避免污染单工程编辑器
+        MediaTrack* tr = GetEditorActiveTrack(hwnd);
+        if (IsScoreImportedTrack(tr) && IsEditorInNotationMode(hwnd)) {
+            if (g_vh.lastNormalModeCmd != kMidiCmdModeNotation) {
+                SendMessageW(hwnd, WM_SETREDRAW, FALSE, 0);
+                ApplyEditorModeCmd(hwnd, g_vh.lastNormalModeCmd);
+                g_vh.scorePollutedEditor = false;
+            } else {
+                g_vh.scorePollutedEditor = true;
+            }
+        }
+    } else if (msg == WM_NCDESTROY) {
+        g_vh.seenEditors.erase(hwnd);
+        RemoveWindowSubclass(hwnd, EditorGuardSubclassProc, uid);
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK ScoreViewSuppressSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR uid, DWORD_PTR /*ref*/) {
+    HWND ownerEditor = GetParent(hwnd);
+    if (msg == WM_NCDESTROY) {
+        auto it = g_vh.seenEditors.find(ownerEditor);
+        if (it != g_vh.seenEditors.end() && it->second.scoreView == hwnd) {
+            it->second.scoreView = nullptr;
+        }
+        RemoveWindowSubclass(hwnd, ScoreViewSuppressSubclassProc, uid);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if (ShouldSuppressNotationOverlay(ownerEditor)) {
+        if (msg == WM_WINDOWPOSCHANGING && lp != 0) {
+            auto* pos = reinterpret_cast<WINDOWPOS*>(lp);
+            if ((pos->flags & SWP_SHOWWINDOW) != 0) {
+                pos->flags &= ~SWP_SHOWWINDOW;
+                pos->flags |= SWP_NOZORDER | SWP_NOACTIVATE;
+                ScheduleRestoreNormalMode(ownerEditor);
+            }
+            return DefSubclassProc(hwnd, msg, wp, lp);
+        }
+        if (msg == WM_SHOWWINDOW && wp == TRUE) {
+            ScheduleRestoreNormalMode(ownerEditor);
+            return 0;
+        }
+        if (msg == WM_ERASEBKGND) {
+            return 1;
+        }
+        if (msg == WM_PAINT) {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK MidiViewKeepVisibleSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR uid, DWORD_PTR /*ref*/) {
+    HWND ownerEditor = GetParent(hwnd);
+    if (msg == WM_NCDESTROY) {
+        auto it = g_vh.seenEditors.find(ownerEditor);
+        if (it != g_vh.seenEditors.end()) {
+            if (it->second.midiView == hwnd) it->second.midiView = nullptr;
+            if (it->second.pianoView == hwnd) it->second.pianoView = nullptr;
+        }
+        RemoveWindowSubclass(hwnd, MidiViewKeepVisibleSubclassProc, uid);
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    if (ShouldKeepMidiViewVisible(ownerEditor)) {
+        if (msg == WM_WINDOWPOSCHANGING && lp != 0) {
+            auto* pos = reinterpret_cast<WINDOWPOS*>(lp);
+            if ((pos->flags & SWP_HIDEWINDOW) != 0) {
+                pos->flags &= ~SWP_HIDEWINDOW;
+            }
+        } else if (msg == WM_SHOWWINDOW && wp == FALSE) {
+            return 0;
+        }
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void EnsureEditorGuardAttached(HWND ed) {
+    if (!ed || !IsWindow(ed)) return;
+    if (g_vh.seenEditors.find(ed) == g_vh.seenEditors.end()) {
+        auto& guard = g_vh.seenEditors[ed];
+        guard.firstSeenMs = GetTickCount64();
+        MediaTrack* tr = GetEditorActiveTrack(ed);
+        const bool targetIsScore = tr ? IsScoreImportedTrack(tr) : IsSelectedTargetScoreTrack();
+        if (!targetIsScore && g_vh.scorePollutedEditor &&
+            g_vh.lastNormalModeCmd != kMidiCmdModeNotation && !IsNotationOpenAllowed()) {
+            guard.suppressNotation = true;
+            guard.restoreModeCmd = g_vh.lastNormalModeCmd;
+            guard.handled = false;
+        } else {
+            guard.suppressNotation = false;
+            guard.handled = true;
+        }
+    }
+    SetWindowSubclass(ed, EditorGuardSubclassProc, kEditorGuardSubclassId, 0);
+}
+
+LRESULT CALLBACK ScoreCbtProc(int nCode, WPARAM wp, LPARAM lp) {
+    if (nCode == HCBT_CREATEWND && wp != 0 && lp != 0) {
+        HWND hwnd = reinterpret_cast<HWND>(wp);
+        auto* cw = reinterpret_cast<CBT_CREATEWNDW*>(lp);
+        CREATESTRUCTW* cs = cw ? cw->lpcs : nullptr;
+        if (cs) {
+            wchar_t clsBuf[64] = {};
+            const wchar_t* cls = nullptr;
+            if (cs->lpszClass && !IS_INTRESOURCE(cs->lpszClass)) {
+                cls = cs->lpszClass;
+            } else if (GetClassNameW(hwnd, clsBuf, static_cast<int>(std::size(clsBuf))) > 0) {
+                cls = clsBuf;
+            }
+            const wchar_t* name = (cs->lpszName && !IS_INTRESOURCE(cs->lpszName)) ? cs->lpszName : nullptr;
+
+            if (cls && _wcsicmp(cls, L"REAPERmidieditorwnd") == 0) {
+                EnsureEditorGuardAttached(hwnd);
+            } else if ((cls && _wcsicmp(cls, L"MIDIScoreWindow") == 0) ||
+                       (name && _wcsicmp(name, L"midiscoreview") == 0)) {
+                HWND parent = cs->hwndParent;
+                if (parent && IsWindow(parent)) {
+                    EnsureEditorGuardAttached(parent);
+                    g_vh.seenEditors[parent].scoreView = hwnd;
+                    SetWindowSubclass(hwnd, ScoreViewSuppressSubclassProc, kScoreViewSuppressSubclassId, 0);
+                    if (ShouldSuppressNotationOverlay(parent) && (cs->style & WS_VISIBLE) != 0) {
+                        cs->style &= ~WS_VISIBLE;
+                        ScheduleRestoreNormalMode(parent);
+                    }
+                }
+            } else if ((cls && _wcsicmp(cls, L"REAPERmidiview") == 0) ||
+                       (name && _wcsicmp(name, L"midiview") == 0)) {
+                HWND parent = cs->hwndParent;
+                auto it = g_vh.seenEditors.find(parent);
+                if (it != g_vh.seenEditors.end()) {
+                    it->second.midiView = hwnd;
+                    SetWindowSubclass(hwnd, MidiViewKeepVisibleSubclassProc, kMidiViewKeepVisibleSubclassId, 0);
+                }
+            } else if ((cls && _wcsicmp(cls, L"REAPERpianoview") == 0) ||
+                       (name && _wcsicmp(name, L"midipianoview") == 0)) {
+                HWND parent = cs->hwndParent;
+                auto it = g_vh.seenEditors.find(parent);
+                if (it != g_vh.seenEditors.end()) {
+                    it->second.pianoView = hwnd;
+                    SetWindowSubclass(hwnd, MidiViewKeepVisibleSubclassProc, kMidiViewKeepVisibleSubclassId, 0);
+                }
+            }
+        }
+    }
+    return CallNextHookEx(g_vh.cbtHook, nCode, wp, lp);
+}
+
+// 方案 A：仅对 P_EXT:RMF_SCORE_TRACK=1 的导入轨启用乐谱模式/垂直总谱；
+// 普通 MIDI 轨完全跟随 REAPER 自身设置，并在跨轨或重开时隔离掉导入乐谱轨留下的模式污染。
+bool SyncEditorTrackMode(HWND ed, MediaTrack* activeTrack, HWND knownScoreView) {
+    if (!ed || !IsWindow(ed)) return false;
+    PruneDeadSeenEditors();
+    EnsureEditorGuardAttached(ed);
+    auto& guard = g_vh.seenEditors[ed];
+    if (knownScoreView && IsWindow(knownScoreView) && guard.scoreView != knownScoreView) {
+        guard.scoreView = knownScoreView;
+        SetWindowSubclass(knownScoreView, ScoreViewSuppressSubclassProc, kScoreViewSuppressSubclassId, 0);
+    }
+
+    if (!activeTrack) activeTrack = GetEditorActiveTrack(ed);
+    const bool isScore = IsScoreImportedTrack(activeTrack);
+    bool switched = false;
+
+    if (guard.hasLastTrack && guard.lastTrack != activeTrack && activeTrack != nullptr) {
+        if (guard.lastTrackWasScore && !isScore) {
+            // 导入乐谱轨 -> 普通 MIDI 轨：恢复普通轨最近模式，避免沿用乐谱视图
+            if (IsEditorInNotationMode(ed, knownScoreView) && g_vh.lastNormalModeCmd != kMidiCmdModeNotation) {
+                if (PreventUIRefresh) PreventUIRefresh(1);
+                switched = ApplyEditorModeCmd(ed, g_vh.lastNormalModeCmd);
+                if (PreventUIRefresh) PreventUIRefresh(-1);
+                g_vh.scorePollutedEditor = false;
+            }
+            MarkEditorGuardHandled(ed);
+        } else if (!guard.lastTrackWasScore && isScore) {
+            // 普通 MIDI 轨 -> 导入乐谱轨：保存普通轨模式并按导入轨上次模式展开
+            g_vh.lastNormalModeCmd = QueryEditorModeCmd(ed, knownScoreView);
+            if (g_vh.lastScoreModeCmd == kMidiCmdModeNotation && !IsEditorInNotationMode(ed, knownScoreView)) {
+                NativeNotationVerticalHook::AllowNextNotationOpen(600);
+                switched = ApplyEditorModeCmd(ed, kMidiCmdModeNotation);
+            }
+            MarkEditorGuardHandled(ed);
+        }
+    } else if (!guard.hasLastTrack && activeTrack != nullptr) {
+        if (isScore) {
+            MarkEditorGuardHandled(ed);
+            if (!IsNotationOpenAllowed() && g_vh.lastScoreModeCmd == kMidiCmdModeNotation &&
+                !IsEditorInNotationMode(ed, knownScoreView)) {
+                NativeNotationVerticalHook::AllowNextNotationOpen(600);
+                switched = ApplyEditorModeCmd(ed, kMidiCmdModeNotation);
+            }
+        } else {
+            if (!guard.handled && guard.suppressNotation) {
+                if (guard.notationAttempted || IsEditorInNotationMode(ed, knownScoreView)) {
+                    const int targetCmd = guard.restoreModeCmd ? guard.restoreModeCmd : g_vh.lastNormalModeCmd;
+                    MarkEditorGuardHandled(ed);
+                    if (targetCmd != kMidiCmdModeNotation) {
+                        switched = ApplyEditorModeCmd(ed, targetCmd);
+                    }
+                    g_vh.scorePollutedEditor = false;
+                } else if (GetTickCount64() - guard.firstSeenMs > kNewEditorPianoRollGuardMs) {
+                    MarkEditorGuardHandled(ed);
+                    g_vh.scorePollutedEditor = false;
+                }
+            } else {
+                // 未受导入乐谱轨污染时，忠实记录并跟随 REAPER 自身的打开模式
+                g_vh.lastNormalModeCmd = QueryEditorModeCmd(ed, knownScoreView);
+            }
+        }
+    }
+
+    if (activeTrack != nullptr) {
+        guard.lastTrack = activeTrack;
+        guard.hasLastTrack = true;
+        guard.lastTrackWasScore = isScore;
+        if (isScore && IsEditorInNotationMode(ed, knownScoreView)) {
+            g_vh.scorePollutedEditor = true;
+        }
+    }
+    return switched;
+}
+
+bool OnScorePreCommand2(KbdSectionInfo* sec, int command, int /*val*/, int /*val2*/, int /*relmode*/, HWND /*hwnd*/) {
+    const int secId = sec ? sec->uniqueID : 0;
+    if (secId == kMidiSectionId && IsModeCommand(command)) {
+        if (HWND ed = MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr) {
+            RecordUserModeChoice(ed, command);
+        }
+        return false;
+    }
+    if (secId == 0 && command == kMainCmdOpenMidiEditor && !IsNotationOpenAllowed() && Main_OnCommandEx) {
+        static bool s_inOpenCmd = false;
+        if (s_inOpenCmd) return false;
+        HWND prevEd = MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr;
+        const bool targetIsScore = IsSelectedTargetScoreTrack();
+        const bool prevWasScore = prevEd && IsWindow(prevEd) && IsScoreImportedTrack(GetEditorActiveTrack(prevEd));
+
+        if (targetIsScore) {
+            if (prevEd && IsWindow(prevEd) && !prevWasScore) {
+                g_vh.lastNormalModeCmd = QueryEditorModeCmd(prevEd);
+            }
+            if (g_vh.lastScoreModeCmd != kMidiCmdModeNotation) return false;
+            s_inOpenCmd = true;
+            NativeNotationVerticalHook::AllowNextNotationOpen(800);
+            if (PreventUIRefresh) PreventUIRefresh(1);
+            Main_OnCommandEx(kMainCmdOpenMidiEditor, 0, nullptr);
+            if (HWND ed = MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr; ed && IsWindow(ed)) {
+                EnsureEditorGuardAttached(ed);
+                MarkEditorGuardHandled(ed);
+                if (!IsEditorInNotationMode(ed)) {
+                    ApplyEditorModeCmd(ed, kMidiCmdModeNotation);
+                }
+                g_vh.scorePollutedEditor = true;
+            }
+            if (PreventUIRefresh) PreventUIRefresh(-1);
+            s_inOpenCmd = false;
+            return true;
+        }
+
+        // 普通 MIDI 轨：仅在编辑器曾被导入乐谱轨污染时介入恢复，否则完全交给 REAPER
+        if ((g_vh.scorePollutedEditor || prevWasScore) && g_vh.lastNormalModeCmd != kMidiCmdModeNotation) {
+            s_inOpenCmd = true;
+            if (prevEd && IsWindow(prevEd)) {
+                EnsureEditorGuardAttached(prevEd);
+                ArmEditorSuppression(prevEd, g_vh.lastNormalModeCmd);
+            }
+            if (PreventUIRefresh) PreventUIRefresh(1);
+            Main_OnCommandEx(kMainCmdOpenMidiEditor, 0, nullptr);
+            if (HWND ed = MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr; ed && IsWindow(ed)) {
+                EnsureEditorGuardAttached(ed);
+                if (IsEditorInNotationMode(ed)) {
+                    ApplyEditorModeCmd(ed, g_vh.lastNormalModeCmd);
+                }
+                MarkEditorGuardHandled(ed);
+                g_vh.scorePollutedEditor = false;
+            }
+            if (PreventUIRefresh) PreventUIRefresh(-1);
+            s_inOpenCmd = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+void OnScorePostCommand2(
+    KbdSectionInfo* sec,
+    int actionCommandID,
+    int /*val*/,
+    int /*valhw*/,
+    int /*relmode*/,
+    HWND /*hwnd*/,
+    ReaProject* /*proj*/) {
+    const int secId = sec ? sec->uniqueID : 0;
+    if (secId == kMidiSectionId && IsModeCommand(actionCommandID)) {
+        if (HWND ed = MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr) {
+            RecordUserModeChoice(ed, actionCommandID);
+        }
+    }
+}
 
 void ApplyMidiViewClipStyle(HWND mv, bool enable) {
     if (!mv || !IsWindow(mv)) return;
@@ -4272,6 +4795,7 @@ LRESULT CALLBACK VerticalCanvasWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                     if (hit.trackPtr && SetOnlyTrackSelected) {
                         SetOnlyTrackSelected(hit.trackPtr);
                     }
+                    g_vh.lastScoreModeCmd = kMidiCmdModePianoRoll;
                     if (targetItem && Main_OnCommandEx && SetMediaItemSelected) {
                         Main_OnCommandEx(kMainCmdUnselectAllItems, 0, nullptr);
                         SetMediaItemSelected(targetItem, true);
@@ -4281,7 +4805,7 @@ LRESULT CALLBACK VerticalCanvasWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                     if (SetEditCurPos2) SetEditCurPos2(nullptr, hit.sec, true, false);
                     HWND ed = (MIDIEditor_GetActive && MIDIEditor_GetActive()) ? MIDIEditor_GetActive() : g_vh.hookedEditor;
                     if (ed && IsWindow(ed) && MIDIEditor_OnCommand) {
-                        MIDIEditor_OnCommand(ed, kMidiCmdModePianoRoll);
+                        ApplyEditorModeCmd(ed, kMidiCmdModePianoRoll);
                     }
                 }
             }
@@ -4365,9 +4889,9 @@ LRESULT CALLBACK VerticalCanvasWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         case WM_SYSKEYDOWN: {
             // 直接响应 Alt+1/2/3 原生视图切换，避免焦点在子画布时被吞键
             if (g_vh.hookedEditor && IsWindow(g_vh.hookedEditor) && MIDIEditor_OnCommand) {
-                if (wp == '1') { MIDIEditor_OnCommand(g_vh.hookedEditor, kMidiCmdModePianoRoll); return 0; }
-                if (wp == '2') { MIDIEditor_OnCommand(g_vh.hookedEditor, kMidiCmdModeNamedNotes); return 0; }
-                if (wp == '3') { MIDIEditor_OnCommand(g_vh.hookedEditor, kMidiCmdModeEventList); return 0; }
+                if (wp == '1') { RecordUserModeChoice(g_vh.hookedEditor, kMidiCmdModePianoRoll); ApplyEditorModeCmd(g_vh.hookedEditor, kMidiCmdModePianoRoll); return 0; }
+                if (wp == '2') { RecordUserModeChoice(g_vh.hookedEditor, kMidiCmdModeNamedNotes); ApplyEditorModeCmd(g_vh.hookedEditor, kMidiCmdModeNamedNotes); return 0; }
+                if (wp == '3') { RecordUserModeChoice(g_vh.hookedEditor, kMidiCmdModeEventList); ApplyEditorModeCmd(g_vh.hookedEditor, kMidiCmdModeEventList); return 0; }
             }
             if (g_vh.hookedEditor && IsWindow(g_vh.hookedEditor)) {
                 PostMessageW(g_vh.hookedEditor, msg, wp, lp);
@@ -4441,13 +4965,41 @@ void ActivateCanvasOverlayOnHost(HWND host) {
 
 LRESULT CALLBACK MidiViewSizeSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR /*uid*/, DWORD_PTR /*ref*/) {
     // 在 midiscoreview 即将显示瞬间（首帧 WM_PAINT 之前）同步激活垂直总谱覆盖层，杜绝先闪原生水平乐谱
+    HWND ownerEditor = GetParent(hwnd);
+    if (ShouldSuppressNotationOverlay(ownerEditor)) {
+        if (g_vh.canvasVisible) HideCanvasOverlay();
+        if (msg == WM_SHOWWINDOW && wp == TRUE) {
+            ScheduleRestoreNormalMode(ownerEditor);
+            return 0;
+        }
+        if (msg == WM_WINDOWPOSCHANGING && lp != 0) {
+            auto* pos = reinterpret_cast<WINDOWPOS*>(lp);
+            if ((pos->flags & SWP_SHOWWINDOW) != 0) {
+                pos->flags &= ~SWP_SHOWWINDOW;
+                pos->flags |= SWP_NOZORDER | SWP_NOACTIVATE;
+                ScheduleRestoreNormalMode(ownerEditor);
+            }
+        } else if (msg == WM_ERASEBKGND) {
+            return 1;
+        } else if (msg == WM_PAINT) {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
+    const bool ownerIsScoreTrack = IsScoreImportedTrack(GetEditorActiveTrack(ownerEditor));
     if (msg == WM_SHOWWINDOW && wp == TRUE) {
-        if (NativeNotationVerticalHook::IsEnabled() && !g_vh.canvasVisible) {
+        if (ownerIsScoreTrack && NativeNotationVerticalHook::IsEnabled() && !g_vh.canvasVisible) {
             ActivateCanvasOverlayOnHost(hwnd);
+        } else if (!ownerIsScoreTrack && g_vh.canvasVisible) {
+            HideCanvasOverlay();
         }
     } else if (msg == WM_WINDOWPOSCHANGING && lp != 0) {
         auto* pos = reinterpret_cast<const WINDOWPOS*>(lp);
-        if ((pos->flags & SWP_SHOWWINDOW) != 0 && NativeNotationVerticalHook::IsEnabled() && !g_vh.canvasVisible) {
+        if ((pos->flags & SWP_SHOWWINDOW) != 0 && ownerIsScoreTrack &&
+            NativeNotationVerticalHook::IsEnabled() && !g_vh.canvasVisible) {
             ActivateCanvasOverlayOnHost(hwnd);
         } else if ((pos->flags & SWP_HIDEWINDOW) != 0 && g_vh.canvasVisible) {
             HideCanvasOverlay();
@@ -4601,9 +5153,18 @@ void SyncVerticalScoreOverlayTick() {
 
     const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
 
+    if (ms.editorHwnd && SyncEditorTrackMode(ms.editorHwnd, ms.activeTrack, ms.scoreViewHwnd)) {
+        if (!IsScoreImportedTrack(ms.activeTrack ? ms.activeTrack : GetEditorActiveTrack(ms.editorHwnd))) {
+            HideCanvasOverlay();
+            return;
+        }
+    }
+
     // 只要 MIDI 编辑器存在 midiscoreview（哪怕当前还在钢琴卷帘模式），提前预挂载隐藏画布与子类化，
     // 确保切入乐谱模式收到 WM_SHOWWINDOW 的同一毫秒即刻接管，彻底消除先闪一帧原生视图。
-    if (p.enabled && ms.editorHwnd && ms.scoreViewHwnd && IsWindow(ms.scoreViewHwnd) &&
+    if (p.enabled && ms.editorHwnd && !ShouldSuppressNotationOverlay(ms.editorHwnd) &&
+        IsScoreImportedTrack(ms.activeTrack ? ms.activeTrack : GetEditorActiveTrack(ms.editorHwnd)) &&
+        ms.scoreViewHwnd && IsWindow(ms.scoreViewHwnd) &&
         g_vh.hookedMidiView != ms.scoreViewHwnd) {
         EnsureCanvasAttached(ms.editorHwnd, ms.scoreViewHwnd);
     }
@@ -4623,7 +5184,9 @@ void SyncVerticalScoreOverlayTick() {
         targetHost = g_vh.hookedMidiView;
     }
 
-    const bool wantOverlay = p.enabled && targetEditor != nullptr && targetHost != nullptr;
+    const bool activeIsScore = IsScoreImportedTrack(
+        ms.activeTrack ? ms.activeTrack : GetEditorActiveTrack(targetEditor));
+    const bool wantOverlay = p.enabled && activeIsScore && targetEditor != nullptr && targetHost != nullptr;
 
     if (!wantOverlay) {
         HideCanvasOverlay();
@@ -4735,12 +5298,53 @@ void NativeNotationVerticalHook::Initialize() {
     g_vh.artEvtToken = EventBus::Subscribe("articulation.changed", [](const EventPayload&) {
         g_vh.forceRebuild = true;
     });
+    if (!g_vh.cbtHook) {
+        const DWORD mainTid = ReaperBridge::MainThreadId() ? ReaperBridge::MainThreadId() : GetCurrentThreadId();
+        g_vh.cbtHook = SetWindowsHookExW(WH_CBT, &ScoreCbtProc, nullptr, mainTid);
+    }
+    if (plugin_register && !g_vh.preCmdHookRegistered) {
+        plugin_register("hookcommand2", reinterpret_cast<void*>(&OnScorePreCommand2));
+        g_vh.preCmdHookRegistered = true;
+    }
+    if (plugin_register && !g_vh.postCmdHookRegistered) {
+        plugin_register("hookpostcommand2", reinterpret_cast<void*>(&OnScorePostCommand2));
+        g_vh.postCmdHookRegistered = true;
+    }
     g_vh.timerToken = ReaperBridge::AddTimerCallback([]() {
         SyncVerticalScoreOverlayTick();
     });
 }
 
 void NativeNotationVerticalHook::Shutdown(bool isProcessTerminating) {
+    if (g_vh.cbtHook) {
+        UnhookWindowsHookEx(g_vh.cbtHook);
+        g_vh.cbtHook = nullptr;
+    }
+    if (!isProcessTerminating && plugin_register && g_vh.preCmdHookRegistered) {
+        plugin_register("-hookcommand2", reinterpret_cast<void*>(&OnScorePreCommand2));
+        g_vh.preCmdHookRegistered = false;
+    }
+    if (!isProcessTerminating && plugin_register && g_vh.postCmdHookRegistered) {
+        plugin_register("-hookpostcommand2", reinterpret_cast<void*>(&OnScorePostCommand2));
+        g_vh.postCmdHookRegistered = false;
+    }
+    if (!isProcessTerminating) {
+        for (const auto& kv : g_vh.seenEditors) {
+            if (kv.second.scoreView && IsWindow(kv.second.scoreView)) {
+                RemoveWindowSubclass(kv.second.scoreView, ScoreViewSuppressSubclassProc, kScoreViewSuppressSubclassId);
+            }
+            if (kv.second.midiView && IsWindow(kv.second.midiView)) {
+                RemoveWindowSubclass(kv.second.midiView, MidiViewKeepVisibleSubclassProc, kMidiViewKeepVisibleSubclassId);
+            }
+            if (kv.second.pianoView && IsWindow(kv.second.pianoView)) {
+                RemoveWindowSubclass(kv.second.pianoView, MidiViewKeepVisibleSubclassProc, kMidiViewKeepVisibleSubclassId);
+            }
+            if (kv.first && IsWindow(kv.first)) {
+                RemoveWindowSubclass(kv.first, EditorGuardSubclassProc, kEditorGuardSubclassId);
+            }
+        }
+    }
+    g_vh.seenEditors.clear();
     {
         std::lock_guard<std::mutex> lock(g_vh.mutex);
         if (g_vh.prefsSaveDueMs != 0) {
@@ -4809,6 +5413,14 @@ void NativeNotationVerticalHook::SyncNow() {
 
 void NativeNotationVerticalHook::SetImportCallback(std::function<void()> cb) {
     g_vh.onImportCb = std::move(cb);
+}
+
+void NativeNotationVerticalHook::AllowNextNotationOpen(uint64_t durationMs) noexcept {
+    const ULONGLONG nowMs = GetTickCount64();
+    const ULONGLONG nextUntil = nowMs + durationMs;
+    ULONGLONG cur = g_vh.allowNotationUntilMs.load(std::memory_order_acquire);
+    while (nextUntil > cur && !g_vh.allowNotationUntilMs.compare_exchange_weak(cur, nextUntil, std::memory_order_acq_rel)) {
+    }
 }
 
 } // namespace rmf::score

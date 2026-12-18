@@ -1,0 +1,13 @@
+{
+  "id": "piano-roll-default-zoom",
+  "displayName": "新建钢琴卷帘默认缩放 (Piano Roll Default Zoom)",
+  "version": "1.0.0",
+  "priority": 40,
+  "enabled": true,
+  "description": "首次在钢琴卷帘中打开新建空白 MIDI Item 时，按当前窗口 DPI 自动放大到舒适的默认垂直音符行高。",
+  "native": {
+    "sources": [
+      "native/piano_roll_default_zoom_mod.cpp"
+    ]
+  }
+}

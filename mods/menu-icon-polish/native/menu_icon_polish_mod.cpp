@@ -22,10 +22,24 @@ std::unordered_set<HWND> g_midiHwnds;
 bool IsIconLikeCodeUnit(wchar_t ch) noexcept {
     // UTF-16 surrogate pair (covers all SMP emojis U+1F000..U+1FAFF)
     if (ch >= 0xD800 && ch <= 0xDBFF) return true;
-    // BMP symbol/dingbat/arrow/misc blocks (excludes ASCII and CJK ideographs/punctuation)
+    // BMP symbol/dingbat/arrow/misc blocks (excludes ASCII, general punctuation, and CJK)
     if (ch >= 0x2190 && ch <= 0x2BFF) return true;
-    if (ch == 0x00A9 || ch == 0x00AE) return true;
-    return false;
+    // Emoji-style letterlike/punctuation symbols outside 0x2190..0x2BFF (e.g. ℹ️ U+2139, ™️ U+2122)
+    switch (ch) {
+        case 0x00A9:
+        case 0x00AE:
+        case 0x203C:
+        case 0x2049:
+        case 0x2122:
+        case 0x2139:
+        case 0x3030:
+        case 0x303D:
+        case 0x3297:
+        case 0x3299:
+            return true;
+        default:
+            return false;
+    }
 }
 
 bool HasLeadingIcon(const std::wstring& text) noexcept {
@@ -105,13 +119,18 @@ const wchar_t* PickSemanticIcon(const std::wstring& raw, bool isSubmenu) noexcep
     if (has(L"lock") || has(L"锁定") || has(L"解锁")) return L"\U0001F512"; // 🔒
     if (has(L"color") || has(L"theme") || has(L"颜色") || has(L"着色") || has(L"主题")) return L"\U0001F3A8"; // 🎨
     if (has(L"snapshot") || has(L"快照") || has(L"screenshot")) return L"\U0001F4F7"; // 📷
-    if (has(L"loudness") || has(L"meter") || has(L"peak") || has(L"响度") || has(L"音量表") || has(L"峰值")) return L"\U0001F4CA"; // 📊
+    if (has(L"notation") || has(L"score") || has(L"clef") || has(L"staff") || has(L"乐谱") || has(L"谱表") || has(L"谱号")) return L"\U0001F3BC"; // 🎼
+    if (has(L"zoom") || has(L"缩放") || has(L"放大") || has(L"缩小")) return L"\U0001F50D"; // 🔍
+    if (has(L"transport") || has(L"走带")) return L"\u23EF\uFE0F"; // ⏯️
+    if (has(L"performance") || has(L"性能") || has(L"cpu") || has(L"loudness") || has(L"meter") || has(L"peak") || has(L"响度") || has(L"音量表") || has(L"峰值")) return L"\U0001F4CA"; // 📊
+    if (has(L"go to") || has(L"goto") || has(L"转到") || has(L"跳转")) return L"\U0001F9ED"; // 🧭
+    if (has(L"fullscreen") || has(L"full screen") || has(L"全屏")) return L"\U0001F5A5\uFE0F"; // 🖥️
     if (has(L"cycle") || has(L"sync") || has(L"refresh") || has(L"update") || has(L"循环") || has(L"同步") || has(L"刷新") || has(L"更新")) return L"\U0001F504"; // 🔄
     if (has(L"cue bus") || has(L"send") || has(L"routing") || has(L"bus") || has(L"发送") || has(L"路由") || has(L"母线")) return L"\U0001F500"; // 🔀
     if (has(L"marker") || has(L"region") || has(L"标记") || has(L"区域") || has(L"区间")) return L"\U0001F6A9"; // 🚩
     if (has(L"note") || has(L"notes") || has(L"label") || has(L"备注") || has(L"标签")) return L"\U0001F4DD"; // 📝
     if (has(L"tempo") || has(L"time") || has(L"clock") || has(L"groove") || has(L"metronome") || has(L"速度") || has(L"时钟") || has(L"节拍")) return L"\u23F1\uFE0F"; // ⏱️
-    if (has(L"envelope") || has(L"lfo") || has(L"automation") || has(L"包络") || has(L"自动化")) return L"\U0001F4C8"; // 📈
+    if (has(L"envelope") || has(L"lfo") || has(L"automation") || has(L"包络") || has(L"自动化") || has(L"低频振荡器") || has(L"振荡")) return L"\U0001F4C8"; // 📈
     if (has(L"fx") || has(L"plugin") || has(L"vst") || has(L"effect") || has(L"效果") || has(L"插件")) return L"\U0001F50C"; // 🔌
     if (has(L"browse") || has(L"search") || has(L"find") || has(L"filter") || has(L"浏览") || has(L"搜索") || has(L"查找") || has(L"筛选")) return L"\U0001F50D"; // 🔍
     if (has(L"import") || has(L"open") || has(L"load") || has(L"导入") || has(L"打开") || has(L"加载")) return L"\U0001F4C2"; // 📂
@@ -121,8 +140,8 @@ const wchar_t* PickSemanticIcon(const std::wstring& raw, bool isSubmenu) noexcep
     if (has(L"manage") || has(L"manager") || has(L"project") || has(L"工程") || has(L"管理")) return L"\U0001F4CB"; // 📋
     if (has(L"track") || has(L"mixer") || has(L"volume") || has(L"pan") || has(L"轨道") || has(L"混音") || has(L"调音")) return L"\U0001F39A\uFE0F"; // 🎚️
     if (has(L"live") || has(L"config") || has(L"option") || has(L"setting") || has(L"pref") || has(L"设置") || has(L"配置") || has(L"选项")) return L"\u2699\uFE0F"; // ⚙️
-    if (has(L"about") || has(L"help") || has(L"info") || has(L"check") || has(L"关于") || has(L"帮助")) return L"\u2139\uFE0F"; // ℹ️
-    if (has(L"layout") || has(L"window") || has(L"screen") || has(L"zoom") || has(L"view") || has(L"布局") || has(L"窗口") || has(L"视图")) return L"\U0001FA9F"; // 🪟
+    if (has(L"about") || has(L"help") || has(L"info") || has(L"check") || has(L"propert") || has(L"关于") || has(L"帮助") || has(L"属性")) return L"\u2139\uFE0F"; // ℹ️
+    if (has(L"layout") || has(L"window") || has(L"screen") || has(L"view") || has(L"布局") || has(L"窗口") || has(L"视图")) return L"\U0001FA9F"; // 🪟
     if (has(L"delete") || has(L"remove") || has(L"clear") || has(L"删除") || has(L"移除") || has(L"清除")) return L"\U0001F9F9"; // 🧹
     if (has(L"custom") || has(L"edit") || has(L"自定义") || has(L"编辑")) return L"\u270F\uFE0F"; // ✏️
     if (has(L"script") || has(L"脚本")) return L"\U0001F9E9"; // 🧩

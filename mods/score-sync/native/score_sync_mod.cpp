@@ -154,6 +154,8 @@ void OpenItemsInNativeNotationView(const std::vector<MediaItem*>& items, bool sh
         }
     } uiGuard;
 
+    NativeNotationVerticalHook::AllowNextNotationOpen(1500);
+
     if (!items.empty() && Main_OnCommandEx && SetMediaItemSelected) {
         Main_OnCommandEx(kMainCmdUnselectAllItems, 0, nullptr);
         for (MediaItem* it : items) {
@@ -1033,6 +1035,7 @@ public:
             []() {
                 if (MIDIEditor_GetActive && MIDIEditor_OnCommand) {
                     if (HWND ed = MIDIEditor_GetActive(); ed && IsWindow(ed)) {
+                        NativeNotationVerticalHook::AllowNextNotationOpen(1000);
                         MIDIEditor_OnCommand(ed, kMidiCmdModeNotation);
                     }
                 }

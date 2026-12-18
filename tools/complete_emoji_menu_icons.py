@@ -31,6 +31,8 @@ BAD_GLYPHS: set[str] = {
     "🤖", "🔦", "🔜", "🔝", "🔙", "🧼", "🪞", "👁️‍🗨️", "🎤",
     # Tiny variation-selector arrows/play triangle in Windows 11 Segoe UI Symbol
     "↕️", "↔️", "↕", "↔", "▶️", "▶",
+    # Literal puns / awkward monochrome silhouettes in Windows 11 menus
+    "🛤️", "🕰️", "⛓️",
 }
 
 # Exact normalized-label overrides (checked before existing_map and regex rules)
@@ -73,12 +75,38 @@ EXACT_ICON_OVERRIDES: dict[str, str] = {
     "人性化": "✨",
     "人性化音符": "✨",
     "现场演出配置": "🎛️",
-    "全屏": "🪟",
+    "全屏": "🖥️",
+    "层叠所有浮动的窗口": "📑",
+    "模式：乐谱视图": "🎼",
+    "模式：音乐记谱": "🎼",
+    "模式：命名音符": "🔖",
+    "模式：音符命名": "🔖",
+    "模式：事件列表": "📋",
+    "低频振荡器": "📈",
+    "标尺、走带、事件属性的时间格式": "⏱️",
+    "在钢琴卷帘的按键上显示音符名称": "🏷️",
+    "性能表": "📊",
+    "峰值显示设置": "📊",
+    "走带": "⏯️",
+    "轨道管理器": "📋",
+    "轨道编组管理器": "🔗",
+    "轨道": "🎚️",
+    "此轨道": "🎚️",
+    "大时钟": "🕒",
+    "转到": "🧭",
+    "跳转到": "🧭",
+    "效果": "🔌",
 }
 
 # Semantic icon rules (monochrome-friendly Windows 11 Emoji Menu glyphs; never uses 🔹 or tiny ↕️/↔️/▶️)
 SEMANTIC_RULES: list[tuple[str, str]] = [
     # --- High-priority DAW-specific disambiguation ---
+    (r"乐谱|谱表|谱号|notation|score|clef|staff", "🎼"),
+    (r"放大|缩小|缩放|zoom", "🔍"),
+    (r"低频振荡器|lfo", "📈"),
+    (r"性能表|性能|performance|CPU", "📊"),
+    (r"走带|transport", "⏯️"),
+    (r"转到|跳转|go to|goto", "🧭"),
     (r"锁定|解锁|保护|lock", "🔒"),
     (r"节拍器|预备拍|metronome|pre-?roll", "⏱️"),
     (r"协奏|solo in front", "🎧"),
