@@ -4583,7 +4583,7 @@ void ShowCanvasContextMenu(HWND hwnd, POINT screenPt) {
                 101, L"📄  分页总谱");
     AppendMenuW(menu, MF_STRING | (p.layout == VerticalScoreLayout::ContinuousFlow ? MF_CHECKED : 0),
                 102, L"📜  连续总谱");
-    AppendMenuW(menu, MF_STRING, 103, L"↩️  原生水平乐谱");
+    AppendMenuW(menu, MF_STRING, 103, L"🔄  原生水平乐谱");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING | (p.theme == VerticalScoreTheme::LightPaper ? MF_CHECKED : 0),

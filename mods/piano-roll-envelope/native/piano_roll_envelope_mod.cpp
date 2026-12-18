@@ -1982,7 +1982,7 @@ HMENU BuildEnvelopeBindingSubmenu(MediaTrack* track, int laneType, const Resolve
         MenuEntryAction act;
         act.kind = MenuEntryAction::Kind::UnbindToRawCc;
         const UINT id = RegisterMenuAction(nextId, std::move(act));
-        AppendMenuTextW(sub, MF_STRING, id, "↩️  恢复为普通 CC");
+        AppendMenuTextW(sub, MF_STRING, id, "🔄  恢复为普通 CC");
     }
     if (laneType >= 0 && laneType <= 127) {
         MenuEntryAction act;
@@ -2248,7 +2248,7 @@ void ShowEnvelopeLaneContextMenu(void* editor, HWND midiViewHwnd, int laneType, 
     {
         MenuEntryAction act;
         act.kind = MenuEntryAction::Kind::UnbindToRawCc;
-        AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "↩️  恢复为普通 CC");
+        AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "🔄  恢复为普通 CC");
     }
 
     const UINT cmd = static_cast<UINT>(TrackPopupMenu(

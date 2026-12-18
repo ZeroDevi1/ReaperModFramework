@@ -3487,7 +3487,7 @@ BOOL WINAPI Hook_TrackPopupMenu(
             AppendMenuW(exprSub, MF_STRING, regCmd(a), Utf8ToWide("🎭  切换为表达映射").c_str());
         } else {
             MenuCmdAction a; a.kind = MenuCmdAction::Kind::UnbindLaneAsExpr;
-            AppendMenuW(exprSub, MF_STRING, regCmd(a), Utf8ToWide("↩️  切回 Bank/Program").c_str());
+            AppendMenuW(exprSub, MF_STRING, regCmd(a), Utf8ToWide("🔄  切回 Bank/Program").c_str());
         }
         {
             MenuCmdAction a; a.kind = MenuCmdAction::Kind::OpenSetup;

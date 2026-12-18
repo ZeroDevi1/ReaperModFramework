@@ -1986,11 +1986,11 @@ public:
 
         regBoth("RMF_CT_INVERT_UP", "RMF_CT_MIDI_INVERT_UP",
                 "RMF：和弦上转位",
-                []() { ApplyMidiVoicingOp(VoicingOp::InvertUp); }, "⬆️  上转位");
+                []() { ApplyMidiVoicingOp(VoicingOp::InvertUp); }, "🔼  上转位");
 
         regBoth("RMF_CT_INVERT_DOWN", "RMF_CT_MIDI_INVERT_DOWN",
                 "RMF：和弦下转位",
-                []() { ApplyMidiVoicingOp(VoicingOp::InvertDown); }, "⬇️  下转位");
+                []() { ApplyMidiVoicingOp(VoicingOp::InvertDown); }, "🔽  下转位");
 
         regBoth("RMF_CT_DROP2", "RMF_CT_MIDI_DROP2",
                 "RMF：Drop-2 排列",
