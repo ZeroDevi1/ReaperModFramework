@@ -187,7 +187,7 @@ public:
             showConductor = !showConductor;
             StateStore::SetBool("global_conductor", showConductor);
             Refresh();
-        }, "显示速度、拍号与调性", DisplayName(), 0, [] { return int(showConductor); })) ++count;
+        }, "⏱️  显示速度、拍号与调性", "🌐  全局轨道", 0, [] { return int(showConductor); })) ++count;
         if (CommandRegistry::Register(Domain(), "RMF_GLOBAL_KEY", "RMF: 插入当前调性标记", [] {
             if (!enabled) return;
             auto h = HarmonyContext::Snapshot();
@@ -196,7 +196,7 @@ public:
             ScopedUndoBlock undo("RMF：插入调性标记");
             AddProjectMarker2(nullptr, false, GetCursorPositionEx(nullptr), 0, name.c_str(), -1, 0);
             UpdateTimeline();
-        }, "插入当前调性标记", DisplayName())) ++count;
+        }, "🚩  插入当前调性标记", "🌐  全局轨道")) ++count;
         for (auto event : {"harmony.timeline_changed", "harmony.chord_changed"})
             tokens.push_back(EventBus::Subscribe(event, [](const EventPayload&) { if (enabled) Refresh(); }));
         SettingsUi::RegisterSection({Id(), DisplayName(), "", {}, ""});

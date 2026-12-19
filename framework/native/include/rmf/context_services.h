@@ -222,6 +222,10 @@ public:
 // ============================================================================
 class NativeUi {
 public:
+    // TPM_NONOTIFY 菜单不会可靠地通知编辑器窗口，显示前主动处理整棵菜单。
+    using PopupHandler = void (*)(HWND, HMENU);
+    static void SetPopupHandler(PopupHandler handler) noexcept;
+    static void PreparePopup(HWND owner, HMENU menu);
     static void ApplyDarkTheme(HWND h, const wchar_t* themeName = L"DarkMode_Explorer") noexcept;
     static void ApplyDarkTitleBar(HWND hwnd) noexcept;
     static double GetDpiScale(HWND hwnd) noexcept;

@@ -266,7 +266,7 @@ void ShowMultiInstrumentMenu(
     for (size_t i = 0; i < slots.size() && i < 32; ++i) {
         const auto& s = slots[i];
         const bool isOpen = TrackFX_GetFloatingWindow && (TrackFX_GetFloatingWindow(s.track, s.fxIndex) != nullptr);
-        std::string label = s.fxName;
+        std::string label = "🎹  " + s.fxName;
         if (!s.routeHint.empty()) {
             label += "  [" + s.routeHint + ": " + s.trackName + "]";
         }
@@ -283,6 +283,7 @@ void ShowMultiInstrumentMenu(
     POINT pt = {};
     GetCursorPos(&pt);
     HWND host = (ownerHwnd && IsWindow(ownerHwnd)) ? ownerHwnd : (GetMainHwnd ? GetMainHwnd() : nullptr);
+    NativeUi::PreparePopup(host, menu);
     const UINT cmd = static_cast<UINT>(TrackPopupMenu(
         menu, TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_RIGHTBUTTON | TPM_NONOTIFY,
         pt.x, pt.y, 0, host, nullptr));
@@ -332,6 +333,7 @@ void ShowNoInstrumentMenu(MediaTrack* targetTrack, HWND ownerHwnd) {
     POINT pt = {};
     GetCursorPos(&pt);
     HWND host = (ownerHwnd && IsWindow(ownerHwnd)) ? ownerHwnd : (GetMainHwnd ? GetMainHwnd() : nullptr);
+    NativeUi::PreparePopup(host, menu);
     const UINT cmd = static_cast<UINT>(TrackPopupMenu(
         menu, TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_RIGHTBUTTON | TPM_NONOTIFY,
         pt.x, pt.y, 0, host, nullptr));

@@ -191,6 +191,7 @@ BOOL WINAPI Hook_TrackPopupMenu(
     std::vector<MenuHandler> handlers;
     for (auto& c : clients)
         if (*c.enabled && c.menu) handlers.push_back(c.menu(hMenu, ctx));
+    NativeUi::PreparePopup(hWnd, hMenu);
     BOOL result = orig(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
     for (auto& handler : handlers) {
         if (handler && handler(result)) {

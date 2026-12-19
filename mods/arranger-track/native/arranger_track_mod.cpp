@@ -159,12 +159,13 @@ public:
     const char* DisplayName() const noexcept override { return "编曲轨"; }
     ModDomain Domain() const noexcept override { return ModDomain::Workflow; }
     int Priority() const noexcept override { return 35; }
+    const char* MenuIcon() const noexcept override { return "🗂️"; }
     void BindActions() override {
-        Bind("RMF_REGION_AUDITION", "循环试听", [] { Arrange(Audition); });
-        Bind("RMF_REGION_APPEND", "复制到工程末尾", [] { Arrange(Append); });
-        Bind("RMF_REGION_EARLIER", "前移乐段", [] { Arrange(Earlier); });
-        Bind("RMF_REGION_LATER", "后移乐段", [] { Arrange(Later); });
-        Bind("RMF_REGION_ORDER", "编曲顺序…", [] { Arrange(Order); });
+        Bind("RMF_REGION_AUDITION", "循环试听", [] { Arrange(Audition); }, {}, "🔁");
+        Bind("RMF_REGION_APPEND", "复制到工程末尾", [] { Arrange(Append); }, {}, "📋");
+        Bind("RMF_REGION_EARLIER", "前移乐段", [] { Arrange(Earlier); }, {}, "⏮️");
+        Bind("RMF_REGION_LATER", "后移乐段", [] { Arrange(Later); }, {}, "⏭️");
+        Bind("RMF_REGION_ORDER", "编曲顺序…", [] { Arrange(Order); }, {}, "📑");
         Context("Ruler/arrange context");
     }
 };

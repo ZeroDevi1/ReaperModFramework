@@ -1727,7 +1727,7 @@ HMENU BuildEnvelopeBindingSubmenu(MediaTrack* track, int laneType, const Resolve
             const EnvelopeDomain dom = GetEnvelopeDomainCached(e, false);
             const int ptN = CountEnvelopePoints ? CountEnvelopePoints(e) : 0;
             char label[256] = {};
-            sprintf_s(label, sizeof(label), "%s  (%d 点)", dom.name.c_str(), ptN);
+            sprintf_s(label, sizeof(label), "📈  %s  (%d 点)", dom.name.c_str(), ptN);
             MenuEntryAction act;
             act.kind = MenuEntryAction::Kind::BindTrackEnv;
             act.env = e;
@@ -1856,7 +1856,7 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
         {EnvTool::Select, "🖱️  选择\t1"},
         {EnvTool::Pencil, "✏️  画笔\t2"},
         {EnvTool::Line, "📏  直线\t3"},
-        {EnvTool::Parabola, "〰️  抛物线\t4"},
+        {EnvTool::Parabola, "📉  抛物线\t4"},
         {EnvTool::Sine, "📈  正弦波\t5"},
         {EnvTool::Triangle, "📐  三角波\t6"},
         {EnvTool::Square, "📶  方波\t7"},
@@ -1910,7 +1910,7 @@ HMENU BuildCubaseToolsSubmenu(UINT& nextId) {
         const bool chk = std::abs(g_parabolaTension - t.v) < 0.05;
         AppendMenuTextW(tensSub, MF_STRING | (chk ? MF_CHECKED : 0), id, t.text);
     }
-    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(tensSub), "〰️  抛物线曲率");
+    AppendMenuTextW(sub, MF_POPUP, reinterpret_cast<UINT_PTR>(tensSub), "📉  抛物线曲率");
 
     HMENU perSub = CreatePopupMenu();
     struct PerItem { double qn; const char* text; };
@@ -2105,6 +2105,7 @@ void ShowEnvelopeLaneContextMenu(void* editor, HWND midiViewHwnd, int laneType, 
         AppendMenuTextW(menu, MF_STRING, RegisterMenuAction(nextId, std::move(act)), "🔄  恢复为普通 CC");
     }
 
+    NativeUi::PreparePopup(midiViewHwnd, menu);
     const UINT cmd = static_cast<UINT>(TrackPopupMenu(
         menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
         screenPt.x, screenPt.y, 0, midiViewHwnd, nullptr));

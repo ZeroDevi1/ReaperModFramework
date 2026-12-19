@@ -329,6 +329,7 @@ void ShowMidiGridMenu() {
 
     POINT pt{};
     GetCursorPos(&pt);
+    NativeUi::PreparePopup(owner, menu);
     const int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, owner, nullptr);
     DestroyMenu(menu);
 
@@ -381,13 +382,13 @@ public:
                         NativeEditorLayout::Restore(g_st.editorHwnd);
                     }
                 },
-                "轨道列表停靠左侧",
+                "📋  轨道列表停靠左侧",
                 []() -> int { return g_st.dockLeft ? 1 : 0; });
 
         regBoth("RMF_MVP_GRID_MENU", "RMF_MVP_MIDI_GRID_MENU",
                 "RMF：钢琴卷帘 - 网格精度",
                 []() { ShowMidiGridMenu(); },
-                "网格精度...");
+                "📐  网格精度...");
 
         g_st.timerToken = ReaperBridge::AddTimerCallback(OnTimerTick);
 

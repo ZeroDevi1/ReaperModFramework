@@ -1,3 +1,4 @@
+#include "rmf/context_services.h"
 #include "vertical_score_view.h"
 
 #include "rmf/music_theory.h"
@@ -4601,7 +4602,7 @@ void ShowCanvasContextMenu(HWND hwnd, POINT screenPt) {
         for (size_t i = 0; i < g_vh.liveDoc.tracks.size() && i < 64; ++i) {
             const auto& t = g_vh.liveDoc.tracks[i];
             const bool vis = (g_vh.hiddenTrackGuids.count(t.guid) == 0);
-            const std::wstring wName = ReaperBridge::Utf8ToWide(t.name);
+            const std::wstring wName = L"🎚️  " + ReaperBridge::Utf8ToWide(t.name);
             AppendMenuW(trkSub, MF_STRING | (vis ? MF_CHECKED : 0), 510 + i, wName.c_str());
         }
     }
@@ -4623,6 +4624,7 @@ void ShowCanvasContextMenu(HWND hwnd, POINT screenPt) {
         AppendMenuW(menu, MF_STRING, 141, L"📂  导入乐谱...");
     }
 
+    NativeUi::PreparePopup(hwnd, menu);
     const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
                                    screenPt.x, screenPt.y, 0, hwnd, nullptr);
     DestroyMenu(menu);

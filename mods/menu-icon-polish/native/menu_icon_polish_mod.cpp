@@ -63,7 +63,7 @@ public:
         using GetMetrics = BOOL(WINAPI*)(UINT, UINT, PVOID, UINT, UINT);
         static auto getMetrics = reinterpret_cast<GetMetrics>(
             GetProcAddress(GetModuleHandleW(L"user32.dll"), "SystemParametersInfoForDpi"));
-        const auto dpi = static_cast<UINT>(NativeUi::GetDpiScale(owner) * 96);
+        const auto dpi = static_cast<UINT>(NativeUi::GetDpiScale(owner) * 96.0 + 0.5);
         if (!(getMetrics && getMetrics(SPI_GETNONCLIENTMETRICS, metrics.cbSize, &metrics, 0, dpi)) &&
             !SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, metrics.cbSize, &metrics, 0)) return;
         font_ = CreateFontIndirectW(&metrics.lfMenuFont);
@@ -82,8 +82,9 @@ public:
     }
 
     bool Fits(std::wstring_view glyph) const noexcept {
-        if (glyph.empty() || glyph.front() == L'▪' || glyph.front() == L'▶' ||
-            glyph.front() == L'↕' || glyph.front() == L'↔' || glyph.starts_with(L"🔹")) return false;
+        if (glyph.empty() || glyph.front() == L'〰' || glyph.front() == L'▪' || glyph.front() == L'▶' ||
+            glyph.front() == L'↕' || glyph.front() == L'↔' || glyph.front() == L'↩' ||
+            glyph.front() == L'↪' || glyph.starts_with(L"🔹") || glyph.starts_with(L"\U0001FABE")) return false;
         return !cell_ || Width(glyph) == cell_;
     }
 };
@@ -142,6 +143,7 @@ const wchar_t* PickSemanticIcon(const std::wstring& raw, bool isSubmenu) noexcep
     const std::wstring s = ToLowerWithoutShortcut(raw);
     auto has = [&](const wchar_t* kw) -> bool { return s.find(kw) != std::wstring::npos; };
 
+    if (has(L"抛物线") || has(L"parabola")) return L"📉";
     if (s == L"声部" || s == L"voice") return L"🎶";
     if (s == L"八度" || s == L"octave") return L"🎹";
     if (s == L"连音" || s == L"tuplet") return L"🎵";
@@ -190,11 +192,11 @@ const wchar_t* PickSemanticIcon(const std::wstring& raw, bool isSubmenu) noexcep
     return isSubmenu ? L"\U0001F9F0" : L"\U0001F9E9"; // 🧰 / 🧩
 }
 
-void PolishPopupMenuIcons(HWND owner, HMENU hMenu) {
+void PolishPopupMenuIcons(HMENU hMenu, const MenuMetrics& metrics, bool includeChildren, unsigned depth = 0) {
     if (!hMenu || !g_enabled.load(std::memory_order_acquire)) return;
     const int count = GetMenuItemCount(hMenu);
     if (count <= 0) return;
-    const MenuMetrics metrics(owner);
+    if (depth > 32) return;
 
     for (int i = 0; i < count; ++i) {
         MENUITEMINFOW mii{};
@@ -202,6 +204,8 @@ void PolishPopupMenuIcons(HWND owner, HMENU hMenu) {
         mii.fMask = MIIM_FTYPE | MIIM_STRING | MIIM_SUBMENU | MIIM_BITMAP;
         mii.dwTypeData = nullptr;
         if (!GetMenuItemInfoW(hMenu, static_cast<UINT>(i), TRUE, &mii)) continue;
+        if (includeChildren && mii.hSubMenu)
+            PolishPopupMenuIcons(mii.hSubMenu, metrics, true, depth + 1);
         if (mii.hbmpItem || (mii.fType & (MFT_SEPARATOR | MFT_OWNERDRAW | MFT_BITMAP)) != 0) continue;
         if (mii.cch == 0 || mii.cch > 512) continue;
 
@@ -227,7 +231,8 @@ void PolishPopupMenuIcons(HWND owner, HMENU hMenu) {
             if (icon.empty()) continue;
             start = text.find_first_not_of(L' ', gap);
             if (start == std::wstring::npos || text[start] == L'\t') continue;
-        } else if (ShouldSkipItem(text)) {
+        } else if (includeChildren || ShouldSkipItem(text)) {
+            // 主动遍历时只校正已有图标，避免给参数值、轨道名等动态文本添加前缀。
             continue;
         }
 
@@ -272,7 +277,7 @@ LRESULT CALLBACK MenuIconSubclassProc(
     if (msg == WM_INITMENUPOPUP && HIWORD(lParam) == 0) {
         LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
         if (g_enabled.load(std::memory_order_acquire)) {
-            PolishPopupMenuIcons(hwnd, reinterpret_cast<HMENU>(wParam));
+            PolishPopupMenuIcons(reinterpret_cast<HMENU>(wParam), MenuMetrics(hwnd), false);
         }
         return res;
     }
@@ -326,6 +331,10 @@ public:
             ++actions;
         }
 
+        NativeUi::SetPopupHandler([](HWND owner, HMENU menu) {
+            if (g_enabled.load(std::memory_order_acquire))
+                PolishPopupMenuIcons(menu, MenuMetrics(owner), true);
+        });
         AttachMainWindow(ctx.mainHwnd ? ctx.mainHwnd : ReaperBridge::MainHwnd());
         AttachMidiEditorIfNeeded(MidiEditorContext::Snapshot().editorHwnd);
 
@@ -359,6 +368,7 @@ public:
     }
 
     void Shutdown(bool /*isProcessTerminating*/) override {
+        NativeUi::SetPopupHandler(nullptr);
         if (midiEvtToken_) {
             EventBus::Unsubscribe(midiEvtToken_);
             midiEvtToken_ = 0;

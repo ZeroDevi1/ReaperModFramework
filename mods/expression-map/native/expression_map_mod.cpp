@@ -3186,6 +3186,7 @@ std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 
             POINT scr = pt;
             ClientToScreen(hwnd, &scr);
+            NativeUi::PreparePopup(hwnd, menu);
             const UINT cmd = static_cast<UINT>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, scr.x, scr.y, hwnd, nullptr));
             DestroyMenu(menu);
 
@@ -3325,7 +3326,7 @@ MenuHandler BuildLaneMenu(HMENU hMenu, MenuContext* ctx) {
             for (size_t i = 0; i < cap; ++i) {
                 MenuCmdAction a; a.kind = MenuCmdAction::Kind::BindTrackMap; a.strArg = list[i]->id;
                 const UINT fl = MF_STRING | ((curMap && curMap->id == list[i]->id) ? MF_CHECKED : 0);
-                AppendMenuW(sub, fl, regCmd(a), Utf8ToWide(list[i]->name).c_str());
+                AppendMenuW(sub, fl, regCmd(a), Utf8ToWide("🎭  " + list[i]->name).c_str());
             }
             if (list.size() > cap) {
                 AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);

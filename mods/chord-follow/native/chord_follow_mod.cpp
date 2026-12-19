@@ -137,17 +137,19 @@ public:
     const char* DisplayName() const noexcept override { return "跟随和弦轨"; }
     ModDomain Domain() const noexcept override { return ModDomain::Harmony; }
     int Priority() const noexcept override { return 32; }
+    const char* MenuIcon() const noexcept override { return "🎼"; }
     void BindActions() override {
         const char* labels[] = {"不跟随", "平行移调", "和弦音匹配", "声部连接", "低音跟随", "旋律跟随"};
+        const char* icons[] = {"🚫", "🔀", "🎵", "🎶", "🎹", "✨"};
         for (int i = 0; i <= Melody; ++i)
             Bind("RMF_FOLLOW_" + std::to_string(i), labels[i], [i] { Follow(Mode(i)); },
-                 [i] { return CurrentMode() == i; });
+                 [i] { return CurrentMode() == i; }, icons[i]);
         Bind("RMF_FOLLOW_APPLY", "应用轨道模式", [] {
             int mode = CurrentMode();
             if (mode < Parallel || mode > Melody) return Report("轨道未设置跟随模式");
             if (CountSelectedMediaItems(nullptr) != 1) return Report("请选择一个 MIDI Item");
             Follow(Mode(mode));
-        });
+        }, {}, "✅");
         Context("Media item context");
         Context("Track control panel context");
         Context("Mixer context");

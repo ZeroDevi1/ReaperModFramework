@@ -1041,7 +1041,7 @@ public:
                 }
                 if (Main_OnCommandEx) Main_OnCommandEx(kMainCmdPlayStop, 0, nullptr);
             },
-            "▶  乐谱播放 / 暂停");
+            "⏯️  乐谱播放 / 暂停");
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),

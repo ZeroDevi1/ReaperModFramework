@@ -1855,6 +1855,7 @@ BOOL WINAPI Hook_ChordTrackTcpMenu(
         }
     }
 
+    NativeUi::PreparePopup(hWnd, hMenu);
     const BOOL ret = orig(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
     if ((uFlags & TPM_RETURNCMD) != 0) {
         const int cmd = static_cast<int>(ret);

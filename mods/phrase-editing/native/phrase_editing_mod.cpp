@@ -214,19 +214,20 @@ public:
     ModDomain Domain() const noexcept override { return ModDomain::MidiEditing; }
     int Priority() const noexcept override { return 31; }
     bool MidiActions() const override { return true; }
+    const char* MenuIcon() const noexcept override { return "🎵"; }
     void BindActions() override {
-        Bind("RMF_PHRASE_DUPLICATE", "复制到后方", [] { Edit(Duplicate); });
-        Bind("RMF_PHRASE_REPEAT", "重复乐句…", [] { Edit(Repeat); });
-        Bind("RMF_PHRASE_COPY", "复制表情", [] { Edit(Copy); });
-        Bind("RMF_PHRASE_PASTE", "粘贴表情", [] { Edit(Paste); });
-        Bind("RMF_PHRASE_STRETCH", "拉伸乐句…", [] { Edit(Stretch); });
-        Bind("RMF_PHRASE_TRANSPOSE", "乐句移调…", [] { Edit(Transpose); });
-        Bind("RMF_PHRASE_SPLIT", "在光标处拆分", [] { Edit(Split); });
+        Bind("RMF_PHRASE_DUPLICATE", "复制到后方", [] { Edit(Duplicate); }, {}, "📋");
+        Bind("RMF_PHRASE_REPEAT", "重复乐句…", [] { Edit(Repeat); }, {}, "🔁");
+        Bind("RMF_PHRASE_COPY", "复制表情", [] { Edit(Copy); }, {}, "📤");
+        Bind("RMF_PHRASE_PASTE", "粘贴表情", [] { Edit(Paste); }, {}, "📝");
+        Bind("RMF_PHRASE_STRETCH", "拉伸乐句…", [] { Edit(Stretch); }, {}, "📏");
+        Bind("RMF_PHRASE_TRANSPOSE", "乐句移调…", [] { Edit(Transpose); }, {}, "🎹");
+        Bind("RMF_PHRASE_SPLIT", "在光标处拆分", [] { Edit(Split); }, {}, "✂️");
         Bind("RMF_PHRASE_CC", "设置附加 CC…", [] {
             auto cc = AskNumber("附加表情", "CC 编号", StateStore::GetInt("phrase_extra_cc", 0, 119, 2), 0, 119, true);
             if (cc && *cc != 32) StateStore::SetInt("phrase_extra_cc", int(*cc));
             else if (cc) Report("CC32 用于音色库选择");
-        });
+        }, {}, "🎛️");
         Context("Media item context");
         Context("MIDI piano roll context");
     }

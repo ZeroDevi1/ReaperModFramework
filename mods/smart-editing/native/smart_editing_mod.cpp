@@ -63,12 +63,13 @@ public:
     const char* DisplayName() const noexcept override { return "智能编辑"; }
     ModDomain Domain() const noexcept override { return ModDomain::Workflow; }
     int Priority() const noexcept override { return 30; }
+    const char* MenuIcon() const noexcept override { return "✨"; }
     void BindActions() override {
         Bind("RMF_SMART_STUDIO", "Studio One", [] { Apply(1); },
-             [] { return StateStore::GetInt(preset, 0, 2, 0) == 1; });
+             [] { return StateStore::GetInt(preset, 0, 2, 0) == 1; }, "🎹");
         Bind("RMF_SMART_CUBASE", "Cubase", [] { Apply(2); },
-             [] { return StateStore::GetInt(preset, 0, 2, 0) == 2; });
-        Bind("RMF_SMART_RESTORE", "恢复鼠标设置", [] { Apply(0); });
+             [] { return StateStore::GetInt(preset, 0, 2, 0) == 2; }, "🎼");
+        Bind("RMF_SMART_RESTORE", "恢复鼠标设置", [] { Apply(0); }, {}, "🔄");
     }
     void OnStateChanged(const StateSnapshot& state) override {
         ActionMod::OnStateChanged(state);

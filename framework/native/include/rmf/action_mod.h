@@ -29,17 +29,21 @@ class ActionMod : public IMod {
     int count = 0;
 protected:
     virtual bool MidiActions() const { return false; }
+    virtual const char* MenuIcon() const noexcept { return "🧩"; }
+    std::string MenuGroup() const { return std::string(MenuIcon()) + "  " + DisplayName(); }
     virtual void BindActions() = 0;
     void Bind(const std::string& id, const std::string& label, std::function<void()> run,
-              std::function<int()> checked = {}) {
+              std::function<int()> checked = {}, const char* icon = nullptr) {
         auto action = [this, run] { if (enabled) run(); };
+        const std::string group = MenuGroup();
+        const std::string menuLabel = std::string(icon && *icon ? icon : MenuIcon()) + "  " + label;
         if (CommandRegistry::Register(Domain(), id, std::string("RMF: ") + DisplayName() + " · " + label,
-                                      action, label, DisplayName(), 0, checked) > 0) ++count;
+                                      action, menuLabel, group, 0, checked) > 0) ++count;
         if (MidiActions() && CommandRegistry::Register(Domain(), id + "_MIDI",
-                std::string("RMF: ") + DisplayName() + " · " + label, action, label, DisplayName(), 32060, checked) > 0)
+                std::string("RMF: ") + DisplayName() + " · " + label, action, menuLabel, group, 32060, checked) > 0)
             ++count;
     }
-    void Context(const char* menu) { ReaperBridge::AddContextGroup(menu, DisplayName()); }
+    void Context(const char* menu) { ReaperBridge::AddContextGroup(menu, MenuGroup()); }
 public:
     ModActivationResult Activate(const ModContext&) override {
         BindActions();

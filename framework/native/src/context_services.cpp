@@ -1131,6 +1131,16 @@ void NativeUi::ApplyDarkTitleBar(HWND hwnd) noexcept {
     DwmSetWindowAttribute(hwnd, 34, &border, sizeof(border));
 }
 
+static NativeUi::PopupHandler popupHandler = nullptr;
+
+void NativeUi::SetPopupHandler(PopupHandler handler) noexcept {
+    popupHandler = handler;
+}
+
+void NativeUi::PreparePopup(HWND owner, HMENU menu) {
+    if (popupHandler && menu) popupHandler(owner, menu);
+}
+
 double NativeUi::GetDpiScale(HWND hwnd) noexcept {
     using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
     static GetDpiForWindowFn fn = []() -> GetDpiForWindowFn {

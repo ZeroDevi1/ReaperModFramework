@@ -1209,7 +1209,7 @@ void ShowQuickScalePickerMenu() {
 
     const auto* curSc = theory::FindScaleById(eff.scaleId);
     const std::wstring header = ReaperBridge::Utf8ToWide(
-        std::string(theory::PitchClassName(eff.root)) + " " +
+        std::string("🎼  ") + theory::PitchClassName(eff.root) + " " +
         (curSc ? curSc->nameZh : eff.scaleId) +
         (eff.fromChord && !eff.chordLabel.empty() ? (" · " + eff.chordLabel) : ""));
     AppendMenuW(rootMenu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, header.c_str());
@@ -1254,6 +1254,7 @@ void ShowQuickScalePickerMenu() {
 
     POINT pt = {};
     GetCursorPos(&pt);
+    NativeUi::PreparePopup(owner, rootMenu);
     const int chosen = TrackPopupMenu(rootMenu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, owner, nullptr);
     DestroyMenu(rootMenu);
 

@@ -22,7 +22,10 @@ BACKUP_ROOT = pathlib.Path(r"C:\Users\demon\AppData\Roaming\REAPER\rmf-backups")
 
 # Unprofessional / literal-pun upstream emojis and tiny Win11 monochrome symbols to replace
 # These prefixes do not occupy one regular emoji cell in Win32 menu text.
-UNEVEN_GLYPHS = {"▪", "▪️", "🔹", "▶", "▶️", "↕", "↕️", "↔", "↔️", "🏳‍🌈", "🏳️‍🌈"}
+UNEVEN_GLYPHS = {
+    "〰", "〰️", "▪", "▪️", "🔹", "▶", "▶️", "↕", "↕️", "↔", "↔️",
+    "↩", "↩️", "↪", "↪️", "\U0001fabe", "🏳‍🌈", "🏳️‍🌈",
+}
 BAD_GLYPHS: set[str] = {
     *UNEVEN_GLYPHS,
     "🚦", "👻", "🛴", "🛹", "🗞️", "⛰️", "🏔️", "👏", "🐏", "🍢",
@@ -39,6 +42,9 @@ BAD_GLYPHS: set[str] = {
 
 # Exact normalized-label overrides (checked before existing_map and regex rules)
 EXACT_ICON_OVERRIDES: dict[str, str] = {
+    "抛物线": "📉",
+    "抛物线曲率": "📉",
+    "起点偏移": "📍",
     "声部": "🎶",
     "八度": "🎹",
     "连音": "🎵",
@@ -156,8 +162,8 @@ SEMANTIC_RULES: list[tuple[str, str]] = [
     (r"剪切.*时间选区|剪切.*选区|剪切|cut", "✂️"),
     (r"粘贴|paste", "📝"),
     (r"复写|副本|duplicate", "🖨️"),
-    (r"撤销|撤消|undo", "↩️"),
-    (r"重做|恢复|redo", "↪️"),
+    (r"撤销|撤消|undo", "⏪"),
+    (r"重做|恢复|redo", "⏩"),
     (r"历史|操作记录|撤销点|history", "⏳"),
 
     # --- Audio editing / Fades / Split / Phase / Repair ---
@@ -616,12 +622,14 @@ def align_prefixes(lines: list[str], existing_map: dict[str, str]) -> list[str]:
     output = []
     for line in lines:
         section = extract_section_name(line) or section
+        if re.match(r"^[0-9A-Fa-f]{16}=", line):
+            line = line.replace(r"\n〰️  ", r"\n📍  ")
         match = re.match(r"^([0-9A-Fa-f]{16}=)([^\s]{1,8})( +)", line)
         if match:
             key, icon, gap = match.groups()
             label = line[match.end():]
             if icon in UNEVEN_GLYPHS:
-                icon = pick_icon(section, label, existing_map)
+                icon = "📍" if label.startswith("起点偏移") else pick_icon(section, label, existing_map)
                 line = key + icon + "  " + label
             elif len(gap) != 2 and re.fullmatch(r"[\U0001F000-\U0001FAFF\u2300-\u27BF]\ufe0f?", icon):
                 if is_menu_section(section) or section == "[common]":
