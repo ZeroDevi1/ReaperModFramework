@@ -1,0 +1,13 @@
+{
+  "id": "track-inspector",
+  "name": "轨道检查器",
+  "version": "1.0.0",
+  "priority": 33,
+  "enabled": true,
+  "description": "编辑播放偏移和移调，访问原生 FX、发送与输入输出。",
+  "native": {
+    "sources": [
+      "native/track_inspector_mod.cpp"
+    ]
+  }
+}

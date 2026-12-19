@@ -1,3 +1,5 @@
+#include "rmf/phrase_context.h"
+#include "rmf/native_midi_lane_registry.h"
 #include "rmf/mod_api.h"
 
 #include <algorithm>
@@ -28,7 +30,6 @@
 namespace rmf::mods {
 namespace {
 
-constexpr UINT_PTR kExprMidiViewSubclassId = 0x524D4658u; // 'RMFX'
 constexpr size_t kExprEditorRingSize = 12;
 constexpr int kDefaultBankProgLaneType = 131; // REAPER Bank/Program Select 通道默认编号
 constexpr UINT kMenuCmdBase = 56000;
@@ -123,72 +124,7 @@ struct ActiveArticulationEvent {
     int group = 1;
 };
 
-// ============================================================================
-// REAPER LICE 与 reaper_midi.dll 原生 ABI（与 piano-roll-envelope 同级串联）
-// ============================================================================
-using LiceFillRectFn = void (*)(void* dest, int x, int y, int w, int h, uint32_t color, float alpha, int mode);
-using LiceLineIntFn = void (*)(void* dest, int x1, int y1, int x2, int y2, uint32_t color, float alpha, int mode, bool aa);
-using LiceCreateFontFn = void* (*)();
-using LiceDestroyFontFn = void (*)(void* font);
-using LiceSetFromHFontFn = void (*)(void* font, HFONT hfont, int flags);
-using LiceSetTextColorFn = uint32_t (*)(void* font, uint32_t color);
-using LiceDrawTextFn = int (*)(void* font, void* bm, const char* str, int strcnt, RECT* rect, UINT dtFlags);
-
-using DrawAllEventsFn = void*(__fastcall*)(
-    void* editor, void* liceBmp, int x, int y, int w, int h, unsigned char isInline, void* extra);
-using GetCCLaneNameFn = const char*(__fastcall*)(
-    void* editor, int laneType, int channel, char* outBuf, int outBufSize, char includeNum);
-using ShowCCLaneMenuFn = int64_t(__fastcall*)(
-    void* editor, HWND pianoViewHwnd, HWND midiViewHwnd, void* ccLanePtr,
-    uint32_t laneIdx, uint32_t inlineH, int64_t packedXY, char isSimpleMenu);
-using TrackPopupMenuFn = BOOL(WINAPI*)(
-    HMENU hMenu, UINT uFlags, int x, int y, int nReserved, HWND hWnd, const RECT* prcRect);
-
-using GetNumVelLanesFn = int(__fastcall*)(void* editor, int inlineH);
-using GetVelLaneTopAndHFn = int(__fastcall*)(void* editor, int laneIdx, int* outTopY, int inlineH);
-using HitTestVelLaneFn = int(__fastcall*)(void* editor, int mouseY, int* outTopY, int* outHeight, int inlineH);
-using ProjTimeToPixelXFn = double(__fastcall*)(void* editor, double projSec);
-using ProjTimeToPpqFn = double(__fastcall*)(void* editor, double projSec);
-using PpqToProjTimeFn = double(__fastcall*)(void* editor, double ppq);
-
-struct LiceApi {
-    LiceFillRectFn fillRect = nullptr;
-    LiceLineIntFn lineInt = nullptr;
-    LiceCreateFontFn createFont = nullptr;
-    LiceDestroyFontFn destroyFont = nullptr;
-    LiceSetFromHFontFn setFromHFont = nullptr;
-    LiceSetTextColorFn setTextColor = nullptr;
-    LiceDrawTextFn drawText = nullptr;
-
-    bool Ready() const noexcept { return fillRect != nullptr && lineInt != nullptr; }
-    bool TextReady() const noexcept { return setTextColor && drawText && createFont && destroyFont && setFromHFont; }
-};
-
-struct MidiLaneAbi {
-    bool valid = false;
-    void* drawAllEventsAddr = nullptr;
-    void* getCCLaneNameAddr = nullptr;
-    void* showCCLaneMenuAddr = nullptr;
-
-    GetNumVelLanesFn getNumVelLanes = nullptr;
-    GetVelLaneTopAndHFn getVelLaneTopAndH = nullptr;
-    HitTestVelLaneFn hitTestVelLane = nullptr;
-    ProjTimeToPixelXFn projTimeToPixelX = nullptr;
-    ProjTimeToPpqFn projTimeToPpq = nullptr;
-    PpqToProjTimeFn ppqToProjTime = nullptr;
-
-    int32_t editorHwndOff = 0;
-    int32_t dpiScaleOff = 0;
-    int32_t timebaseOff = 0;
-    int32_t leftEdgeOff = 0;
-    int32_t pxPerUnitOff = 0;
-    int32_t laneListBufOff = 0;
-    int32_t laneListSizeOff = 0;
-    int32_t laneTypeOff = 0x38;
-
-    std::string statusDetail;
-};
-
+using namespace NativeMidiLaneRegistry;
 struct LaneKey {
     std::string trackGuid;
     int laneType = -1;
@@ -221,14 +157,6 @@ struct LaneRowLayout {
     int height = 28;
 };
 
-struct NativeMenuCtx {
-    void* editor = nullptr;
-    void* ccLanePtr = nullptr;
-    uint32_t laneIdx = 0;
-    int origLaneType = -1;
-    bool handledByMod = false;
-};
-
 struct MenuCmdAction {
     enum class Kind : int {
         None = 0,
@@ -248,20 +176,6 @@ struct MenuCmdAction {
 // ============================================================================
 // 全局状态
 // ============================================================================
-LiceApi g_lice;
-MidiLaneAbi g_abi;
-HookHandle g_drawHook;
-HookHandle g_nameHook;
-HookHandle g_showMenuHook;
-HookHandle g_tpmHook;
-
-std::atomic<bool> g_hooksInstalled{false};
-std::atomic<bool> g_hooksUnavailable{false};
-std::atomic<bool> g_probeStarted{false};
-std::atomic<bool> g_probeDone{false};
-std::atomic<bool> g_probeSucceeded{false};
-MidiLaneAbi g_probedAbi;
-std::thread g_probeThread;
 
 bool g_modEnabled = true;
 int g_detectedBankProgLaneType = kDefaultBankProgLaneType;
@@ -279,7 +193,6 @@ int g_liceFontPx = 0;
 ReaProject* g_lastProject = nullptr;
 ULONGLONG g_lastTickMs = 0;
 
-thread_local NativeMenuCtx* g_tlsMenuCtx = nullptr;
 std::unordered_map<UINT, MenuCmdAction> g_menuActions;
 
 constexpr std::array<uint32_t, 12> kPalette = {
@@ -1472,59 +1385,6 @@ void InsertArticulationAtTime(MediaItem_Take* take, const ExpressionMapDef& map,
 // ============================================================================
 // MIDI 编辑器几何与上下文辅助
 // ============================================================================
-HWND GetEditorHwnd(void* editor) noexcept {
-    if (!editor || !g_abi.valid || g_abi.editorHwndOff <= 0) return nullptr;
-    return *reinterpret_cast<HWND*>(reinterpret_cast<uint8_t*>(editor) + g_abi.editorHwndOff);
-}
-
-bool GetEditorContext(void* editor, MediaItem_Take*& outTake, MediaItem*& outItem, MediaTrack*& outTrack) noexcept {
-    outTake = nullptr;
-    outItem = nullptr;
-    outTrack = nullptr;
-    HWND edHwnd = GetEditorHwnd(editor);
-    if (!edHwnd || !MIDIEditor_GetTake) return false;
-    outTake = MIDIEditor_GetTake(edHwnd);
-    if (!outTake) return false;
-    if (GetMediaItemTake_Item) outItem = GetMediaItemTake_Item(outTake);
-    if (GetMediaItemTake_Track) outTrack = GetMediaItemTake_Track(outTake);
-    return outTrack != nullptr;
-}
-
-void* GetCCLanePtr(void* editor, int laneIdx) noexcept {
-    if (!editor || !g_abi.valid || laneIdx < 0) return nullptr;
-    auto* base = reinterpret_cast<uint8_t*>(editor);
-    const int listBytes = *reinterpret_cast<const int*>(base + g_abi.laneListSizeOff);
-    const int count = listBytes / 8;
-    if (laneIdx >= count) return nullptr;
-    auto** arr = *reinterpret_cast<void***>(base + g_abi.laneListBufOff);
-    return arr ? arr[laneIdx] : nullptr;
-}
-
-int GetCCLaneType(void* editor, int laneIdx) noexcept {
-    void* p = GetCCLanePtr(editor, laneIdx);
-    if (!p) return -999;
-    return *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(p) + g_abi.laneTypeOff);
-}
-
-double ProjTimeToEditorX(void* editor, double projSec) noexcept {
-    if (!editor || !g_abi.valid || !g_abi.projTimeToPixelX) return 0.0;
-    return g_abi.projTimeToPixelX(editor, projSec);
-}
-
-double EditorXToProjTime(void* editor, double pxX) noexcept {
-    if (!editor || !g_abi.valid) return 0.0;
-    auto* base = reinterpret_cast<const uint8_t*>(editor);
-    const int timebase = *reinterpret_cast<const int*>(base + g_abi.timebaseOff);
-    const double leftEdge = *reinterpret_cast<const double*>(base + g_abi.leftEdgeOff);
-    const double pxPerUnit = *reinterpret_cast<const double*>(base + g_abi.pxPerUnitOff);
-    if (pxPerUnit <= 1e-9) return 0.0;
-    const double unit = leftEdge + pxX / pxPerUnit;
-    if ((timebase == 0 || timebase == 4) && g_abi.ppqToProjTime) {
-        return g_abi.ppqToProjTime(editor, unit);
-    }
-    return unit;
-}
-
 double SnapTimeToGrid(double projTime, bool bypassSnap) noexcept {
     if (bypassSnap || !TimeMap2_timeToQN || !TimeMap2_QNToTime) return (std::max)(0.0, projTime);
     double gridDiv = 0.25;
@@ -1563,12 +1423,7 @@ ExprEditorRecord* FindEditorRec(void* editor) noexcept {
 // ============================================================================
 // 泳道行布局（支持 Ctrl+滚轮 缩放行高 20..48px、分组折叠与滚动条测算）
 // ============================================================================
-double GetEditorDpiScale(void* editor) noexcept {
-    if (!editor || !g_abi.valid || g_abi.dpiScaleOff <= 0) return 1.0;
-    const int raw = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(editor) + g_abi.dpiScaleOff);
-    if (raw >= 128 && raw <= 1024) return static_cast<double>(raw) / 256.0;
-    return 1.0;
-}
+double GetEditorDpiScale(void* editor) noexcept { return GetEditorDpiScale256(editor) / 256.0; }
 
 int GetLaneDividerHeight(void* editor) noexcept {
     const double dpi = GetEditorDpiScale(editor);
@@ -1685,13 +1540,13 @@ void RenderExpressionMapLane(
         const int span = std::clamp(measR - measL + 2, 1, 256);
         for (int m = (std::max)(0, measL - 1); m <= measL + span; ++m) {
             const double tm = TimeMap2_beatsToTime(nullptr, 0.0, &m);
-            const int mx = static_cast<int>(std::lround(ProjTimeToEditorX(editor, tm)));
+            const int mx = static_cast<int>(std::lround(EditorProjTimeToX(editor, tm)));
             if (mx >= 0 && mx < viewW) {
                 g_lice.fillRect(liceBmp, mx, bodyTop, 1, bodyH, LiceRgb(182, 185, 190), 1.0f, 0);
             }
             for (int b = 1; b < 4; ++b) {
                 const double tb = TimeMap2_beatsToTime(nullptr, static_cast<double>(b), &m);
-                const int bx = static_cast<int>(std::lround(ProjTimeToEditorX(editor, tb)));
+                const int bx = static_cast<int>(std::lround(EditorProjTimeToX(editor, tb)));
                 if (bx >= 0 && bx < viewW) {
                     g_lice.fillRect(liceBmp, bx, bodyTop, 1, bodyH, LiceRgb(208, 211, 216), 1.0f, 0);
                 }
@@ -1765,8 +1620,8 @@ void RenderExpressionMapLane(
         const auto& ev = primaryEvts[i];
         const double startT = visualProjTime(ev);
         const double endT = (i + 1 < primaryEvts.size()) ? visualProjTime(primaryEvts[i + 1]) : itemEndSec;
-        int x1 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, startT)));
-        int x2 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, endT)));
+        int x1 = static_cast<int>(std::lround(EditorProjTimeToX(editor, startT)));
+        int x2 = static_cast<int>(std::lround(EditorProjTimeToX(editor, endT)));
         x1 = std::clamp(x1, hdrPillW + 12, sumClipRight);
         x2 = std::clamp(x2, x1 + 8, sumClipRight);
         if (x2 <= hdrPillW + 12 || x1 >= sumClipRight) continue;
@@ -1797,8 +1652,8 @@ void RenderExpressionMapLane(
 
     // 淡粉红活跃区间底衬
     if (!primaryEvts.empty()) {
-        const int actX1 = std::clamp(static_cast<int>(std::lround(ProjTimeToEditorX(editor, visualProjTime(primaryEvts.front())))), 0, viewW - 8);
-        const int actX2 = std::clamp(static_cast<int>(std::lround(ProjTimeToEditorX(editor, itemEndSec))), actX1, viewW - 8);
+        const int actX1 = std::clamp(static_cast<int>(std::lround(EditorProjTimeToX(editor, visualProjTime(primaryEvts.front())))), 0, viewW - 8);
+        const int actX2 = std::clamp(static_cast<int>(std::lround(EditorProjTimeToX(editor, itemEndSec))), actX1, viewW - 8);
         if (actX2 > actX1) {
             g_lice.fillRect(liceBmp, actX1, sumY + sumH, actX2 - actX1, laneTopY + laneH - (sumY + sumH),
                             LiceRgb(210, 145, 152), 0.13f, 0);
@@ -1835,8 +1690,8 @@ void RenderExpressionMapLane(
             if (grpEvts[i].slotIdx != row.slotIdx) continue;
             const double startT = visualProjTime(grpEvts[i]);
             const double endT = (i + 1 < grpEvts.size()) ? visualProjTime(grpEvts[i + 1]) : itemEndSec;
-            int x1 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, startT)));
-            int x2 = static_cast<int>(std::lround(ProjTimeToEditorX(editor, endT)));
+            int x1 = static_cast<int>(std::lround(EditorProjTimeToX(editor, startT)));
+            int x2 = static_cast<int>(std::lround(EditorProjTimeToX(editor, endT)));
             x1 = std::clamp(x1, 0, viewW - 8);
             x2 = std::clamp(x2, x1 + 10, viewW - 8);
             if (x2 <= 0 || x1 >= viewW - 8) continue;
@@ -3137,27 +2992,24 @@ void TriggerBatchFolderImport() {
 // ============================================================================
 // midiview 鼠标交互（左键插入/折叠/缩放 + Ctrl+滚轮放大行高 + 滚轮翻页 + 右键菜单）
 // ============================================================================
-LRESULT CALLBACK ExprMidiViewSubclassProc(
-    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR refData) {
-    void* editor = reinterpret_cast<void*>(refData);
+std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, void* editor) {
     if (msg == WM_NCDESTROY) {
-        RemoveWindowSubclass(hwnd, ExprMidiViewSubclassProc, subclassId);
         for (auto& rec : g_editors) {
             if (rec.midiViewHwnd == hwnd) {
                 rec.subclassed = false;
                 rec.midiViewHwnd = nullptr;
             }
         }
-        return DefSubclassProc(hwnd, msg, wParam, lParam);
+        return std::nullopt;
     }
 
     if (!g_modEnabled || !g_abi.valid || !editor || !g_abi.hitTestVelLane) {
-        return DefSubclassProc(hwnd, msg, wParam, lParam);
+        return std::nullopt;
     }
 
     auto hitExprLane = [&](int y, int& outLaneIdx, int& outLaneType, int& outTopY, int& outH,
                            MediaItem_Take*& outTake, MediaItem*& outItem, MediaTrack*& outTr) -> bool {
-        outLaneIdx = g_abi.hitTestVelLane(editor, y, &outTopY, &outH, 0);
+        outLaneIdx = HitTest(editor, y, &outTopY, &outH);
         if (outLaneIdx < 0 || outH <= 0) return false;
         // 关键：顶部 divH（~9*dpi px）原生通道分隔条完全放行给 REAPER，确保可像原生 CC 通道一样自由拖拽调高！
         if (y < outTopY + GetLaneDividerHeight(editor)) return false;
@@ -3193,7 +3045,7 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
                 rec->hoverSlotIdx = newHover;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
-            return DefSubclassProc(hwnd, msg, wParam, lParam);
+            return std::nullopt;
         }
 
         case WM_MOUSEWHEEL: {
@@ -3216,7 +3068,7 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
                     return 0;
                 }
             }
-            return DefSubclassProc(hwnd, msg, wParam, lParam);
+            return std::nullopt;
         }
 
         case WM_LBUTTONDOWN: {
@@ -3224,7 +3076,7 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
             int li = -1, lt = -1, topY = 0, lh = 0;
             MediaItem_Take* tk = nullptr; MediaItem* it = nullptr; MediaTrack* tr = nullptr;
             if (!hitExprLane(pt.y, li, lt, topY, lh, tk, it, tr)) {
-                return DefSubclassProc(hwnd, msg, wParam, lParam);
+                return std::nullopt;
             }
 
             ExprEditorRecord* rec = FindEditorRec(editor);
@@ -3282,7 +3134,7 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
             int li = -1, lt = -1, topY = 0, lh = 0;
             MediaItem_Take* tk = nullptr; MediaItem* it = nullptr; MediaTrack* tr = nullptr;
             if (!hitExprLane(pt.y, li, lt, topY, lh, tk, it, tr)) {
-                return DefSubclassProc(hwnd, msg, wParam, lParam);
+                return std::nullopt;
             }
 
             HMENU menu = CreatePopupMenu();
@@ -3361,7 +3213,7 @@ LRESULT CALLBACK ExprMidiViewSubclassProc(
         }
     }
 
-    return DefSubclassProc(hwnd, msg, wParam, lParam);
+    return std::nullopt;
 }
 
 void EnsureExprEditorSubclassed(void* editor) noexcept {
@@ -3383,7 +3235,7 @@ void EnsureExprEditorSubclassed(void* editor) noexcept {
         slot = &g_editors[g_editorNext % kExprEditorRingSize];
         ++g_editorNext;
         if (slot->subclassed && slot->midiViewHwnd && IsWindow(slot->midiViewHwnd)) {
-            RemoveWindowSubclass(slot->midiViewHwnd, ExprMidiViewSubclassProc, kExprMidiViewSubclassId);
+            DetachInput(slot->midiViewHwnd, OnLaneInput);
         }
         *slot = ExprEditorRecord{};
     }
@@ -3392,48 +3244,25 @@ void EnsureExprEditorSubclassed(void* editor) noexcept {
     slot->midiViewHwnd = mv;
     slot->pianoViewHwnd = pv;
     if (!slot->subclassed) {
-        if (SetWindowSubclass(mv, ExprMidiViewSubclassProc, kExprMidiViewSubclassId, reinterpret_cast<DWORD_PTR>(editor))) {
+        if (AttachInput(mv, OnLaneInput, editor)) {
             slot->subclassed = true;
         }
     }
 }
 
-// ============================================================================
-// 链式原生 Hook
-// ============================================================================
-void* __fastcall Hook_DrawAllEvents(
-    void* editor, void* liceBmp, int x, int y, int w, int h, unsigned char isInline, void* extra) {
-    ScopedHookCall guard(g_drawHook);
-    auto orig = g_drawHook.Next<DrawAllEventsFn>();
-    void* ret = orig ? orig(editor, liceBmp, x, y, w, h, isInline, extra) : nullptr;
-
-    if (!guard.ShouldRun() || !g_modEnabled || isInline != 0 || !editor || !liceBmp || !g_abi.valid || !g_lice.Ready()) {
-        return ret;
-    }
-
+void DrawLanes(void* editor, void* liceBmp, int w, const std::vector<Lane>& lanes) {
     EnsureExprEditorSubclassed(editor);
 
     MediaItem_Take* take = nullptr; MediaItem* item = nullptr; MediaTrack* track = nullptr;
-    if (!GetEditorContext(editor, take, item, track) || !track) return ret;
+    if (!GetEditorContext(editor, take, item, track) || !track) return;
 
-    const int laneCount = g_abi.getNumVelLanes ? g_abi.getNumVelLanes(editor, 0) : 0;
-    for (int i = 0; i < laneCount; ++i) {
-        const int laneType = GetCCLaneType(editor, i);
-        if (!IsExpressionMapLane(track, laneType)) continue;
-        int topY = 0;
-        const int laneH = g_abi.getVelLaneTopAndH ? g_abi.getVelLaneTopAndH(editor, i, &topY, 0) : 0;
-        if (laneH <= 0) continue;
-        RenderExpressionMapLane(editor, liceBmp, w, topY, laneH, take, item, track);
+    for (const auto& lane : lanes) {
+        if (IsExpressionMapLane(track, lane.type))
+            RenderExpressionMapLane(editor, liceBmp, w, lane.top, lane.height, take, item, track);
     }
-    return ret;
 }
 
-const char* __fastcall Hook_GetCCLaneDisplayName(
-    void* editor, int laneType, int channel, char* outBuf, int outBufSize, char includeNum) {
-    ScopedHookCall guard(g_nameHook);
-    auto orig = g_nameHook.Next<GetCCLaneNameFn>();
-    const char* origRes = orig ? orig(editor, laneType, channel, outBuf, outBufSize, includeNum) : "";
-
+const char* LaneName(void* editor, int laneType, char* outBuf, int outBufSize, const char* origRes) {
     if (laneType >= 128 && laneType < 256 && origRes && *origRes) {
         if (std::strstr(origRes, "Bank/Program") != nullptr ||
             std::strstr(origRes, "库/音色") != nullptr ||
@@ -3442,7 +3271,7 @@ const char* __fastcall Hook_GetCCLaneDisplayName(
         }
     }
 
-    if (guard.ShouldRun() && g_modEnabled && editor && outBuf && outBufSize > 12 && g_abi.valid) {
+    if (g_modEnabled && editor && outBuf && outBufSize > 12 && g_abi.valid) {
         MediaItem_Take* tk = nullptr; MediaItem* it = nullptr; MediaTrack* tr = nullptr;
         if (GetEditorContext(editor, tk, it, tr) && tr && IsExpressionMapLane(tr, laneType)) {
             if (const ExpressionMapDef* m = GetTrackBoundMap(tr)) {
@@ -3456,17 +3285,7 @@ const char* __fastcall Hook_GetCCLaneDisplayName(
     return origRes;
 }
 
-BOOL WINAPI Hook_TrackPopupMenu(
-    HMENU hMenu, UINT uFlags, int x, int y, int nReserved, HWND hWnd, const RECT* prcRect) {
-    ScopedHookCall guard(g_tpmHook);
-    auto orig = g_tpmHook.Next<TrackPopupMenuFn>();
-    if (!orig) return FALSE;
-
-    NativeMenuCtx* ctx = g_tlsMenuCtx;
-    if (!guard.ShouldRun() || !ctx || !g_modEnabled || !hMenu) {
-        return orig(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
-    }
-
+MenuHandler BuildLaneMenu(HMENU hMenu, MenuContext* ctx) {
     MediaItem_Take* tk = nullptr; MediaItem* it = nullptr; MediaTrack* tr = nullptr;
     GetEditorContext(ctx->editor, tk, it, tr);
     const ExpressionMapDef* curMap = GetTrackBoundMap(tr);
@@ -3543,247 +3362,72 @@ BOOL WINAPI Hook_TrackPopupMenu(
                     Utf8ToWide("🎭  表达映射").c_str());
     }
 
-    const BOOL ret = orig(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
-    const UINT cmd = static_cast<UINT>(ret);
-    if (cmd >= kMenuCmdBase && cmd < kMenuCmdLimit && g_menuActions.find(cmd) != g_menuActions.end()) {
-        if (tr) {
-            const auto& act = g_menuActions[cmd];
-            const std::string guid = GetTrackGuidStr(tr);
-            switch (act.kind) {
-                case MenuCmdAction::Kind::BindLaneAsExpr:
-                    if (ctx->ccLanePtr && g_abi.valid) {
-                        *reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(ctx->ccLanePtr) + g_abi.laneTypeOff) = g_detectedBankProgLaneType;
-                    }
-                    g_optedOutExprLanes.erase(LaneKey{guid, g_detectedBankProgLaneType});
-                    if (!GetTrackBoundMap(tr) && !g_maps.empty()) {
-                        g_trackToMapId[guid] = g_maps.front().id;
-                        SyncTrackTranslatorJsfx(tr, &g_maps.front());
-                    }
-                    SaveProjectBindings();
-                    InvalidateAllEditors();
-                    break;
-                case MenuCmdAction::Kind::UnbindLaneAsExpr:
-                    g_explicitExprLanes.erase(LaneKey{guid, ctx->origLaneType});
-                    g_optedOutExprLanes.insert(LaneKey{guid, ctx->origLaneType});
-                    SaveProjectBindings();
-                    InvalidateAllEditors();
-                    break;
-                case MenuCmdAction::Kind::BindTrackMap:
-                    if (const ExpressionMapDef* m = FindMapById(act.strArg)) {
-                        g_trackToMapId[guid] = m->id;
+    return [=](UINT cmd) {
+        if (cmd >= kMenuCmdBase && cmd < kMenuCmdLimit && g_menuActions.find(cmd) != g_menuActions.end()) {
+            if (tr) {
+                const auto& act = g_menuActions[cmd];
+                const std::string guid = GetTrackGuidStr(tr);
+                switch (act.kind) {
+                    case MenuCmdAction::Kind::BindLaneAsExpr:
+                        if (ctx->ccLanePtr && g_abi.valid) {
+                            ctx->SetType(g_detectedBankProgLaneType);
+                        }
                         g_optedOutExprLanes.erase(LaneKey{guid, g_detectedBankProgLaneType});
-                        if (ctx->ccLanePtr && g_abi.valid && !IsExpressionMapLane(tr, ctx->origLaneType)) {
-                            *reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(ctx->ccLanePtr) + g_abi.laneTypeOff) = g_detectedBankProgLaneType;
+                        if (!GetTrackBoundMap(tr) && !g_maps.empty()) {
+                            g_trackToMapId[guid] = g_maps.front().id;
+                            SyncTrackTranslatorJsfx(tr, &g_maps.front());
                         }
                         SaveProjectBindings();
-                        SyncTrackTranslatorJsfx(tr, m);
                         InvalidateAllEditors();
-                    }
-                    break;
-                case MenuCmdAction::Kind::UnbindTrackMap:
-                    g_trackToMapId.erase(guid);
-                    SaveProjectBindings();
-                    SyncTrackTranslatorJsfx(tr, nullptr);
-                    InvalidateAllEditors();
-                    break;
-                case MenuCmdAction::Kind::OpenSetup:
-                    OpenSetupWindow();
-                    break;
-                case MenuCmdAction::Kind::ImportCubase:
-                    TriggerImportDialog(true);
-                    break;
-                case MenuCmdAction::Kind::ImportReabank:
-                    TriggerImportDialog(false);
-                    break;
-                case MenuCmdAction::Kind::ImportFolder:
-                    TriggerBatchFolderImport();
-                    break;
-                default:
-                    break;
+                        break;
+                    case MenuCmdAction::Kind::UnbindLaneAsExpr:
+                        g_explicitExprLanes.erase(LaneKey{guid, ctx->origLaneType});
+                        g_optedOutExprLanes.insert(LaneKey{guid, ctx->origLaneType});
+                        SaveProjectBindings();
+                        InvalidateAllEditors();
+                        break;
+                    case MenuCmdAction::Kind::BindTrackMap:
+                        if (const ExpressionMapDef* m = FindMapById(act.strArg)) {
+                            g_trackToMapId[guid] = m->id;
+                            g_optedOutExprLanes.erase(LaneKey{guid, g_detectedBankProgLaneType});
+                            if (ctx->ccLanePtr && g_abi.valid && !IsExpressionMapLane(tr, ctx->origLaneType)) {
+                                ctx->SetType(g_detectedBankProgLaneType);
+                            }
+                            SaveProjectBindings();
+                            SyncTrackTranslatorJsfx(tr, m);
+                            InvalidateAllEditors();
+                        }
+                        break;
+                    case MenuCmdAction::Kind::UnbindTrackMap:
+                        g_trackToMapId.erase(guid);
+                        SaveProjectBindings();
+                        SyncTrackTranslatorJsfx(tr, nullptr);
+                        InvalidateAllEditors();
+                        break;
+                    case MenuCmdAction::Kind::OpenSetup:
+                        OpenSetupWindow();
+                        break;
+                    case MenuCmdAction::Kind::ImportCubase:
+                        TriggerImportDialog(true);
+                        break;
+                    case MenuCmdAction::Kind::ImportReabank:
+                        TriggerImportDialog(false);
+                        break;
+                    case MenuCmdAction::Kind::ImportFolder:
+                        TriggerBatchFolderImport();
+                        break;
+                    default:
+                        break;
+                }
+                ctx->handledByMod = true;
             }
-            ctx->handledByMod = true;
+            g_menuActions.clear();
+            return true;
         }
+
         g_menuActions.clear();
-        return 0;
-    }
-
-    g_menuActions.clear();
-    return ret;
-}
-
-int64_t __fastcall Hook_ShowCCLaneMenu(
-    void* editor, HWND pianoViewHwnd, HWND midiViewHwnd, void* ccLanePtr,
-    uint32_t laneIdx, uint32_t inlineH, int64_t packedXY, char isSimpleMenu) {
-    ScopedHookCall guard(g_showMenuHook);
-    auto orig = g_showMenuHook.Next<ShowCCLaneMenuFn>();
-    if (!orig) return 0;
-
-    if (!guard.ShouldRun() || !g_modEnabled || inlineH != 0 || !editor || !ccLanePtr || !g_abi.valid) {
-        return orig(editor, pianoViewHwnd, midiViewHwnd, ccLanePtr, laneIdx, inlineH, packedXY, isSimpleMenu);
-    }
-
-    NativeMenuCtx ctx;
-    ctx.editor = editor;
-    ctx.ccLanePtr = ccLanePtr;
-    ctx.laneIdx = laneIdx;
-    ctx.origLaneType = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(ccLanePtr) + g_abi.laneTypeOff);
-
-    NativeMenuCtx* prev = g_tlsMenuCtx;
-    g_tlsMenuCtx = &ctx;
-    const int64_t ret = orig(editor, pianoViewHwnd, midiViewHwnd, ccLanePtr, laneIdx, inlineH, packedXY, isSimpleMenu);
-    g_tlsMenuCtx = prev;
-    return ret;
-}
-
-// ============================================================================
-// 后台 AOB 扫描 + 批量原子挂载（0ms 阻塞启动）
-// ============================================================================
-void LoadLiceApi() noexcept {
-    g_lice.fillRect = reinterpret_cast<LiceFillRectFn>(ReaperBridge::GetReaperFunc("LICE_FillRect"));
-    g_lice.lineInt = reinterpret_cast<LiceLineIntFn>(ReaperBridge::GetReaperFunc("LICE_LineInt"));
-    g_lice.createFont = reinterpret_cast<LiceCreateFontFn>(ReaperBridge::GetReaperFunc("LICE_CreateFont"));
-    g_lice.destroyFont = reinterpret_cast<LiceDestroyFontFn>(ReaperBridge::GetReaperFunc("LICE__DestroyFont"));
-    g_lice.setFromHFont = reinterpret_cast<LiceSetFromHFontFn>(ReaperBridge::GetReaperFunc("LICE__SetFromHFont"));
-    g_lice.setTextColor = reinterpret_cast<LiceSetTextColorFn>(ReaperBridge::GetReaperFunc("LICE__SetTextColor"));
-    g_lice.drawText = reinterpret_cast<LiceDrawTextFn>(ReaperBridge::GetReaperFunc("LICE__DrawText"));
-}
-
-bool ProbeMidiLaneAbi(HMODULE mod, MidiLaneAbi& out) {
-    out = {};
-    if (!mod) return false;
-    auto resolveCallTarget = [](const uint8_t* callInsn) noexcept -> const uint8_t* {
-        if (!callInsn || callInsn[0] != 0xE8) return nullptr;
-        return SignatureResolver::ResolveRel32(callInsn + 5, SignatureResolver::ReadI32(callInsn + 1));
+        return false;
     };
-
-    const uint8_t* drawCallSite = SignatureResolver::FindUniqueInText(
-        mod,
-        "8B 86 ?? ?? 00 00 8B 73 08 44 8B 57 0C C6 44 24 30 00 89 74 24 20 "
-        "C1 E0 06 4C 89 5C 24 38 41 89 C1 41 C1 F9 07 41 C1 E9 18 44 03 C8 "
-        "41 C1 F9 08 45 2B D1 44 89 54 24 28 4C 89 F1 4C 89 E2 45 33 C0 E8");
-    if (!drawCallSite) return false;
-    out.dpiScaleOff = SignatureResolver::ReadI32(drawCallSite + 2);
-    out.drawAllEventsAddr = const_cast<uint8_t*>(resolveCallTarget(drawCallSite + 65));
-
-    const uint8_t* getNameAddr = SignatureResolver::FindUniqueInText(
-        mod,
-        "41 57 41 56 41 55 41 54 55 48 83 EC 50 4D 89 CF 45 89 C5 41 89 D4 "
-        "49 89 CE 44 89 E1 E8 ?? ?? ?? ?? 89 C5 85 ED 0F 8C ?? ?? ?? ?? 83 FD 09 "
-        "0F 8F ?? ?? ?? ?? 41 81 FC A8 00 00 00");
-    if (!getNameAddr) return false;
-    out.getCCLaneNameAddr = const_cast<uint8_t*>(getNameAddr);
-
-    const uint8_t* showMenuAddr = SignatureResolver::FindUniqueInText(
-        mod,
-        "55 48 81 EC 70 03 00 00 48 8D 6C 24 40 48 C7 85 00 01 00 00 FE FF FF FF "
-        "4C 89 BD ?? ?? ?? ?? 4C 89 B5 ?? ?? ?? ?? 4C 89 AD");
-    if (!showMenuAddr) return false;
-    out.showCCLaneMenuAddr = const_cast<uint8_t*>(showMenuAddr);
-
-    const uint8_t* p2xAddr = SignatureResolver::FindUniqueInText(
-        mod,
-        "57 48 83 EC 30 44 0F 29 7C 24 20 44 0F 28 F9 48 89 CF 8B 87 ?? ?? 00 00 "
-        "83 F8 04 74 04 85 C0 75 1B 41 0F 28 CF 48 89 F9 E8 ?? ?? ?? ?? 44 0F 28 F8 "
-        "F2 44 0F 5C BF ?? ?? 00 00");
-    if (!p2xAddr || p2xAddr[71] != 0xE8) return false;
-    out.projTimeToPixelX = reinterpret_cast<ProjTimeToPixelXFn>(const_cast<uint8_t*>(p2xAddr));
-    out.timebaseOff = SignatureResolver::ReadI32(p2xAddr + 20);
-    out.projTimeToPpq = reinterpret_cast<ProjTimeToPpqFn>(const_cast<uint8_t*>(resolveCallTarget(p2xAddr + 40)));
-    out.leftEdgeOff = SignatureResolver::ReadI32(p2xAddr + 54);
-    out.ppqToProjTime = reinterpret_cast<PpqToProjTimeFn>(const_cast<uint8_t*>(resolveCallTarget(p2xAddr + 71)));
-    out.pxPerUnitOff = SignatureResolver::ReadI32(p2xAddr + 85);
-
-    const uint8_t* topHAddr = SignatureResolver::FindUniqueInText(
-        mod,
-        "41 57 41 56 41 55 41 54 57 56 55 53 48 83 EC 78 44 0F 29 7C 24 50 "
-        "44 0F 29 74 24 60 45 89 CF 4C 89 C7 41 89 D4 49 89 CD 45 85 FF 75 0E 49 8B 85");
-    if (!topHAddr) return false;
-    out.getVelLaneTopAndH = reinterpret_cast<GetVelLaneTopAndHFn>(const_cast<uint8_t*>(topHAddr));
-    out.editorHwndOff = SignatureResolver::ReadI32(topHAddr + 48);
-
-    const uint8_t* hitAddr = SignatureResolver::FindUniqueInText(
-        mod,
-        "41 57 41 56 41 55 41 54 57 56 55 53 48 83 EC 48 44 0F 29 7C 24 30 "
-        "4C 89 CD 4C 89 C6 89 D7 49 89 CF 44 8B A4 24 B0 00 00 00 45 85 E4 74 48");
-    if (!hitAddr) return false;
-    out.hitTestVelLane = reinterpret_cast<HitTestVelLaneFn>(const_cast<uint8_t*>(hitAddr));
-
-    const uint8_t* numLanesCall = SignatureResolver::FindUniqueInText(
-        mod,
-        "E8 ?? ?? ?? ?? 89 84 24 ?? ?? 00 00 33 D2 41 83 FC 00 0F 45 D7 4C 89 E9 E8");
-    if (!numLanesCall) return false;
-    const uint8_t* numLanesFn = resolveCallTarget(numLanesCall + 24);
-    if (!numLanesFn) return false;
-    out.getNumVelLanes = reinterpret_cast<GetNumVelLanesFn>(const_cast<uint8_t*>(numLanesFn));
-
-    const uint8_t* sizeLoad = SignatureResolver::FindFirstInRange(numLanesFn, 48, "8B 81 ?? ?? 00 00 C1 E8 03");
-    if (!sizeLoad) return false;
-    out.laneListSizeOff = SignatureResolver::ReadI32(sizeLoad + 2);
-    out.laneListBufOff = out.laneListSizeOff - 12;
-    out.laneTypeOff = 0x38;
-
-    if (!out.drawAllEventsAddr || !out.getCCLaneNameAddr || !out.showCCLaneMenuAddr ||
-        out.editorHwndOff < 0x100 || out.editorHwndOff > 0x2000) {
-        return false;
-    }
-    out.valid = true;
-    out.statusDetail = "原生表达映射通道 ABI 就绪";
-    return true;
-}
-
-bool TryInstallHooks() {
-    if (g_hooksInstalled.load(std::memory_order_acquire)) return true;
-    if (g_hooksUnavailable.load(std::memory_order_acquire)) return false;
-
-    HMODULE midiMod = GetModuleHandleW(L"reaper_midi.dll");
-    if (!midiMod) return false;
-
-    if (!g_probeStarted.exchange(true, std::memory_order_acq_rel)) {
-        g_probeThread = std::thread([midiMod]() {
-            MidiLaneAbi abi;
-            const bool ok = ProbeMidiLaneAbi(midiMod, abi);
-            g_probedAbi = std::move(abi);
-            g_probeSucceeded.store(ok, std::memory_order_release);
-            g_probeDone.store(true, std::memory_order_release);
-        });
-        return false;
-    }
-    if (!g_probeDone.load(std::memory_order_acquire)) return false;
-    if (g_probeThread.joinable()) g_probeThread.join();
-
-    LoadLiceApi();
-    if (!g_lice.Ready() || !g_probeSucceeded.load(std::memory_order_acquire)) {
-        g_hooksUnavailable.store(true, std::memory_order_release);
-        return false;
-    }
-    g_abi = g_probedAbi;
-
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    void* tpmAddr = user32 ? reinterpret_cast<void*>(GetProcAddress(user32, "TrackPopupMenu")) : nullptr;
-
-    const bool ok1 = HookRegistry::RegisterHook(
-        "expression-map", "DrawAllEvents", g_abi.drawAllEventsAddr,
-        reinterpret_cast<void*>(&Hook_DrawAllEvents), g_drawHook, HookPolicy::Chainable, false);
-    const bool ok2 = HookRegistry::RegisterHook(
-        "expression-map", "GetCCLaneDisplayName", g_abi.getCCLaneNameAddr,
-        reinterpret_cast<void*>(&Hook_GetCCLaneDisplayName), g_nameHook, HookPolicy::Chainable, false);
-    const bool ok3 = HookRegistry::RegisterHook(
-        "expression-map", "ShowCCLaneMenu", g_abi.showCCLaneMenuAddr,
-        reinterpret_cast<void*>(&Hook_ShowCCLaneMenu), g_showMenuHook, HookPolicy::Chainable, false);
-    const bool ok4 = tpmAddr && HookRegistry::RegisterHook(
-        "expression-map", "TrackPopupMenu", tpmAddr,
-        reinterpret_cast<void*>(&Hook_TrackPopupMenu), g_tpmHook, HookPolicy::Chainable, false);
-
-    if (!ok1 || !ok2 || !ok3 || !ok4 || !HookRegistry::EnableModHooksBatched("expression-map")) {
-        HookRegistry::DisableModHooks("expression-map", true, 300);
-        g_hooksUnavailable.store(true, std::memory_order_release);
-        return false;
-    }
-
-    g_hooksInstalled.store(true, std::memory_order_release);
-    Diagnostics::Log("expression-map: 原生同级表达映射通道已挂载");
-    InvalidateAllEditors();
-    return true;
 }
 
 void SyncBoundTrackArticulationsToContext(bool force) {
@@ -3878,11 +3522,6 @@ void OnTimerTick() {
     if (g_lastTickMs != 0 && now - g_lastTickMs < 250) return;
     g_lastTickMs = now;
 
-    if (!g_hooksInstalled.load(std::memory_order_acquire) &&
-        !g_hooksUnavailable.load(std::memory_order_acquire)) {
-        TryInstallHooks();
-    }
-
     const ProjectSnapshot ps = ProjectContext::Snapshot();
     if (ps.project != g_lastProject) {
         g_lastProject = ps.project;
@@ -3907,6 +3546,16 @@ public:
     ModActivationResult Activate(const ModContext& /*ctx*/) override {
         ModActivationResult res;
         g_modEnabled = StateStore::GetBool("mod_expression_map_enabled", true);
+        PhraseContext::keyswitches = [](MediaTrack* track) {
+            PhraseContext::Switches result;
+            if (auto map = GetTrackBoundMap(track))
+                for (auto& slot : map->slots)
+                    for (auto& event : slot.outputs)
+                        if (event.type == ExprOutType::KeyswitchNote && event.data1 >= 0 && event.data1 < 128)
+                            result.set(event.data1);
+            return result;
+        };
+        Register({&g_modEnabled, DrawLanes, LaneName, BuildLaneMenu});
         InitBuiltInPresets();
         LoadCustomMaps();
         LoadProjectBindings();
@@ -4016,12 +3665,13 @@ public:
         return res;
     }
 
-    void OnStateChanged(const StateSnapshot& /*state*/) override {
-        g_modEnabled = StateStore::GetBool("mod_expression_map_enabled", true);
+    void OnStateChanged(const StateSnapshot& state) override {
+        g_modEnabled = IsEnabledInState(state);
         InvalidateAllEditors();
     }
 
     void Shutdown(bool isProcessTerminating) override {
+        PhraseContext::keyswitches = nullptr;
         if (timerToken_) {
             ReaperBridge::RemoveTimerCallback(timerToken_);
             timerToken_ = 0;
@@ -4036,7 +3686,7 @@ public:
         }
         for (auto& rec : g_editors) {
             if (rec.subclassed && rec.midiViewHwnd && IsWindow(rec.midiViewHwnd)) {
-                RemoveWindowSubclass(rec.midiViewHwnd, ExprMidiViewSubclassProc, kExprMidiViewSubclassId);
+                DetachInput(rec.midiViewHwnd, OnLaneInput);
             }
             rec = {};
         }
@@ -4044,11 +3694,6 @@ public:
             DestroyWindow(g_ui.hwnd);
             g_ui.hwnd = nullptr;
         }
-        if (g_probeThread.joinable()) {
-            g_probeThread.join();
-        }
-        HookRegistry::DisableModHooks(Id(), !isProcessTerminating, 400);
-        g_hooksInstalled.store(false, std::memory_order_release);
         if (!isProcessTerminating) {
             ReleaseLiceFont();
         }

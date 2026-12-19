@@ -4,6 +4,25 @@
 #define REAPERAPI_MINIMAL
 #define REAPERAPI_NO_LICE
 
+#define REAPERAPI_WANT_GetMouseModifier
+#define REAPERAPI_WANT_SetMouseModifier
+#define REAPERAPI_WANT_GetUserInputs
+#define REAPERAPI_WANT_ShowPopupMenu
+#define REAPERAPI_WANT_GetSetRepeatEx
+#define REAPERAPI_WANT_GetTempoTimeSigMarker
+#define REAPERAPI_WANT_SetItemStateChunk
+#define REAPERAPI_WANT_SplitMediaItem
+#define REAPERAPI_WANT_SetProjectMarkerByIndex2
+#define REAPERAPI_WANT_OnPlayButton
+#define REAPERAPI_WANT_GetProjectLength
+#define REAPERAPI_WANT_genGuid
+#define REAPERAPI_WANT_CountAutomationItems
+#define REAPERAPI_WANT_MIDI_GetCCShape
+#define REAPERAPI_WANT_MIDI_SetCCShape
+#define REAPERAPI_WANT_GetMediaSourceLength
+#define REAPERAPI_WANT_GetMediaSourceFileName
+#define REAPERAPI_WANT_CountSelectedTracks
+
 #define REAPERAPI_WANT_AddExtensionsMainMenu
 #define REAPERAPI_WANT_AddMediaItemToTrack
 #define REAPERAPI_WANT_AddProjectMarker2

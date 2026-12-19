@@ -1,0 +1,13 @@
+{
+  "id": "global-tracks",
+  "name": "全局轨道",
+  "version": "1.0.0",
+  "priority": 27,
+  "enabled": true,
+  "description": "在 MIDI 编辑器标尺显示和弦、标记与区域。",
+  "native": {
+    "sources": [
+      "native/global_tracks_mod.cpp"
+    ]
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "id": "chord-follow",
+  "name": "跟随和弦轨",
+  "version": "1.0.0",
+  "priority": 32,
+  "enabled": true,
+  "description": "按音符起点离线重映射选中 MIDI Item。",
+  "native": {
+    "sources": [
+      "native/chord_follow_mod.cpp"
+    ]
+  }
+}

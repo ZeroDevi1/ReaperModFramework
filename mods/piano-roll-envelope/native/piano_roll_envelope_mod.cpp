@@ -1,3 +1,6 @@
+#include "rmf/phrase_context.h"
+#include "rmf/native_editor_layout.h"
+#include "rmf/native_midi_lane_registry.h"
 #include "rmf/mod_api.h"
 
 #include <algorithm>
@@ -25,7 +28,6 @@ namespace rmf::mods {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr UINT_PTR kMidiViewSubclassId = 0x524D4645u;    // 'RMFE'
 constexpr UINT_PTR kEditorFrameSubclassId = 0x524D4646u; // 'RMFF' (MIDI 编辑器顶栏居中与背景补齐)
 constexpr UINT_PTR kToolbarSubclassId = 0x524D4647u;     // 'RMFG' (停靠顶部工具栏水平居中)
 constexpr size_t kEditorRingSize = 12;
@@ -82,72 +84,7 @@ struct GeneratedNode {
     double tension = 0.0;
 };
 
-// ============================================================================
-// REAPER LICE 与 reaper_midi.dll 原生 CC 通道 ABI
-// ============================================================================
-using LiceFillRectFn = void (*)(void* dest, int x, int y, int w, int h, uint32_t color, float alpha, int mode);
-using LiceLineIntFn = void (*)(void* dest, int x1, int y1, int x2, int y2, uint32_t color, float alpha, int mode, bool aa);
-using LiceCreateFontFn = void* (*)();
-using LiceDestroyFontFn = void (*)(void* font);
-using LiceSetFromHFontFn = void (*)(void* font, HFONT hfont, int flags);
-using LiceSetTextColorFn = uint32_t (*)(void* font, uint32_t color);
-using LiceDrawTextFn = int (*)(void* font, void* bm, const char* str, int strcnt, RECT* rect, UINT dtFlags);
-
-using DrawAllEventsFn = void*(__fastcall*)(
-    void* editor, void* liceBmp, int x, int y, int w, int h, unsigned char isInline, void* extra);
-using GetCCLaneNameFn = const char*(__fastcall*)(
-    void* editor, int laneType, int channel, char* outBuf, int outBufSize, char includeNum);
-using ShowCCLaneMenuFn = int64_t(__fastcall*)(
-    void* editor, HWND pianoViewHwnd, HWND midiViewHwnd, void* ccLanePtr,
-    uint32_t laneIdx, uint32_t inlineH, int64_t packedXY, char isSimpleMenu);
-using TrackPopupMenuFn = BOOL(WINAPI*)(
-    HMENU hMenu, UINT uFlags, int x, int y, int nReserved, HWND hWnd, const RECT* prcRect);
-
-using GetNumVelLanesFn = int(__fastcall*)(void* editor, int inlineH);
-using GetVelLaneTopAndHFn = int(__fastcall*)(void* editor, int laneIdx, int* outTopY, int inlineH);
-using HitTestVelLaneFn = int(__fastcall*)(void* editor, int mouseY, int* outTopY, int* outHeight, int inlineH);
-using ProjTimeToPixelXFn = double(__fastcall*)(void* editor, double projSec);
-using ProjTimeToPpqFn = double(__fastcall*)(void* editor, double projSec);
-using PpqToProjTimeFn = double(__fastcall*)(void* editor, double ppq);
-
-struct LiceApi {
-    LiceFillRectFn fillRect = nullptr;
-    LiceLineIntFn lineInt = nullptr;
-    LiceCreateFontFn createFont = nullptr;
-    LiceDestroyFontFn destroyFont = nullptr;
-    LiceSetFromHFontFn setFromHFont = nullptr;
-    LiceSetTextColorFn setTextColor = nullptr;
-    LiceDrawTextFn drawText = nullptr;
-
-    bool Ready() const noexcept { return fillRect != nullptr && lineInt != nullptr; }
-    bool TextReady() const noexcept { return setTextColor != nullptr && drawText != nullptr && createFont && destroyFont && setFromHFont; }
-};
-
-struct MidiLaneAbi {
-    bool valid = false;
-    void* drawAllEventsAddr = nullptr;
-    void* getCCLaneNameAddr = nullptr;
-    void* showCCLaneMenuAddr = nullptr;
-
-    GetNumVelLanesFn getNumVelLanes = nullptr;
-    GetVelLaneTopAndHFn getVelLaneTopAndH = nullptr;
-    HitTestVelLaneFn hitTestVelLane = nullptr;
-    ProjTimeToPixelXFn projTimeToPixelX = nullptr;
-    ProjTimeToPpqFn projTimeToPpq = nullptr;
-    PpqToProjTimeFn ppqToProjTime = nullptr;
-
-    int32_t dpiScaleOff = 0;      // MIDIPianoWindow::dpiScale256 (0x0C24)
-    int32_t editorHwndOff = 0;    // MIDIPianoWindow::hwnd (0x0798)
-    int32_t laneListBufOff = 0;   // MIDIPianoWindow::velLanes.m_buf (0x02D8)
-    int32_t laneListSizeOff = 0;  // MIDIPianoWindow::velLanes.m_size (0x02E4)
-    int32_t laneTypeOff = 0x38;   // CCLane::laneType (0x38)
-    int32_t timebaseOff = 0;      // MIDIPianoWindow::timebase (0x08B8)
-    int32_t leftEdgeOff = 0;      // MIDIPianoWindow::leftEdge (0x0890)
-    int32_t pxPerUnitOff = 0;     // MIDIPianoWindow::pxPerUnit (0x0898)
-
-    std::string statusDetail;
-};
-
+using namespace NativeMidiLaneRegistry;
 // ============================================================================
 // 每条 (TrackGUID, laneType) 的原生包络绑定表
 // ============================================================================
@@ -238,16 +175,6 @@ struct SelectedSpan {
     std::vector<EnvPointData> points;
 };
 
-struct NativeMenuInjectionCtx {
-    void* editor = nullptr;
-    HWND pianoViewHwnd = nullptr;
-    HWND midiViewHwnd = nullptr;
-    void* ccLanePtr = nullptr;
-    uint32_t laneIdx = 0;
-    int origLaneType = -1;
-    bool handledByMod = false;
-};
-
 struct MenuEntryAction {
     enum class Kind : int {
         None = 0,
@@ -277,20 +204,6 @@ struct MenuEntryAction {
 // ============================================================================
 // 全局状态（均运行在 REAPER 主 UI 线程，读写安全且绘制热路径零阻塞）
 // ============================================================================
-LiceApi g_lice;
-MidiLaneAbi g_abi;
-HookHandle g_drawAllEventsHook;
-HookHandle g_getLaneNameHook;
-HookHandle g_showLaneMenuHook;
-HookHandle g_trackPopupMenuHook;
-
-std::atomic<bool> g_hooksInstalled{false};
-std::atomic<bool> g_hooksUnavailable{false};
-std::atomic<bool> g_probeStarted{false};
-std::atomic<bool> g_probeDone{false};
-std::atomic<bool> g_probeSucceeded{false};
-MidiLaneAbi g_probedAbi;
-std::thread g_probeThread;
 bool g_modEnabled = true;
 bool g_autoMapCcToEnvelope = true; // 默认开启：点 + 选 CC 通道即以稀疏轨道包络显示编辑
 
@@ -319,7 +232,6 @@ ULONGLONG g_lastTickMs = 0;
 void* g_badgeFont = nullptr;
 int g_badgeFontPx = 0;
 
-thread_local NativeMenuInjectionCtx* g_tlsMenuCtx = nullptr;
 std::unordered_map<UINT, MenuEntryAction> g_menuActions;
 
 // ============================================================================
@@ -407,50 +319,10 @@ const char* ToolDisplayName(EnvTool t) noexcept {
     return "选择";
 }
 
-HWND GetEditorHwnd(void* editor) noexcept {
-    if (!editor || !g_abi.valid || g_abi.editorHwndOff <= 0) return nullptr;
-    return *reinterpret_cast<HWND*>(reinterpret_cast<uint8_t*>(editor) + g_abi.editorHwndOff);
-}
-
-int GetEditorDpiScale256(void* editor) noexcept {
-    if (!editor || !g_abi.valid || g_abi.dpiScaleOff <= 0) return 256;
-    const int v = *reinterpret_cast<int*>(reinterpret_cast<uint8_t*>(editor) + g_abi.dpiScaleOff);
-    return (v >= 128 && v <= 1024) ? v : 256;
-}
-
 int GetLaneDividerHeight(void* editor) noexcept {
     return (std::max)(6, 9 * GetEditorDpiScale256(editor) / 256);
 }
 
-void* GetCCLanePtr(void* editor, int laneIdx) noexcept {
-    if (!editor || laneIdx < 0 || !g_abi.valid) return nullptr;
-    const auto* base = reinterpret_cast<const uint8_t*>(editor);
-    const uint32_t sizeBytes = *reinterpret_cast<const uint32_t*>(base + g_abi.laneListSizeOff);
-    const uint32_t count = sizeBytes >> 3;
-    if (static_cast<uint32_t>(laneIdx) >= count) return nullptr;
-    void* const* buf = *reinterpret_cast<void* const* const*>(base + g_abi.laneListBufOff);
-    if (!buf) return nullptr;
-    return buf[laneIdx];
-}
-
-int GetCCLaneType(void* editor, int laneIdx) noexcept {
-    void* lane = GetCCLanePtr(editor, laneIdx);
-    if (!lane) return -999;
-    return *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(lane) + g_abi.laneTypeOff);
-}
-
-bool GetEditorContext(void* editor, MediaItem_Take*& outTake, MediaItem*& outItem, MediaTrack*& outTrack) noexcept {
-    outTake = nullptr;
-    outItem = nullptr;
-    outTrack = nullptr;
-    HWND edHwnd = GetEditorHwnd(editor);
-    if (!edHwnd || !MIDIEditor_GetTake) return false;
-    outTake = MIDIEditor_GetTake(edHwnd);
-    if (!outTake) return false;
-    outItem = GetMediaItemTake_Item ? GetMediaItemTake_Item(outTake) : nullptr;
-    outTrack = GetMediaItemTake_Track ? GetMediaItemTake_Track(outTake) : nullptr;
-    return outTrack != nullptr;
-}
 
 void InvalidateEditorLanes(void* editor) noexcept {
     HWND edHwnd = GetEditorHwnd(editor);
@@ -473,26 +345,8 @@ void InvalidateAllKnownEditors() noexcept {
 }
 
 // ============================================================================
-// 精确原生像素 <-> 工程时间换算（100% 复用 reaper_midi.dll 内部公式，单像素对齐）
+// 工程时间与网格吸附
 // ============================================================================
-double EditorProjTimeToX(void* editor, double projSec) noexcept {
-    if (!editor || !g_abi.valid || !g_abi.projTimeToPixelX) return 0.0;
-    return g_abi.projTimeToPixelX(editor, projSec);
-}
-
-double EditorXToProjTime(void* editor, double x) noexcept {
-    if (!editor || !g_abi.valid || !g_abi.ppqToProjTime) return 0.0;
-    const auto* base = reinterpret_cast<const uint8_t*>(editor);
-    const int timebase = *reinterpret_cast<const int*>(base + g_abi.timebaseOff);
-    const double leftEdge = *reinterpret_cast<const double*>(base + g_abi.leftEdgeOff);
-    const double pxPerUnit = (std::max)(*reinterpret_cast<const double*>(base + g_abi.pxPerUnitOff), 1e-6);
-    if (timebase == 0 || timebase == 4) {
-        const double ppq = leftEdge + x / pxPerUnit;
-        return (std::max)(0.0, g_abi.ppqToProjTime(editor, ppq));
-    }
-    const double leftSec = g_abi.ppqToProjTime(editor, leftEdge);
-    return (std::max)(0.0, leftSec + x / pxPerUnit);
-}
 
 double SnapTimeIfEnabled(double projSec, bool bypassSnap) noexcept {
     if (bypassSnap || g_snapQN <= 0.0 || !TimeMap2_timeToQN || !TimeMap2_QNToTime) {
@@ -2314,7 +2168,7 @@ bool HitTestEnvelopeLaneAtPoint(
     if (!g_modEnabled || !editor || !g_abi.valid || !g_abi.hitTestVelLane) return false;
 
     int laneTopY = 0, laneH = 0;
-    const int laneIdx = g_abi.hitTestVelLane(editor, pt.y, &laneTopY, &laneH, 0);
+    const int laneIdx = HitTest(editor, pt.y, &laneTopY, &laneH);
     if (laneIdx < 0) return false;
 
     // 关键：顶部 9px 通道分隔条完全留给 REAPER 原生拖拽高度，绝不拦截！
@@ -2337,83 +2191,6 @@ bool HitTestEnvelopeLaneAtPoint(
     return true;
 }
 
-void RenderGlobalChordAndMarkerStrip(void* editor, void* liceBmp, int viewW) {
-    if (!g_lice.Ready() || !g_lice.TextReady() || !liceBmp || viewW < 40) return;
-    const int dpi = GetEditorDpiScale256(editor);
-    const int rulerH = (dpi << 6) / 256;
-    if (rulerH < 44) return;
-
-    const int fontPx = std::clamp(11 * dpi / 256, 11, 14);
-    void* font = EnsureBadgeFont(fontPx);
-    if (!font) return;
-
-    // 1. 在顶部暗色标尺最上方的空白区 (y = 2..20) 绘制共享 HarmonyContext 和弦轨时间线
-    // （避免在绘制热路径重复遍历全工程轨道与 Item，并高亮当前活跃和弦）
-    const auto chordTimeline = HarmonyContext::ChordTimeline();
-    const HarmonySnapshot harmSnap = HarmonyContext::Snapshot();
-    if (!chordTimeline.empty()) {
-        const int bandY = 2;
-        const int bandH = (std::max)(16, (rulerH - 26) / 2);
-        for (const auto& c : chordTimeline) {
-            if (c.label.empty() || c.endSec - c.startSec <= 0.01) continue;
-            const int x0 = static_cast<int>(std::round(EditorProjTimeToX(editor, c.startSec)));
-            const int x1 = static_cast<int>(std::round(EditorProjTimeToX(editor, c.endSec)));
-            if (x1 < 0 || x0 > viewW) continue;
-            const int cx0 = std::clamp(x0, 0, viewW - 1);
-            const int cx1 = std::clamp(x1, 0, viewW - 1);
-            const int cw = cx1 - cx0;
-            if (cw < 6) continue;
-
-            const bool isActive = harmSnap.hasActiveChord &&
-                                  std::fabs(c.startSec - harmSnap.activeChordStartSec) < 0.02 &&
-                                  std::fabs(c.endSec - harmSnap.activeChordEndSec) < 0.02;
-            const uint32_t fillCol = isActive ? LiceRgb(64, 122, 192) : LiceRgb(46, 82, 128);
-            const uint32_t borderCol = isActive ? LiceRgb(164, 212, 255) : LiceRgb(96, 152, 224);
-
-            g_lice.fillRect(liceBmp, cx0 + 1, bandY, (std::max)(2, cw - 2), bandH, fillCol, isActive ? 0.96f : 0.88f, 0);
-            DrawLiceRectOutline(liceBmp, cx0 + 1, bandY, (std::max)(2, cw - 2), bandH, borderCol, 0.95f);
-            if (cw >= 18) {
-                RECT tr{cx0 + 5, bandY, cx1 - 3, bandY + bandH};
-                g_lice.setTextColor(font, LiceRgb(248, 251, 255));
-                g_lice.drawText(font, liceBmp, c.label.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            }
-        }
-    }
-
-    // 2. 在标尺第二行 (y = 21..37) 绘制共享 ProjectContext 缓存的全局工程标记与区域名称
-    const auto markers = ProjectContext::Markers();
-    if (!markers.empty()) {
-        const int bandY = 2 + (std::max)(16, (rulerH - 26) / 2) + 1;
-        const int bandH = (std::max)(14, rulerH - 24 - bandY);
-        if (bandH >= 12) {
-            for (const auto& m : markers) {
-                const int x0 = static_cast<int>(std::round(EditorProjTimeToX(editor, m.startSec)));
-                if (m.isRegion) {
-                    const int x1 = static_cast<int>(std::round(EditorProjTimeToX(editor, m.endSec)));
-                    if (x1 < 0 || x0 > viewW) continue;
-                    const int cx0 = std::clamp(x0, 0, viewW - 1);
-                    const int cx1 = std::clamp(x1, 0, viewW - 1);
-                    if (cx1 - cx0 >= 6) {
-                        g_lice.fillRect(liceBmp, cx0 + 1, bandY, cx1 - cx0 - 2, bandH, LiceRgb(48, 108, 86), 0.80f, 0);
-                        char label[128] = {};
-                        sprintf_s(label, sizeof(label), "%d:%s", m.number, m.name.c_str());
-                        RECT tr{cx0 + 4, bandY, cx1 - 2, bandY + bandH};
-                        g_lice.setTextColor(font, LiceRgb(230, 246, 238));
-                        g_lice.drawText(font, liceBmp, label, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                    }
-                } else {
-                    if (x0 < -4 || x0 > viewW + 4) continue;
-                    g_lice.lineInt(liceBmp, x0, bandY, x0, rulerH - 1, LiceRgb(235, 162, 54), 0.9f, 0, false);
-                    char label[128] = {};
-                    sprintf_s(label, sizeof(label), "M%d %s", m.number, m.name.c_str());
-                    RECT tr{x0 + 3, bandY, (std::min)(viewW - 2, x0 + 120), bandY + bandH};
-                    g_lice.setTextColor(font, LiceRgb(245, 206, 134));
-                    g_lice.drawText(font, liceBmp, label, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-                }
-            }
-        }
-    }
-}
 
 TrackEnvelope* EnsureLaneEnvelopeForWrite(MediaTrack* track, int laneType, const ResolvedLaneEnv& resolved) {
     if (resolved.env) return resolved.env;
@@ -2629,15 +2406,7 @@ void ComputeDragTimeBounds(const std::vector<EnvPointData>& pts, int hitIdx, dou
     }
 }
 
-LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
-    HWND hwnd,
-    UINT msg,
-    WPARAM wParam,
-    LPARAM lParam,
-    UINT_PTR /*uIdSubclass*/,
-    DWORD_PTR dwRefData) {
-    void* editor = reinterpret_cast<void*>(dwRefData);
-
+std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, void* editor) {
     if (msg == WM_NCDESTROY) {
         if (g_drag.active && g_drag.midiViewHwnd == hwnd) g_drag = {};
         for (auto& rec : g_editors) {
@@ -2646,8 +2415,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                 rec.midiViewHwnd = nullptr;
             }
         }
-        RemoveWindowSubclass(hwnd, MidiViewEnvelopeSubclassProc, kMidiViewSubclassId);
-        return DefSubclassProc(hwnd, msg, wParam, lParam);
+        return std::nullopt;
     }
 
     if (msg == WM_CAPTURECHANGED) {
@@ -2655,11 +2423,11 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
             g_drag = {};
             InvalidateEditorLanes(editor);
         }
-        return DefSubclassProc(hwnd, msg, wParam, lParam);
+        return std::nullopt;
     }
 
     if (!g_modEnabled || !g_abi.valid) {
-        return DefSubclassProc(hwnd, msg, wParam, lParam);
+        return std::nullopt;
     }
 
     switch (msg) {
@@ -2689,7 +2457,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                     return TRUE;
                 }
             }
-            return DefSubclassProc(hwnd, msg, wParam, lParam);
+            return std::nullopt;
         }
 
         case WM_MOUSEWHEEL: {
@@ -2718,7 +2486,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                     return 0;
                 }
             }
-            return DefSubclassProc(hwnd, msg, wParam, lParam);
+            return std::nullopt;
         }
 
         case WM_KEYDOWN: {
@@ -2765,7 +2533,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                     }
                 }
             }
-            return DefSubclassProc(hwnd, msg, wParam, lParam);
+            return std::nullopt;
         }
 
         case WM_RBUTTONDOWN: {
@@ -2798,7 +2566,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                 SetCapture(hwnd);
                 return 0;
             }
-            return DefSubclassProc(hwnd, msg, wParam, lParam);
+            return std::nullopt;
         }
 
         case WM_RBUTTONUP: {
@@ -2818,7 +2586,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                 ShowEnvelopeLaneContextMenu(editor, hwnd, laneType, res, sp);
                 return 0;
             }
-            return DefSubclassProc(hwnd, msg, wParam, lParam);
+            return std::nullopt;
         }
 
         case WM_LBUTTONDBLCLK: {
@@ -2828,7 +2596,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
             MediaTrack* tr = nullptr;
             ResolvedLaneEnv res;
             if (!HitTestEnvelopeLaneAtPoint(editor, hwnd, pt, laneIdx, laneType, innerRc, tr, res)) {
-                return DefSubclassProc(hwnd, msg, wParam, lParam);
+                return std::nullopt;
             }
             TrackEnvelope* env = EnsureLaneEnvelopeForWrite(tr, laneType, res);
             if (!env || !InsertEnvelopePoint || !DeleteEnvelopePointEx || !Envelope_SortPoints) return 0;
@@ -2861,7 +2629,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
             ResolvedLaneEnv res;
             if (!HitTestEnvelopeLaneAtPoint(editor, hwnd, pt, laneIdx, laneType, innerRc, tr, res)) {
                 // 非包络通道（含原生力度栏 Velocity(-1) / 音符区 / 分隔条）100% 透传给原生 REAPER！
-                return DefSubclassProc(hwnd, msg, wParam, lParam);
+                return std::nullopt;
             }
 
             SetFocus(hwnd);
@@ -3106,12 +2874,12 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
                 g_hoverSelZone = newHoverSelZone;
                 if (needRepaint) InvalidateEditorLanes(editor);
             }
-            return DefSubclassProc(hwnd, msg, wParam, lParam);
+            return std::nullopt;
         }
 
         case WM_LBUTTONUP: {
             if (!g_drag.active || g_drag.rightButtonDrag || g_drag.midiViewHwnd != hwnd) {
-                return DefSubclassProc(hwnd, msg, wParam, lParam);
+                return std::nullopt;
             }
             g_drag.curPt = POINT{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
             const bool bypassSnap = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -3122,7 +2890,7 @@ LRESULT CALLBACK MidiViewEnvelopeSubclassProc(
         }
     }
 
-    return DefSubclassProc(hwnd, msg, wParam, lParam);
+    return std::nullopt;
 }
 
 COLORREF g_toolbarBgColor = RGB(62, 62, 62);
@@ -3353,32 +3121,31 @@ LRESULT CALLBACK MidiEditorFrameSubclassProc(
         return res;
     }
 
-    if (msg == WM_SIZE) {
-        const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
-        for (const auto& rec : g_editors) {
-            if (rec.editorHwnd == hwnd && rec.topToolbarHwnd && IsWindow(rec.topToolbarHwnd)) {
-                RECT tbRc{};
-                GetWindowRect(rec.topToolbarHwnd, &tbRc);
-                const int tbH = static_cast<int>(tbRc.bottom - tbRc.top);
-                if (tbH >= 22 && tbH <= 76) {
-                    RECT edRc{};
-                    GetClientRect(hwnd, &edRc);
-                    const int edW = static_cast<int>(edRc.right - edRc.left);
-                    const int contentW = EstimateMidiToolbarContentWidth(tbH);
-                    const int x = (edW > contentW + 24) ? (edW - contentW) / 2 : 0;
-                    const int w = (edW > contentW + 24) ? contentW : edW;
-                    SetWindowPos(rec.topToolbarHwnd, nullptr, x, 0, w, tbH,
-                                 SWP_NOZORDER | SWP_NOACTIVATE);
-                    RECT band{0, 0, edW, tbH + 2};
-                    InvalidateRect(hwnd, &band, TRUE);
-                }
-                break;
-            }
-        }
-        return res;
-    }
-
     return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void CenterToolbar(HWND hwnd) {
+    if (!g_modEnabled) return;
+    for (const auto& rec : g_editors) {
+        if (rec.editorHwnd == hwnd && rec.topToolbarHwnd && IsWindow(rec.topToolbarHwnd)) {
+            RECT tbRc{};
+            GetWindowRect(rec.topToolbarHwnd, &tbRc);
+            const int tbH = static_cast<int>(tbRc.bottom - tbRc.top);
+            if (tbH >= 22 && tbH <= 76) {
+                RECT edRc{};
+                GetClientRect(hwnd, &edRc);
+                const int edW = static_cast<int>(edRc.right - edRc.left);
+                const int contentW = EstimateMidiToolbarContentWidth(tbH);
+                const int x = (edW > contentW + 24) ? (edW - contentW) / 2 : 0;
+                const int w = (edW > contentW + 24) ? contentW : edW;
+                SetWindowPos(rec.topToolbarHwnd, nullptr, x, 0, w, tbH,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+                RECT band{0, 0, edW, tbH + 2};
+                InvalidateRect(hwnd, &band, TRUE);
+            }
+            break;
+        }
+    }
 }
 
 void EnsureTopToolbarCentered(EditorRecord& rec) noexcept {
@@ -3386,6 +3153,7 @@ void EnsureTopToolbarCentered(EditorRecord& rec) noexcept {
     if (!rec.frameSubclassed) {
         if (SetWindowSubclass(rec.editorHwnd, MidiEditorFrameSubclassProc, kEditorFrameSubclassId, 0)) {
             rec.frameSubclassed = true;
+            NativeEditorLayout::Attach(rec.editorHwnd, NativeEditorLayout::Slot::Toolbar, CenterToolbar);
         }
     }
     if (!rec.topToolbarHwnd || !IsWindow(rec.topToolbarHwnd)) {
@@ -3395,20 +3163,7 @@ void EnsureTopToolbarCentered(EditorRecord& rec) noexcept {
     if (rec.topToolbarHwnd && IsWindow(rec.topToolbarHwnd) && !rec.toolbarSubclassed) {
         if (SetWindowSubclass(rec.topToolbarHwnd, MidiToolbarCenterSubclassProc, kToolbarSubclassId, 0)) {
             rec.toolbarSubclassed = true;
-            RECT edRc{}, tbRc{};
-            GetClientRect(rec.editorHwnd, &edRc);
-            GetWindowRect(rec.topToolbarHwnd, &tbRc);
-            const int edW = static_cast<int>(edRc.right - edRc.left);
-            const int tbH = static_cast<int>(tbRc.bottom - tbRc.top);
-            if (edW > 160 && tbH >= 22 && tbH <= 76) {
-                const int contentW = EstimateMidiToolbarContentWidth(tbH);
-                const int x = (edW > contentW + 24) ? (edW - contentW) / 2 : 0;
-                const int w = (edW > contentW + 24) ? contentW : edW;
-                SetWindowPos(rec.topToolbarHwnd, nullptr, x, 0, w, tbH,
-                             SWP_NOZORDER | SWP_NOACTIVATE);
-                RECT band{0, 0, edW, tbH + 2};
-                InvalidateRect(rec.editorHwnd, &band, TRUE);
-            }
+            NativeEditorLayout::Apply(rec.editorHwnd);
         }
     }
 }
@@ -3441,13 +3196,14 @@ void EnsureEditorTrackedAndSubclassed(void* editor) noexcept {
         target = &g_editors[g_editorNext % kEditorRingSize];
         ++g_editorNext;
         if (target->subclassed && target->midiViewHwnd && IsWindow(target->midiViewHwnd)) {
-            RemoveWindowSubclass(target->midiViewHwnd, MidiViewEnvelopeSubclassProc, kMidiViewSubclassId);
+            DetachInput(target->midiViewHwnd, OnLaneInput);
         }
         if (target->toolbarSubclassed && target->topToolbarHwnd && IsWindow(target->topToolbarHwnd)) {
             RemoveWindowSubclass(target->topToolbarHwnd, MidiToolbarCenterSubclassProc, kToolbarSubclassId);
         }
         if (target->frameSubclassed && target->editorHwnd && IsWindow(target->editorHwnd)) {
             RemoveWindowSubclass(target->editorHwnd, MidiEditorFrameSubclassProc, kEditorFrameSubclassId);
+            NativeEditorLayout::Detach(target->editorHwnd, NativeEditorLayout::Slot::Toolbar);
         }
         *target = EditorRecord{};
     }
@@ -3457,62 +3213,32 @@ void EnsureEditorTrackedAndSubclassed(void* editor) noexcept {
     target->midiViewHwnd = mv;
     target->pianoViewHwnd = pv;
     if (!target->subclassed) {
-        if (SetWindowSubclass(mv, MidiViewEnvelopeSubclassProc, kMidiViewSubclassId, reinterpret_cast<DWORD_PTR>(editor))) {
+        if (AttachInput(mv, OnLaneInput, editor)) {
             target->subclassed = true;
         }
     }
     EnsureTopToolbarCentered(*target);
 }
 
-// ============================================================================
-// Hook 1: DrawAllEvents (0x1800080B0) — 在 REAPER 原生绘制收尾后，直接于 LICE 位图上渲染包络通道
-// ============================================================================
-void* __fastcall Hook_DrawAllEvents(
-    void* editor, void* liceBmp, int x, int y, int w, int h, unsigned char isInline, void* extra) {
-    ScopedHookCall guard(g_drawAllEventsHook);
-    auto orig = g_drawAllEventsHook.Next<DrawAllEventsFn>();
-    void* ret = orig ? orig(editor, liceBmp, x, y, w, h, isInline, extra) : nullptr;
-
-    if (!guard.ShouldRun() || !g_modEnabled || isInline != 0 || !editor || !liceBmp || !g_abi.valid || !g_lice.Ready()) {
-        return ret;
-    }
-
+void DrawLanes(void* editor, void* liceBmp, int w, const std::vector<Lane>& lanes) {
     EnsureEditorTrackedAndSubclassed(editor);
 
     MediaItem_Take* take = nullptr;
     MediaItem* item = nullptr;
     MediaTrack* track = nullptr;
     if (!GetEditorContext(editor, take, item, track) || !track) {
-        return ret;
+        return;
     }
 
-    const int laneCount = g_abi.getNumVelLanes ? g_abi.getNumVelLanes(editor, 0) : 0;
-    for (int i = 0; i < laneCount; ++i) {
-        const int laneType = GetCCLaneType(editor, i);
-        const ResolvedLaneEnv laneEnv = ResolveLaneEnvelope(track, laneType, take);
-        if (!laneEnv.isEnvelopeLane) continue;
-
-        int laneTopY = 0;
-        const int laneH = g_abi.getVelLaneTopAndH ? g_abi.getVelLaneTopAndH(editor, i, &laneTopY, 0) : 0;
-        if (laneH <= 0) continue;
-
-        RenderNativeEnvelopeLane(editor, liceBmp, w, i, laneTopY, laneH, item, laneEnv);
+    for (const auto& [index, type, top, height] : lanes) {
+        auto env = ResolveLaneEnvelope(track, type, take);
+        if (env.isEnvelopeLane)
+            RenderNativeEnvelopeLane(editor, liceBmp, w, index, top, height, item, env);
     }
-
-    // 钢琴卷帘顶部标尺空余区原生绘制全局和弦轨 + 工程标记/区域
-    RenderGlobalChordAndMarkerStrip(editor, liceBmp, w);
-    return ret;
 }
 
-// ============================================================================
-// Hook 2: GetCCLaneDisplayName (0x180007C00) — 让 REAPER 原生左侧下拉框显示真实包络名
-// ============================================================================
-const char* __fastcall Hook_GetCCLaneDisplayName(
-    void* editor, int laneType, int channel, char* outBuf, int outBufSize, char includeNum) {
-    ScopedHookCall guard(g_getLaneNameHook);
-    auto orig = g_getLaneNameHook.Next<GetCCLaneNameFn>();
-
-    if (guard.ShouldRun() && g_modEnabled && editor && outBuf && outBufSize > 8 && g_abi.valid) {
+const char* LaneName(void* editor, int laneType, char* outBuf, int outBufSize, const char* origRes) {
+    if (g_modEnabled && editor && outBuf && outBufSize > 8 && g_abi.valid) {
         MediaItem_Take* take = nullptr;
         MediaItem* item = nullptr;
         MediaTrack* track = nullptr;
@@ -3524,25 +3250,10 @@ const char* __fastcall Hook_GetCCLaneDisplayName(
             }
         }
     }
-    return orig ? orig(editor, laneType, channel, outBuf, outBufSize, includeNum) : "";
+    return origRes;
 }
 
-// ============================================================================
-// Hook 3 + 4: ShowCCLaneMenu (0x1800B9378) + 作用域限定 TrackPopupMenu
-// 在 REAPER 原生通道下拉菜单顶部无缝注入“轨道/FX 原生包络”与“Cubase 工具”
-// ============================================================================
-BOOL WINAPI Hook_TrackPopupMenu(
-    HMENU hMenu, UINT uFlags, int x, int y, int nReserved, HWND hWnd, const RECT* prcRect) {
-    ScopedHookCall guard(g_trackPopupMenuHook);
-    auto orig = g_trackPopupMenuHook.Next<TrackPopupMenuFn>();
-    if (!orig) return FALSE;
-
-    // 99.999% 场景不处于 CC 通道下拉菜单，单次 TLS 判空直接零开销透传！
-    NativeMenuInjectionCtx* ctx = g_tlsMenuCtx;
-    if (!guard.ShouldRun() || !ctx || !g_modEnabled || !hMenu) {
-        return orig(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
-    }
-
+MenuHandler BuildLaneMenu(HMENU hMenu, MenuContext* ctx) {
     MediaItem_Take* take = nullptr;
     MediaItem* item = nullptr;
     MediaTrack* track = nullptr;
@@ -3567,50 +3278,28 @@ BOOL WINAPI Hook_TrackPopupMenu(
         InsertMenuW(hMenu, pos++, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
     }
 
-    const BOOL ret = orig(hMenu, uFlags, x, y, nReserved, hWnd, prcRect);
-    const UINT cmd = static_cast<UINT>(ret);
-    if (cmd >= 50000 && cmd < 55000 && g_menuActions.find(cmd) != g_menuActions.end()) {
-        ctx->handledByMod = ExecuteMenuAction(ctx->editor, ctx->origLaneType, cur.env, cmd);
-        g_menuActions.clear();
-        // 返回 0 给 REAPER 原生菜单函数，让 REAPER 正常销毁 hMenu 并安全退出
-        return 0;
-    }
+    return [=](UINT cmd) {
+        if (cmd >= 50000 && cmd < 55000 && g_menuActions.find(cmd) != g_menuActions.end()) {
+            ctx->handledByMod = ExecuteMenuAction(ctx->editor, ctx->origLaneType, cur.env, cmd);
+            g_menuActions.clear();
+            // 返回 0 给 REAPER 原生菜单函数，让 REAPER 正常销毁 hMenu 并安全退出
+            return true;
+        }
 
-    g_menuActions.clear();
-    return ret;
+        g_menuActions.clear();
+        return false;
+    };
 }
 
-int64_t __fastcall Hook_ShowCCLaneMenu(
-    void* editor, HWND pianoViewHwnd, HWND midiViewHwnd, void* ccLanePtr,
-    uint32_t laneIdx, uint32_t inlineH, int64_t packedXY, char isSimpleMenu) {
-    ScopedHookCall guard(g_showLaneMenuHook);
-    auto orig = g_showLaneMenuHook.Next<ShowCCLaneMenuFn>();
-    if (!orig) return 0;
-
-    if (!guard.ShouldRun() || !g_modEnabled || inlineH != 0 || !editor || !ccLanePtr) {
-        return orig(editor, pianoViewHwnd, midiViewHwnd, ccLanePtr, laneIdx, inlineH, packedXY, isSimpleMenu);
-    }
-
-    const int beforeLaneType = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(ccLanePtr) + g_abi.laneTypeOff);
-
-    NativeMenuInjectionCtx ctx;
-    ctx.editor = editor;
-    ctx.pianoViewHwnd = pianoViewHwnd;
-    ctx.midiViewHwnd = midiViewHwnd;
-    ctx.ccLanePtr = ccLanePtr;
-    ctx.laneIdx = laneIdx;
-    ctx.origLaneType = beforeLaneType;
-
-    NativeMenuInjectionCtx* prev = g_tlsMenuCtx;
-    g_tlsMenuCtx = &ctx;
-    const int64_t ret = orig(editor, pianoViewHwnd, midiViewHwnd, ccLanePtr, laneIdx, inlineH, packedXY, isSimpleMenu);
-    g_tlsMenuCtx = prev;
-
+void AfterLaneMenu(const MenuContext& ctx) {
+    auto editor = ctx.editor;
+    const auto laneIdx = ctx.laneIdx;
+    const auto beforeLaneType = ctx.origLaneType;
     // 若用户点击了 REAPER 原生列表项（如显式切回 Velocity 或某个 CC），清理旧的冲突显式覆写
     if (!ctx.handledByMod && g_abi.valid) {
         void* afterLane = GetCCLanePtr(editor, static_cast<int>(laneIdx));
         if (afterLane) {
-            const int afterType = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(afterLane) + g_abi.laneTypeOff);
+            const int afterType = GetCCLaneType(editor, int(laneIdx));
             if (afterType != beforeLaneType || afterType == -1) {
                 MediaItem_Take* take = nullptr;
                 MediaItem* item = nullptr;
@@ -3627,213 +3316,6 @@ int64_t __fastcall Hook_ShowCCLaneMenu(
     }
 
     InvalidateEditorLanes(editor);
-    return ret;
-}
-
-// ============================================================================
-// 动态 AOB 特征扫描与 ABI 自检（零硬编码地址，版本变化自动安全降级）
-// ============================================================================
-void LoadLiceApi() noexcept {
-    g_lice.fillRect = reinterpret_cast<LiceFillRectFn>(ReaperBridge::GetReaperFunc("LICE_FillRect"));
-    g_lice.lineInt = reinterpret_cast<LiceLineIntFn>(ReaperBridge::GetReaperFunc("LICE_LineInt"));
-    g_lice.createFont = reinterpret_cast<LiceCreateFontFn>(ReaperBridge::GetReaperFunc("LICE_CreateFont"));
-    g_lice.destroyFont = reinterpret_cast<LiceDestroyFontFn>(ReaperBridge::GetReaperFunc("LICE__DestroyFont"));
-    g_lice.setFromHFont = reinterpret_cast<LiceSetFromHFontFn>(ReaperBridge::GetReaperFunc("LICE__SetFromHFont"));
-    g_lice.setTextColor = reinterpret_cast<LiceSetTextColorFn>(ReaperBridge::GetReaperFunc("LICE__SetTextColor"));
-    g_lice.drawText = reinterpret_cast<LiceDrawTextFn>(ReaperBridge::GetReaperFunc("LICE__DrawText"));
-}
-
-bool ProbeMidiLaneAbi(HMODULE mod, MidiLaneAbi& out) {
-    out = {};
-    if (!mod) {
-        out.statusDetail = "reaper_midi.dll 句柄为空";
-        return false;
-    }
-
-    auto resolveCallTarget = [](const uint8_t* callInsn) noexcept -> const uint8_t* {
-        if (!callInsn || callInsn[0] != 0xE8) return nullptr;
-        return SignatureResolver::ResolveRel32(callInsn + 5, SignatureResolver::ReadI32(callInsn + 1));
-    };
-
-    // 1. DrawAllEvents 调用点 -> 提取 dpiScaleOff 与 DrawAllEvents 地址
-    const uint8_t* drawCallSite = SignatureResolver::FindUniqueInText(
-        mod,
-        "8B 86 ?? ?? 00 00 8B 73 08 44 8B 57 0C C6 44 24 30 00 89 74 24 20 "
-        "C1 E0 06 4C 89 5C 24 38 41 89 C1 41 C1 F9 07 41 C1 E9 18 44 03 C8 "
-        "41 C1 F9 08 45 2B D1 44 89 54 24 28 4C 89 F1 4C 89 E2 45 33 C0 E8");
-    if (!drawCallSite) {
-        out.statusDetail = "未匹配 DrawAllEvents 调用特征";
-        return false;
-    }
-    out.dpiScaleOff = SignatureResolver::ReadI32(drawCallSite + 2);
-    out.drawAllEventsAddr = const_cast<uint8_t*>(resolveCallTarget(drawCallSite + 65));
-
-    // 2. GetCCLaneDisplayName 入口
-    const uint8_t* getNameAddr = SignatureResolver::FindUniqueInText(
-        mod,
-        "41 57 41 56 41 55 41 54 55 48 83 EC 50 4D 89 CF 45 89 C5 41 89 D4 "
-        "49 89 CE 44 89 E1 E8 ?? ?? ?? ?? 89 C5 85 ED 0F 8C ?? ?? ?? ?? 83 FD 09 "
-        "0F 8F ?? ?? ?? ?? 41 81 FC A8 00 00 00");
-    if (!getNameAddr) {
-        out.statusDetail = "未匹配 GetCCLaneDisplayName 特征";
-        return false;
-    }
-    out.getCCLaneNameAddr = const_cast<uint8_t*>(getNameAddr);
-
-    // 3. ShowCCLaneMenu 入口
-    const uint8_t* showMenuAddr = SignatureResolver::FindUniqueInText(
-        mod,
-        "55 48 81 EC 70 03 00 00 48 8D 6C 24 40 48 C7 85 00 01 00 00 FE FF FF FF "
-        "4C 89 BD ?? ?? ?? ?? 4C 89 B5 ?? ?? ?? ?? 4C 89 AD");
-    if (!showMenuAddr) {
-        out.statusDetail = "未匹配 ShowCCLaneMenu 特征";
-        return false;
-    }
-    out.showCCLaneMenuAddr = const_cast<uint8_t*>(showMenuAddr);
-
-    // 4. ProjTimeToPixelX + timebaseOff / leftEdgeOff / pxPerUnitOff + ProjTimeToPPQ / PPQToProjTime
-    const uint8_t* p2xAddr = SignatureResolver::FindUniqueInText(
-        mod,
-        "57 48 83 EC 30 44 0F 29 7C 24 20 44 0F 28 F9 48 89 CF 8B 87 ?? ?? 00 00 "
-        "83 F8 04 74 04 85 C0 75 1B 41 0F 28 CF 48 89 F9 E8 ?? ?? ?? ?? 44 0F 28 F8 "
-        "F2 44 0F 5C BF ?? ?? 00 00");
-    if (!p2xAddr || p2xAddr[71] != 0xE8 || p2xAddr[81] != 0xF2 || p2xAddr[82] != 0x0F || p2xAddr[83] != 0x10) {
-        out.statusDetail = "未匹配 ProjTimeToPixelX 特征";
-        return false;
-    }
-    out.projTimeToPixelX = reinterpret_cast<ProjTimeToPixelXFn>(const_cast<uint8_t*>(p2xAddr));
-    out.timebaseOff = SignatureResolver::ReadI32(p2xAddr + 20);
-    out.projTimeToPpq = reinterpret_cast<ProjTimeToPpqFn>(const_cast<uint8_t*>(resolveCallTarget(p2xAddr + 40)));
-    out.leftEdgeOff = SignatureResolver::ReadI32(p2xAddr + 54);
-    out.ppqToProjTime = reinterpret_cast<PpqToProjTimeFn>(const_cast<uint8_t*>(resolveCallTarget(p2xAddr + 71)));
-    out.pxPerUnitOff = SignatureResolver::ReadI32(p2xAddr + 85);
-
-    // 5. GetVelLaneTopAndHeight + editorHwndOff
-    const uint8_t* topHAddr = SignatureResolver::FindUniqueInText(
-        mod,
-        "41 57 41 56 41 55 41 54 57 56 55 53 48 83 EC 78 44 0F 29 7C 24 50 "
-        "44 0F 29 74 24 60 45 89 CF 4C 89 C7 41 89 D4 49 89 CD 45 85 FF 75 0E 49 8B 85");
-    if (!topHAddr) {
-        out.statusDetail = "未匹配 GetVelLaneTopAndHeight 特征";
-        return false;
-    }
-    out.getVelLaneTopAndH = reinterpret_cast<GetVelLaneTopAndHFn>(const_cast<uint8_t*>(topHAddr));
-    out.editorHwndOff = SignatureResolver::ReadI32(topHAddr + 48);
-
-    // 6. HitTestVelLaneByY
-    const uint8_t* hitAddr = SignatureResolver::FindUniqueInText(
-        mod,
-        "41 57 41 56 41 55 41 54 57 56 55 53 48 83 EC 48 44 0F 29 7C 24 30 "
-        "4C 89 CD 4C 89 C6 89 D7 49 89 CF 44 8B A4 24 B0 00 00 00 45 85 E4 74 48");
-    if (!hitAddr) {
-        out.statusDetail = "未匹配 HitTestVelLaneByY 特征";
-        return false;
-    }
-    out.hitTestVelLane = reinterpret_cast<HitTestVelLaneFn>(const_cast<uint8_t*>(hitAddr));
-
-    // 7. GetNumVelLanes + laneListSizeOff / laneListBufOff
-    const uint8_t* numLanesCall = SignatureResolver::FindUniqueInText(
-        mod,
-        "E8 ?? ?? ?? ?? 89 84 24 ?? ?? 00 00 33 D2 41 83 FC 00 0F 45 D7 4C 89 E9 E8");
-    if (!numLanesCall) {
-        out.statusDetail = "未匹配 GetNumVelLanes 调用特征";
-        return false;
-    }
-    const uint8_t* numLanesFn = resolveCallTarget(numLanesCall + 24);
-    if (!numLanesFn) {
-        out.statusDetail = "无法解析 GetNumVelLanes 地址";
-        return false;
-    }
-    out.getNumVelLanes = reinterpret_cast<GetNumVelLanesFn>(const_cast<uint8_t*>(numLanesFn));
-
-    // 从 GetNumVelLanes 内提取 mov eax, [rcx+disp32]; shr eax, 3
-    const uint8_t* sizeLoad = SignatureResolver::FindFirstInRange(numLanesFn, 48, "8B 81 ?? ?? 00 00 C1 E8 03");
-    if (!sizeLoad) {
-        out.statusDetail = "未匹配 velLanes.m_size 偏移";
-        return false;
-    }
-    out.laneListSizeOff = SignatureResolver::ReadI32(sizeLoad + 2);
-    out.laneListBufOff = out.laneListSizeOff - 12; // WDL_HeapBuf { void* m_buf(+0), int m_alloc(+8), int m_size(+12) }
-    out.laneTypeOff = 0x38;
-
-    // 合理性校验
-    if (!out.drawAllEventsAddr || !out.getCCLaneNameAddr || !out.showCCLaneMenuAddr ||
-        !out.projTimeToPixelX || !out.projTimeToPpq || !out.ppqToProjTime ||
-        out.editorHwndOff < 0x100 || out.editorHwndOff > 0x2000 ||
-        out.dpiScaleOff < 0x100 || out.dpiScaleOff > 0x2000 ||
-        out.laneListBufOff < 0x100 || out.laneListBufOff > 0x2000) {
-        out.statusDetail = "ABI 偏移校验未通过";
-        return false;
-    }
-
-    out.valid = true;
-    out.statusDetail = "原生 CC 通道 LICE 渲染与下拉菜单 ABI 就绪";
-    return true;
-}
-
-bool TryInstallNativeHooks() {
-    if (g_hooksInstalled.load(std::memory_order_acquire)) return true;
-    if (g_hooksUnavailable.load(std::memory_order_acquire)) return false;
-
-    HMODULE midiMod = GetModuleHandleW(L"reaper_midi.dll");
-    if (!midiMod) return false; // 尚未打开 MIDI 编辑器时 reaper_midi.dll 可能尚未加载，稍后惰性挂载
-
-    // 后台线程执行 PE .text 特征扫描，UI 主线程 0ms 阻塞！
-    if (!g_probeStarted.exchange(true, std::memory_order_acq_rel)) {
-        g_probeThread = std::thread([midiMod]() {
-            MidiLaneAbi abi;
-            const bool ok = ProbeMidiLaneAbi(midiMod, abi);
-            g_probedAbi = std::move(abi);
-            g_probeSucceeded.store(ok, std::memory_order_release);
-            g_probeDone.store(true, std::memory_order_release);
-        });
-        return false;
-    }
-    if (!g_probeDone.load(std::memory_order_acquire)) return false;
-    if (g_probeThread.joinable()) g_probeThread.join();
-
-    LoadLiceApi();
-    if (!g_lice.Ready()) {
-        g_hooksUnavailable.store(true, std::memory_order_release);
-        Diagnostics::Log("piano-roll-envelope: 未解析到 REAPER LICE_FillRect/LICE_LineInt，原生包络通道已降级");
-        return false;
-    }
-
-    if (!g_probeSucceeded.load(std::memory_order_acquire)) {
-        g_hooksUnavailable.store(true, std::memory_order_release);
-        Diagnostics::LogFormat("piano-roll-envelope: %s，已安全降级", g_probedAbi.statusDetail.c_str());
-        return false;
-    }
-    g_abi = g_probedAbi;
-
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    void* tpmAddr = user32 ? reinterpret_cast<void*>(GetProcAddress(user32, "TrackPopupMenu")) : nullptr;
-
-    // 使用 HookPolicy::Chainable + 批量原子启用，允许 expression-map 等同级通道 Mod 无缝串联，同时消除多次线程冻结
-    const bool ok1 = HookRegistry::RegisterHook(
-        "piano-roll-envelope", "DrawAllEvents", g_abi.drawAllEventsAddr,
-        reinterpret_cast<void*>(&Hook_DrawAllEvents), g_drawAllEventsHook, HookPolicy::Chainable, false);
-    const bool ok2 = HookRegistry::RegisterHook(
-        "piano-roll-envelope", "GetCCLaneDisplayName", g_abi.getCCLaneNameAddr,
-        reinterpret_cast<void*>(&Hook_GetCCLaneDisplayName), g_getLaneNameHook, HookPolicy::Chainable, false);
-    const bool ok3 = HookRegistry::RegisterHook(
-        "piano-roll-envelope", "ShowCCLaneMenu", g_abi.showCCLaneMenuAddr,
-        reinterpret_cast<void*>(&Hook_ShowCCLaneMenu), g_showLaneMenuHook, HookPolicy::Chainable, false);
-    const bool ok4 = tpmAddr && HookRegistry::RegisterHook(
-        "piano-roll-envelope", "TrackPopupMenu", tpmAddr,
-        reinterpret_cast<void*>(&Hook_TrackPopupMenu), g_trackPopupMenuHook, HookPolicy::Chainable, false);
-
-    if (!ok1 || !ok2 || !ok3 || !ok4 || !HookRegistry::EnableModHooksBatched("piano-roll-envelope")) {
-        HookRegistry::DisableModHooks("piano-roll-envelope", true, 300);
-        g_hooksUnavailable.store(true, std::memory_order_release);
-        Diagnostics::Log("piano-roll-envelope: 原生 Hook 批量启用失败，已安全回滚");
-        return false;
-    }
-
-    g_hooksInstalled.store(true, std::memory_order_release);
-    Diagnostics::Log("piano-roll-envelope: 原生同级包络通道已挂载（后台扫描 + 批量原子启用）");
-    InvalidateAllKnownEditors();
-    return true;
 }
 
 void SelectToolAndNotify(EnvTool tool) {
@@ -3846,11 +3328,6 @@ void OnLightweightTimerTick() {
     const ULONGLONG now = GetTickCount64();
     if (g_lastTickMs != 0 && now - g_lastTickMs < 250) return;
     g_lastTickMs = now;
-
-    if (!g_hooksInstalled.load(std::memory_order_acquire) &&
-        !g_hooksUnavailable.load(std::memory_order_acquire)) {
-        TryInstallNativeHooks();
-    }
 
     const ProjectSnapshot ps = ProjectContext::Snapshot();
     if (ps.project != g_lastProject) {
@@ -3876,7 +3353,10 @@ public:
 
         g_lastProject = ProjectContext::Snapshot().project;
         LoadProjectBindings();
-        const bool hookedNow = false;
+        PhraseContext::expression = [](MediaTrack* track, int cc) {
+            return ResolveLaneEnvelope(track, cc).env;
+        };
+        Register({&g_modEnabled, DrawLanes, LaneName, BuildLaneMenu, AfterLaneMenu});
 
         if (CommandRegistry::Register(
                 ModDomain::MidiEditing,
@@ -3952,12 +3432,6 @@ public:
         regMidiTool("RMF_PRE_MIDI_TOOL_SQUARE", "RMF 包络工具：方波", EnvTool::Square);
         regMidiTool("RMF_PRE_MIDI_TOOL_ERASE", "RMF 包络工具：擦除", EnvTool::Erase);
 
-        harmonyTimelineToken_ = EventBus::Subscribe("harmony.timeline_changed", [](const EventPayload&) {
-            ReaperBridge::PostUiTask([]() { InvalidateAllKnownEditors(); });
-        });
-        harmonyChordToken_ = EventBus::Subscribe("harmony.chord_changed", [](const EventPayload&) {
-            ReaperBridge::PostUiTask([]() { InvalidateAllKnownEditors(); });
-        });
         projectStateToken_ = EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
             if (ev.GetBool("project_switched", false)) {
                 ReaperBridge::PostUiTask([]() {
@@ -3984,36 +3458,25 @@ public:
             "切换 CC 包络",
         });
 
-        res.status = g_hooksUnavailable.load(std::memory_order_acquire)
-                         ? ModHealthStatus::Degraded
-                         : ModHealthStatus::Active;
-        res.installedHooks = hookedNow ? 4 : 0;
+        res.status = ModHealthStatus::Active;
         res.registeredActions = actions;
-        res.detail = hookedNow
-                         ? "Native Peer Envelope Lanes active (LICE + LaneName + NativeMenu)"
-                         : (g_hooksUnavailable.load(std::memory_order_acquire)
-                                ? ("Degraded: " + g_abi.statusDetail)
-                                : "Waiting for reaper_midi.dll lazy hook");
+        res.detail = "Shared MIDI lanes";
         return res;
     }
 
     void OnStateChanged(const StateSnapshot& state) override {
+        bool previous = g_modEnabled;
         g_modEnabled = IsEnabledInState(state);
+        if (previous != g_modEnabled)
+            for (auto& rec : g_editors) if (rec.frameSubclassed) NativeEditorLayout::Restore(rec.editorHwnd);
         InvalidateAllKnownEditors();
     }
 
     void Shutdown(bool isProcessTerminating) override {
+        PhraseContext::expression = nullptr;
         if (timerToken_) {
             ReaperBridge::RemoveTimerCallback(timerToken_);
             timerToken_ = 0;
-        }
-        if (harmonyTimelineToken_) {
-            EventBus::Unsubscribe(harmonyTimelineToken_);
-            harmonyTimelineToken_ = 0;
-        }
-        if (harmonyChordToken_) {
-            EventBus::Unsubscribe(harmonyChordToken_);
-            harmonyChordToken_ = 0;
         }
         if (projectStateToken_) {
             EventBus::Unsubscribe(projectStateToken_);
@@ -4021,22 +3484,18 @@ public:
         }
         for (auto& rec : g_editors) {
             if (rec.subclassed && rec.midiViewHwnd && IsWindow(rec.midiViewHwnd)) {
-                RemoveWindowSubclass(rec.midiViewHwnd, MidiViewEnvelopeSubclassProc, kMidiViewSubclassId);
+                DetachInput(rec.midiViewHwnd, OnLaneInput);
             }
             if (rec.toolbarSubclassed && rec.topToolbarHwnd && IsWindow(rec.topToolbarHwnd)) {
                 RemoveWindowSubclass(rec.topToolbarHwnd, MidiToolbarCenterSubclassProc, kToolbarSubclassId);
             }
             if (rec.frameSubclassed && rec.editorHwnd && IsWindow(rec.editorHwnd)) {
                 RemoveWindowSubclass(rec.editorHwnd, MidiEditorFrameSubclassProc, kEditorFrameSubclassId);
+                NativeEditorLayout::Detach(rec.editorHwnd, NativeEditorLayout::Slot::Toolbar);
             }
             rec = {};
         }
         g_drag = {};
-        if (g_probeThread.joinable()) {
-            g_probeThread.join();
-        }
-        HookRegistry::DisableModHooks(Id(), !isProcessTerminating, 400);
-        g_hooksInstalled.store(false, std::memory_order_release);
         if (!isProcessTerminating) {
             ReleaseBadgeFont();
         }
@@ -4047,8 +3506,6 @@ public:
 
 private:
     uint64_t timerToken_ = 0;
-    EventBus::Token harmonyTimelineToken_ = 0;
-    EventBus::Token harmonyChordToken_ = 0;
     EventBus::Token projectStateToken_ = 0;
 };
 

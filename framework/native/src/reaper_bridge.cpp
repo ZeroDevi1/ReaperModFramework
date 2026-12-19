@@ -24,6 +24,7 @@ void* (*g_getReaperFunc)(const char*) = nullptr;
 
 std::mutex g_bridgeMutex;
 std::vector<ActionEntry> g_actions;
+std::map<std::string, std::vector<std::string>> g_contextGroups;
 std::vector<std::pair<uint64_t, std::function<void()>>> g_timers;
 std::deque<std::function<void()>> g_uiTasks;
 std::atomic<uint64_t> g_nextTimerToken{1};
@@ -131,7 +132,30 @@ void RebuildRmfSubMenu(HMENU subMenu) {
 
 void OnHookCustomMenu(const char* menustr, HMENU hMenu, int flag) {
     if (!menustr || !hMenu) return;
-    if (std::strcmp(menustr, "Main extensions") != 0) return;
+    if (std::strcmp(menustr, "Main extensions") != 0) {
+        auto found = g_contextGroups.find(menustr);
+        if (found == g_contextGroups.end()) return;
+        const int section = std::strncmp(menustr, "MIDI ", 5) == 0 ? 32060 : 0;
+        for (const auto& group : found->second) {
+            if (flag == 1) {
+                for (const auto& entry : g_actions) {
+                    if (entry.sectionId != section || entry.menuGroup != group || !entry.toggleState) continue;
+                    CheckMenuItem(hMenu, entry.commandId, MF_BYCOMMAND |
+                                  (entry.toggleState() == 1 ? MF_CHECKED : MF_UNCHECKED));
+                }
+                continue;
+            }
+            HMENU sub = CreatePopupMenu();
+            if (!sub) continue;
+            for (const auto& entry : g_actions) {
+                if (entry.sectionId != section || entry.menuGroup != group || entry.menuLabel.empty()) continue;
+                AppendMenuW(sub, MF_STRING, entry.commandId, ReaperBridge::Utf8ToWide(entry.menuLabel).c_str());
+            }
+            if (!GetMenuItemCount(sub) || !AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub),
+                                                      ReaperBridge::Utf8ToWide(group).c_str())) DestroyMenu(sub);
+        }
+        return;
+    }
 
     if (flag == 0) {
         // 初次构造 Extensions 菜单
@@ -241,6 +265,7 @@ void ReaperBridge::Shutdown() {
     g_timers.clear();
     g_uiTasks.clear();
     g_actions.clear();
+    g_contextGroups.clear();
     g_rmfSubMenu = nullptr;
     g_getReaperFunc = nullptr;
 }
@@ -253,6 +278,10 @@ std::wstring ReaperBridge::PluginDir() { return g_pluginDir; }
 std::string ReaperBridge::ReaperVersion() { return g_reaperVersion; }
 void* ReaperBridge::GetReaperFunc(const char* name) noexcept {
     return (g_getReaperFunc && name) ? g_getReaperFunc(name) : nullptr;
+}
+
+void ReaperBridge::AddContextGroup(const std::string& menu, const std::string& group) {
+    g_contextGroups[menu].push_back(group);
 }
 
 int ReaperBridge::RegisterAction(

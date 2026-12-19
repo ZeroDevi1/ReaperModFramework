@@ -1,0 +1,13 @@
+{
+  "id": "smart-editing",
+  "name": "智能编辑",
+  "version": "1.0.0",
+  "priority": 30,
+  "enabled": true,
+  "description": "切换或恢复原生鼠标修饰键。",
+  "native": {
+    "sources": [
+      "native/smart_editing_mod.cpp"
+    ]
+  }
+}

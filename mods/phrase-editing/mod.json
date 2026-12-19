@@ -1,0 +1,13 @@
+{
+  "id": "phrase-editing",
+  "name": "MIDI 乐句",
+  "version": "1.0.0",
+  "priority": 31,
+  "enabled": true,
+  "description": "联动 MIDI Item、原生控制事件和已关联的轨道包络。",
+  "native": {
+    "sources": [
+      "native/phrase_editing_mod.cpp"
+    ]
+  }
+}

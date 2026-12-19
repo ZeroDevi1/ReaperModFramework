@@ -64,6 +64,7 @@ public:
     static void* GetReaperFunc(const char* name) noexcept;
 
     // 注册自定义 Action（自动支持 Main / MIDI Editor 分区、快捷键绑定与菜单项）
+    static void AddContextGroup(const std::string& menu, const std::string& group);
     static int RegisterAction(
         const std::string& idStr,
         const std::string& description,

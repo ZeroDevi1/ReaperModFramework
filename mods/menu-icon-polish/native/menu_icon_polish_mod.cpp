@@ -42,15 +42,51 @@ bool IsIconLikeCodeUnit(wchar_t ch) noexcept {
     }
 }
 
-bool HasLeadingIcon(const std::wstring& text) noexcept {
-    if (text.empty()) return false;
-    if (!IsIconLikeCodeUnit(text[0])) return false;
-    const size_t limit = (text.size() < 8) ? text.size() : 8;
-    for (size_t i = 1; i < limit; ++i) {
-        if (text[i] == L' ') return true;
+// 图标仍由系统菜单绘制。按当前菜单字体比较字宽，不能用 UTF-16 长度推断占位。
+class MenuMetrics {
+    HDC dc_ = nullptr;
+    HFONT font_ = nullptr;
+    HGDIOBJ original_ = nullptr;
+    int cell_ = 0;
+
+    int Width(std::wstring_view glyph) const noexcept {
+        RECT rc{};
+        if (!dc_ || !DrawTextW(dc_, glyph.data(), static_cast<int>(glyph.size()), &rc,
+                               DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX)) return 0;
+        return rc.right - rc.left;
     }
-    return false;
-}
+
+public:
+    explicit MenuMetrics(HWND owner) {
+        NONCLIENTMETRICSW metrics{};
+        metrics.cbSize = sizeof(metrics);
+        using GetMetrics = BOOL(WINAPI*)(UINT, UINT, PVOID, UINT, UINT);
+        static auto getMetrics = reinterpret_cast<GetMetrics>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "SystemParametersInfoForDpi"));
+        const auto dpi = static_cast<UINT>(NativeUi::GetDpiScale(owner) * 96);
+        if (!(getMetrics && getMetrics(SPI_GETNONCLIENTMETRICS, metrics.cbSize, &metrics, 0, dpi)) &&
+            !SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, metrics.cbSize, &metrics, 0)) return;
+        font_ = CreateFontIndirectW(&metrics.lfMenuFont);
+        if (!font_) return;
+        dc_ = CreateCompatibleDC(nullptr);
+        if (!dc_) return;
+        original_ = SelectObject(dc_, font_);
+        if (original_) cell_ = Width(L"🎵");
+    }
+    MenuMetrics(const MenuMetrics&) = delete;
+    MenuMetrics& operator=(const MenuMetrics&) = delete;
+    ~MenuMetrics() {
+        if (original_) SelectObject(dc_, original_);
+        if (dc_) DeleteDC(dc_);
+        if (font_) DeleteObject(font_);
+    }
+
+    bool Fits(std::wstring_view glyph) const noexcept {
+        if (glyph.empty() || glyph.front() == L'▪' || glyph.front() == L'▶' ||
+            glyph.front() == L'↕' || glyph.front() == L'↔' || glyph.starts_with(L"🔹")) return false;
+        return !cell_ || Width(glyph) == cell_;
+    }
+};
 
 bool ShouldSkipItem(const std::wstring& raw) noexcept {
     if (raw.size() <= 1) return true;
@@ -106,6 +142,10 @@ const wchar_t* PickSemanticIcon(const std::wstring& raw, bool isSubmenu) noexcep
     const std::wstring s = ToLowerWithoutShortcut(raw);
     auto has = [&](const wchar_t* kw) -> bool { return s.find(kw) != std::wstring::npos; };
 
+    if (s == L"声部" || s == L"voice") return L"🎶";
+    if (s == L"八度" || s == L"octave") return L"🎹";
+    if (s == L"连音" || s == L"tuplet") return L"🎵";
+
     // Well-known REAPER extensions & brand entries
     if (has(L"reapack") || has(L"package") || has(L"repositor")) return L"\U0001F4E6"; // 📦
     if (has(L"reakeys") || has(L"chord") || has(L"scale") || has(L"midi")) return L"\U0001F3B9"; // 🎹
@@ -150,18 +190,19 @@ const wchar_t* PickSemanticIcon(const std::wstring& raw, bool isSubmenu) noexcep
     return isSubmenu ? L"\U0001F9F0" : L"\U0001F9E9"; // 🧰 / 🧩
 }
 
-void PolishPopupMenuIcons(HMENU hMenu) {
+void PolishPopupMenuIcons(HWND owner, HMENU hMenu) {
     if (!hMenu || !g_enabled.load(std::memory_order_acquire)) return;
     const int count = GetMenuItemCount(hMenu);
-    if (count <= 0 || count > 512) return;
+    if (count <= 0) return;
+    const MenuMetrics metrics(owner);
 
     for (int i = 0; i < count; ++i) {
         MENUITEMINFOW mii{};
         mii.cbSize = sizeof(mii);
-        mii.fMask = MIIM_FTYPE | MIIM_STRING | MIIM_SUBMENU;
+        mii.fMask = MIIM_FTYPE | MIIM_STRING | MIIM_SUBMENU | MIIM_BITMAP;
         mii.dwTypeData = nullptr;
         if (!GetMenuItemInfoW(hMenu, static_cast<UINT>(i), TRUE, &mii)) continue;
-        if ((mii.fType & (MFT_SEPARATOR | MFT_OWNERDRAW | MFT_BITMAP)) != 0) continue;
+        if (mii.hbmpItem || (mii.fType & (MFT_SEPARATOR | MFT_OWNERDRAW | MFT_BITMAP)) != 0) continue;
         if (mii.cch == 0 || mii.cch > 512) continue;
 
         std::wstring text(static_cast<size_t>(mii.cch) + 1, L'\0');
@@ -169,15 +210,36 @@ void PolishPopupMenuIcons(HMENU hMenu) {
         mii.cch = static_cast<UINT>(text.size());
         if (!GetMenuItemInfoW(hMenu, static_cast<UINT>(i), TRUE, &mii)) continue;
         text.resize(mii.cch);
+        if (text.empty()) continue;
 
-        if (HasLeadingIcon(text) || ShouldSkipItem(text)) continue;
+        std::wstring_view icon;
+        size_t start = 0;
+        if (IsIconLikeCodeUnit(text.front())) {
+            const auto gap = text.find(L' ');
+            if (gap == std::wstring::npos || gap > 16) continue;
+            // 不把以符号开头的多字菜单标题误当成图标删除。
+            for (size_t j = 0; j < gap; ++j) {
+                const wchar_t ch = text[j];
+                if (!IsIconLikeCodeUnit(ch) && !(ch >= 0xDC00 && ch <= 0xDFFF) &&
+                    ch != 0xFE0F && ch != 0xFE0E && ch != 0x200D) break;
+                if (j + 1 == gap) icon = std::wstring_view(text).substr(0, gap);
+            }
+            if (icon.empty()) continue;
+            start = text.find_first_not_of(L' ', gap);
+            if (start == std::wstring::npos || text[start] == L'\t') continue;
+        } else if (ShouldSkipItem(text)) {
+            continue;
+        }
 
-        const wchar_t* icon = PickSemanticIcon(text, mii.hSubMenu != nullptr);
-        std::wstring updated;
-        updated.reserve(text.size() + 6);
-        updated.append(icon);
+        if (!metrics.Fits(icon)) {
+            icon = PickSemanticIcon(text.substr(start), mii.hSubMenu != nullptr);
+            if (!metrics.Fits(icon)) icon = L"📋";
+            if (!metrics.Fits(icon)) icon = L"🎵";
+        }
+        std::wstring updated(icon);
         updated.append(L"  ");
-        updated.append(text);
+        updated.append(text, start);
+        if (updated == text) continue;
 
         MENUITEMINFOW setMii{};
         setMii.cbSize = sizeof(setMii);
@@ -210,7 +272,7 @@ LRESULT CALLBACK MenuIconSubclassProc(
     if (msg == WM_INITMENUPOPUP && HIWORD(lParam) == 0) {
         LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
         if (g_enabled.load(std::memory_order_acquire)) {
-            PolishPopupMenuIcons(reinterpret_cast<HMENU>(wParam));
+            PolishPopupMenuIcons(hwnd, reinterpret_cast<HMENU>(wParam));
         }
         return res;
     }
@@ -293,7 +355,7 @@ public:
     }
 
     void OnStateChanged(const StateSnapshot& state) override {
-        g_enabled.store(state.GetBool("mod_menu_icon_polish_enabled", true), std::memory_order_release);
+        g_enabled.store(IsEnabledInState(state), std::memory_order_release);
     }
 
     void Shutdown(bool /*isProcessTerminating*/) override {

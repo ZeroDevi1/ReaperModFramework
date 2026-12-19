@@ -1,3 +1,4 @@
+#include "rmf/native_midi_lane_registry.h"
 #include "rmf/mod_api.h"
 
 #include <atomic>
@@ -18,6 +19,7 @@ void PerformGracefulShutdown(bool isProcessTerminating) {
     rmf::Diagnostics::LogFormat("[RMF] Shutting down (processTerminating=%d)", isProcessTerminating ? 1 : 0);
     rmf::SettingsUi::CloseDialog();
     rmf::SettingsUi::ClearSections();
+    rmf::NativeMidiLaneRegistry::Shutdown(isProcessTerminating);
     rmf::ModManager::ShutdownAll(isProcessTerminating);
     rmf::ContextServices::Shutdown();
     rmf::Win32DialogObserver::Stop();

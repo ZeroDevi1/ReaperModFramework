@@ -1,0 +1,13 @@
+{
+  "id": "arranger-track",
+  "name": "编曲轨",
+  "version": "1.0.0",
+  "priority": 35,
+  "enabled": true,
+  "description": "以原生 Region 为乐段，支持循环试听、复制与顺序调整。",
+  "native": {
+    "sources": [
+      "native/arranger_track_mod.cpp"
+    ]
+  }
+}

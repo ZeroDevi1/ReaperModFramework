@@ -6,6 +6,7 @@ REAPER Chinese-Simplified (Emoji Menu) LangPack.
 """
 from __future__ import annotations
 
+import argparse
 import datetime
 import pathlib
 import re
@@ -20,23 +21,29 @@ LANGPACK_PATH = pathlib.Path(
 BACKUP_ROOT = pathlib.Path(r"C:\Users\demon\AppData\Roaming\REAPER\rmf-backups")
 
 # Unprofessional / literal-pun upstream emojis and tiny Win11 monochrome symbols to replace
+# These prefixes do not occupy one regular emoji cell in Win32 menu text.
+UNEVEN_GLYPHS = {"▪", "▪️", "🔹", "▶", "▶️", "↕", "↕️", "↔", "↔️", "🏳‍🌈", "🏳️‍🌈"}
 BAD_GLYPHS: set[str] = {
-    "🔹", "🚦", "👻", "🛴", "🛹", "🗞️", "⛰️", "🏔️", "👏", "🐏", "🍢",
+    *UNEVEN_GLYPHS,
+    "🚦", "👻", "🛴", "🛹", "🗞️", "⛰️", "🏔️", "👏", "🐏", "🍢",
     "🔫", "🦴", "🥩", "🥠", "🐘", "🍂", "🌳", "🎋", "🎢", "🎱", "🐾",
     "💨", "📿", "🩺", "🪄", "🪜", "⛷️", "🌌", "🌪️", "🤌", "🤏", "😀",
     "🙃", "🥳", "🚃", "🚨", "🧺", "💣", "🕳️", "🚧", "🚸", "🎏", "🪃",
-    "🥏", "💧", "🪓", "⚔️", "🫙", "🧑‍🤝‍🧑", "🏳️‍🌈", "👀", "👆", "👉", "👈",
+    "🥏", "💧", "🪓", "⚔️", "🫙", "🧑‍🤝‍🧑", "👀", "👆", "👉", "👈",
     "👌", "🙋", "🫱", "🫲", "🗣️", "🧠", "👣", "☸️", "♒", "♐", "🈁",
     "🛫", "✈️", "🛍️", "💓", "📻", "📼", "☘️", "⚛️", "🏗️", "🪝", "🪡",
     "🤖", "🔦", "🔜", "🔝", "🔙", "🧼", "🪞", "👁️‍🗨️", "🎤",
-    # Tiny variation-selector arrows/play triangle in Windows 11 Segoe UI Symbol
-    "↕️", "↔️", "↕", "↔", "▶️", "▶",
     # Literal puns / awkward monochrome silhouettes in Windows 11 menus
     "🛤️", "🕰️", "⛓️",
 }
 
 # Exact normalized-label overrides (checked before existing_map and regex rules)
 EXACT_ICON_OVERRIDES: dict[str, str] = {
+    "声部": "🎶",
+    "八度": "🎹",
+    "连音": "🎵",
+    "频谱图": "📊",
+    "显示频谱": "📊",
     "锁定轨道高度": "🔒",
     "锁定轨道控制": "🔒",
     "锁定轨道对象": "🔒",
@@ -224,7 +231,7 @@ COMPILED_RULES = [(re.compile(pat, re.IGNORECASE), glyph) for pat, glyph in SEMA
 
 # Section fallbacks — ALL clean monochrome-friendly glyphs (ZERO 🔹!)
 SECTION_FALLBACKS: dict[str, str] = {
-    "[common]": "▪️",
+    "[common]": "📋",
     "[fx]": "🔌",
     "[fxadd]": "🔌",
     "[fxmenu]": "🔌",
@@ -259,7 +266,7 @@ SECTION_FALLBACKS: dict[str, str] = {
     "[video]": "🎞️",
     "[projbay]": "📦",
     "[regmgr]": "🚩",
-    "[misc]": "▪️",
+    "[misc]": "📋",
 }
 
 # Exact translations for key untranslated UI/menu strings (including user screenshots!)
@@ -517,7 +524,9 @@ def pick_icon(section: str, label: str, existing_map: dict[str, str]) -> str:
     for rx, glyph in COMPILED_RULES:
         if rx.search(match_target):
             return glyph
-    return SECTION_FALLBACKS.get(section, "▪️")
+    if section.lower().startswith("[midi_menu_"):
+        return "🎼"
+    return SECTION_FALLBACKS.get(section, "📋")
 
 
 def translate_midi_action(en: str) -> str:
@@ -601,12 +610,35 @@ def should_skip_menu_icon(label: str) -> bool:
     return False
 
 
+def align_prefixes(lines: list[str], existing_map: dict[str, str]) -> list[str]:
+    """Only change icon prefixes. Preserve every label, shortcut and line ending."""
+    section = ""
+    output = []
+    for line in lines:
+        section = extract_section_name(line) or section
+        match = re.match(r"^([0-9A-Fa-f]{16}=)([^\s]{1,8})( +)", line)
+        if match:
+            key, icon, gap = match.groups()
+            label = line[match.end():]
+            if icon in UNEVEN_GLYPHS:
+                icon = pick_icon(section, label, existing_map)
+                line = key + icon + "  " + label
+            elif len(gap) != 2 and re.fullmatch(r"[\U0001F000-\U0001FAFF\u2300-\u27BF]\ufe0f?", icon):
+                if is_menu_section(section) or section == "[common]":
+                    line = key + icon + "  " + label
+        output.append(line)
+    return output
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--align-only", action="store_true", help="只修正图标前缀，保留菜单翻译和快捷键")
+    args = parser.parse_args()
     if not LANGPACK_PATH.exists():
         print(f"ERROR: LangPack not found: {LANGPACK_PATH}", file=sys.stderr)
         return 1
 
-    raw = LANGPACK_PATH.read_text(encoding="utf-8")
+    raw = LANGPACK_PATH.read_bytes().decode("utf-8")
     lines = raw.splitlines(keepends=True)
 
     # 1. Collect existing clean icons (excluding 🔹) AND [common] active values
@@ -631,12 +663,25 @@ def main() -> int:
             if norm and norm not in existing_map and glyph not in BAD_GLYPHS:
                 existing_map[norm] = glyph
 
+    aligned = align_prefixes(lines, existing_map)
+    if args.align_only and aligned == lines:
+        print("No icon changes")
+        return 0
+
     # 2. Timestamped backup
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     backup_dir = BACKUP_ROOT / f"langpack-icons-{ts}"
     backup_dir.mkdir(parents=True, exist_ok=True)
     backup_file = backup_dir / LANGPACK_PATH.name
     shutil.copy2(LANGPACK_PATH, backup_file)
+
+    if args.align_only:
+        temp = backup_dir / "aligned.tmp"
+        temp.write_bytes("".join(aligned).encode("utf-8"))
+        temp.replace(LANGPACK_PATH)
+        print(f"Backup saved: {backup_file}")
+        print(f"Updated prefixes: {sum(a != b for a, b in zip(lines, aligned))}")
+        return 0
 
     # 3. Process every line
     section = ""
@@ -774,7 +819,7 @@ def main() -> int:
 
         out_lines.append(line)
 
-    LANGPACK_PATH.write_text("".join(out_lines), encoding="utf-8")
+    LANGPACK_PATH.write_bytes("".join(align_prefixes(out_lines, existing_map)).encode("utf-8"))
 
     # 4. Verify
     verify_lines = LANGPACK_PATH.read_text(encoding="utf-8").splitlines()

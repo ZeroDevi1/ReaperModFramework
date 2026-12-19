@@ -217,7 +217,20 @@ void PopulateControls(HWND hwnd) {
 
     EnsureFontsAndBrushes(dpi);
 
-    const int clientW = sc(440);
+    std::vector<SettingsSection> copy;
+    {
+        std::lock_guard<std::mutex> lock(g_uiMutex);
+        copy = g_sections;
+    }
+
+    MONITORINFO monitor{sizeof(MONITORINFO)};
+    GetMonitorInfoW(MonitorFromWindow(ReaperBridge::MainHwnd(), MONITOR_DEFAULTTONEAREST), &monitor);
+    const int available = monitor.rcWork.bottom - monitor.rcWork.top;
+    const bool twoColumns = sc(160 + int(copy.size()) * 32) > available &&
+                            monitor.rcWork.right - monitor.rcWork.left >= sc(890);
+    const int rows = (int(copy.size()) + int(twoColumns)) / (twoColumns ? 2 : 1);
+    const int colW = sc(440);
+    const int clientW = twoColumns ? 2 * colW : colW;
     const int pad = sc(16);
     int y = sc(14);
 
@@ -241,38 +254,34 @@ void PopulateControls(HWND hwnd) {
     g_dividerY = y;
     y += sc(12);
 
-    std::vector<SettingsSection> copy;
-    {
-        std::lock_guard<std::mutex> lock(g_uiMutex);
-        copy = g_sections;
-    }
-
     const int btnW = sc(96);
     const int statusW = sc(56);
     const int rowH = sc(32);
+    const int top = y;
 
     for (size_t i = 0; i < copy.size(); ++i) {
         const auto& sec = copy[i];
         std::wstring chkText = ReaperBridge::Utf8ToWide(sec.title);
-        const int chkW = clientW - pad * 2 - btnW - statusW - sc(16);
+        const int left = int(i) / rows * colW;
+        y = top + int(i) % rows * rowH;
+        const int chkW = colW - pad * 2 - btnW - statusW - sc(16);
         HWND chk = mk(L"BUTTON", chkText.c_str(), BS_AUTOCHECKBOX | WS_TABSTOP,
-                      pad, y + sc(3), chkW, sc(22), kCtrlModCheckBase + static_cast<int>(i), false);
+                      left + pad, y + sc(3), chkW, sc(22), kCtrlModCheckBase + static_cast<int>(i), false);
         SendMessageW(chk, BM_SETCHECK,
                      StateStore::GetBool(ModEnabledKey(sec.modId), true) ? BST_CHECKED : BST_UNCHECKED, 0);
 
         const std::wstring stText = CompactStatusLabel(sec.modId);
         mk(L"STATIC", stText.c_str(), SS_RIGHT | SS_CENTERIMAGE,
-           pad + chkW + sc(6), y + sc(3), statusW, sc(22), 0, false);
+           left + pad + chkW + sc(6), y + sc(3), statusW, sc(22), 0, false);
 
         if (sec.onQuickAction && !sec.quickActionLabel.empty()) {
             std::wstring btnText = ReaperBridge::Utf8ToWide(sec.quickActionLabel);
             mk(L"BUTTON", btnText.c_str(), BS_PUSHBUTTON | WS_TABSTOP,
-               clientW - pad - btnW, y, btnW, sc(26), kCtrlModActionBase + static_cast<int>(i), false);
+               left + colW - pad - btnW, y, btnW, sc(26), kCtrlModActionBase + static_cast<int>(i), false);
         }
-        y += rowH;
     }
 
-    y += sc(6);
+    y = top + rows * rowH + sc(6);
     g_footerDividerY = y;
     y += sc(12);
 

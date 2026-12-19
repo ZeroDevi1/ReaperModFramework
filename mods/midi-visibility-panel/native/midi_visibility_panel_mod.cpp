@@ -1,3 +1,4 @@
+#include "rmf/native_editor_layout.h"
 #include "rmf/mod_api.h"
 
 #include <algorithm>
@@ -218,15 +219,6 @@ void ApplyNativeTrackListLeft(HWND ed) {
     g_st.inRelayout = false;
 }
 
-void TriggerEditorRelayout(HWND ed) {
-    if (!ed || !IsWindow(ed)) return;
-    RECT rc{};
-    GetClientRect(ed, &rc);
-    const WPARAM wp = IsZoomed(ed) ? SIZE_MAXIMIZED : SIZE_RESTORED;
-    SendMessageW(ed, WM_SIZE, wp, MAKELPARAM(rc.right - rc.left, rc.bottom - rc.top));
-    InvalidateRect(ed, nullptr, TRUE);
-}
-
 bool IsOnLeftSplitter(int x, int y) noexcept {
     if (!g_st.currentlyDockedLeft || g_st.cachedStripW <= 0) return false;
     return y >= g_st.cachedTopY && std::abs(x - g_st.cachedStripW) <= kSplitterHitHalfPx;
@@ -242,12 +234,6 @@ LRESULT CALLBACK EditorSubclassProc(
             g_st.forwardingSplitDrag = false;
         }
         return DefSubclassProc(hwnd, msg, wParam, lParam);
-    }
-
-    if (msg == WM_SIZE) {
-        const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
-        ApplyNativeTrackListLeft(hwnd);
-        return res;
     }
 
     // 镜像转发左侧分隔条拖拽给 REAPER 原生分隔条（x_orig = edW - x_new），自动复用原生 trackselwnd_w 持久化
@@ -279,11 +265,11 @@ LRESULT CALLBACK EditorSubclassProc(
             const int y = GET_Y_LPARAM(lParam);
             const int mx = std::clamp(g_st.cachedEdW - x, 1, g_st.cachedEdW - 1);
             const LRESULT res = DefSubclassProc(hwnd, msg, wParam, MAKELPARAM(mx, y));
-            ApplyNativeTrackListLeft(hwnd);
+            NativeEditorLayout::Apply(hwnd);
             return res;
         } else if (msg == WM_CAPTURECHANGED && g_st.forwardingSplitDrag) {
             g_st.forwardingSplitDrag = false;
-            ApplyNativeTrackListLeft(hwnd);
+            NativeEditorLayout::Apply(hwnd);
         }
     }
 
@@ -297,7 +283,7 @@ void DetachEditor() {
     g_st.forwardingSplitDrag = false;
     if (oldEd && IsWindow(oldEd)) {
         RemoveWindowSubclass(oldEd, EditorSubclassProc, kEditorSubclassId);
-        TriggerEditorRelayout(oldEd);
+        NativeEditorLayout::Detach(oldEd, NativeEditorLayout::Slot::TrackList);
     }
 }
 
@@ -306,7 +292,8 @@ void AttachToEditor(HWND ed) {
     DetachEditor();
     g_st.editorHwnd = ed;
     SetWindowSubclass(ed, EditorSubclassProc, kEditorSubclassId, 0);
-    TriggerEditorRelayout(ed);
+    NativeEditorLayout::Attach(ed, NativeEditorLayout::Slot::TrackList, ApplyNativeTrackListLeft);
+    NativeEditorLayout::Restore(ed);
 }
 
 void ShowMidiGridMenu() {
@@ -391,7 +378,7 @@ public:
                     g_st.dockLeft = !g_st.dockLeft;
                     StateStore::SetBool("mvp_dock_left", g_st.dockLeft, true);
                     if (g_st.editorHwnd && IsWindow(g_st.editorHwnd)) {
-                        TriggerEditorRelayout(g_st.editorHwnd);
+                        NativeEditorLayout::Restore(g_st.editorHwnd);
                     }
                 },
                 "轨道列表停靠左侧",
@@ -418,7 +405,7 @@ public:
             if (!next) {
                 DetachEditor();
             } else if (g_st.editorHwnd && IsWindow(g_st.editorHwnd)) {
-                TriggerEditorRelayout(g_st.editorHwnd);
+                NativeEditorLayout::Restore(g_st.editorHwnd);
             } else {
                 OnTimerTick();
             }
