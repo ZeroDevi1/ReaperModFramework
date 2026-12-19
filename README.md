@@ -120,6 +120,14 @@ REAPER 的音符主体没有独立的上下半区修饰键，因此力度使用 
 
 使用仓库工具指定的简体中文 Emoji 语言包时，可运行 `python .\tools\complete_emoji_menu_icons.py --align-only`。工具先将原文件备份到资源目录的 `rmf-backups`，再替换窄占位符并统一间距。重新加载语言包后生效。RMF 自建菜单在弹出前逐级校正图标，包含不发送窗口通知的包络工具菜单。动态菜单沿用 Win32 原生文字、勾选状态、快捷键和子菜单箭头，跳过自绘项与自带位图的菜单项。
 
+### 钢琴卷帘快速输入和弦
+
+运行 `python .\tools\configure_quick_chord_input.py` 可为 REAPER 配置混合分层和弦输入（写入前自动备份 `reaper-kb.ini` 与 `reaper-mouse.ini` 至 `rmf-backups`，重启 REAPER 后生效）：
+
+- **高频 7 槽双击正交矩阵**（`MIDI piano roll -> double click`，保留默认单音插入，不占用 `Win` 键）：`Shift` 大三（Maj）、`Ctrl` 小三（m）、`Alt` 属七（7）、`Shift+Alt` 大七（Maj7）、`Ctrl+Alt` 小七（m7）、`Shift+Ctrl` 挂四（sus4）、`Shift+Ctrl+Alt` 挂二（sus2）；同修饰键 `left click` 同步设为 `Deselect all notes and move edit cursor`，防止光标不跟随或重叠单音。
+- **键盘步进连打**（MIDI Editor 分区 `Alt+1`–`Alt+8`）：依次触发 `Maj / m / Maj7 / m7 / 7 / sus4 / sus2 / dim7` 并按网格右移光标，与 `1–8` 包络工具和 `Ctrl+1..0` 网格快捷键零冲突。
+- **低频色彩和弦与声部编排**：通过内置 **和弦轨道** 工作台及转位 / Drop-2 / 低音倍八度命令完成。
+
 ## 设置、排错与兼容性
 
 | 现象 | 检查位置 |
