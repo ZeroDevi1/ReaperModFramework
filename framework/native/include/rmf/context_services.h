@@ -48,6 +48,14 @@ struct ProjectSnapshot {
     int timeSigDen = 4;
     int trackCount = 0;
     std::string projectName;
+    // 统一活动轨道上下文（集中 30Hz 采集，供检查器/效果链/波形概览等跨 Mod 共享）
+    MediaTrack* activeTrack = nullptr;
+    std::string activeTrackGuid;
+    std::string activeTrackName;
+    int activeTrackColorNative = 0;
+    int activeTrackFxCount = 0;
+    int selectedTrackCount = 0;
+    uint64_t selectionVersion = 0;
     uint64_t version = 0;
     uint64_t markersVersion = 0;
 };
@@ -218,7 +226,33 @@ public:
 };
 
 // ============================================================================
-// 共享服务 6：Native UI（跨 Mod 复用的 Win32/DWM 暗色主题、DPI 与图标工具）
+// 共享服务 6：MIDI Device Context（跨 Mod 共享实时 MIDI 硬件在线状态与热插拔版本）
+// ============================================================================
+struct MidiDeviceSnapshot {
+    int onlineInputs = 0;
+    int enabledInputs = 0;
+    int onlineOutputs = 0;
+    int enabledOutputs = 0;
+    std::string lastEventSummary;
+    std::string lastStatusReason;
+    uint64_t version = 0;
+};
+
+class MidiDeviceContext {
+public:
+    static MidiDeviceSnapshot Snapshot();
+    static void Update(int onlineIn,
+                       int enabledIn,
+                       int onlineOut,
+                       int enabledOut,
+                       const std::string& lastEvent,
+                       const std::string& reason,
+                       bool publishEvent = false);
+    static void Clear();
+};
+
+// ============================================================================
+// 共享服务 7：Native UI（跨 Mod 复用的 Win32/DWM 暗色主题、DPI 与图标工具）
 // ============================================================================
 class NativeUi {
 public:

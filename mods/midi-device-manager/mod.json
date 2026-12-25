@@ -1,0 +1,13 @@
+{
+  "id": "midi-device-manager",
+  "displayName": "MIDI 设备管理与热插拔 (MIDI Device Manager)",
+  "version": "1.0.0",
+  "priority": 38,
+  "enabled": true,
+  "description": "监听 Windows USB/MIDI 设备插拔事件自动安全重载 MIDI 端口（支持播放/录音时延后防爆音），提供 Cubase 风格高 DPI 集中式输入/输出管理面板、实时 MIDI 活动脉冲灯、离线记忆与快速测试。",
+  "native": {
+    "sources": [
+      "native/midi_device_manager_mod.cpp"
+    ]
+  }
+}

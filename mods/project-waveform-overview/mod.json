@@ -1,0 +1,13 @@
+{
+  "id": "project-waveform-overview",
+  "displayName": "工程总波形概览 (Waveform Overview)",
+  "version": "1.0.0",
+  "priority": 36,
+  "enabled": true,
+  "description": "在顶部原生停靠栏高性能渲染全工程混合/轨色分层整体波形，基于 .reapeaks 分帧增量采样与离屏双层缓存，支持直接拖拽视野框缩放平移与实时播放头跟踪。",
+  "native": {
+    "sources": [
+      "native/project_waveform_overview_mod.cpp"
+    ]
+  }
+}

@@ -46,6 +46,9 @@ std::mutex g_artMutex;
 std::unordered_map<std::string, std::vector<TimedArticulation>> g_trackArticulations;
 std::atomic<uint64_t> g_artVersion{0};
 
+std::mutex g_midiDevMutex;
+MidiDeviceSnapshot g_midiDev;
+
 std::mutex g_midiMutex;
 MidiEditorSnapshot g_midi;
 std::vector<MediaItem_Take*> g_visibleTakes;
@@ -248,11 +251,44 @@ void RefreshProjectSnapshot() {
 
     const int trkCnt = CountTracks ? CountTracks(proj) : 0;
 
+    // 集中采集当前活动轨道上下文（优先主选中轨 -> 最后触碰轨 -> 第一轨 -> Master）
+    const int selTrkCnt = CountSelectedTracks ? CountSelectedTracks(proj) : 0;
+    MediaTrack* activeTrk = nullptr;
+    if (selTrkCnt > 0 && GetSelectedTrack) {
+        activeTrk = GetSelectedTrack(proj, 0);
+    } else if (GetLastTouchedTrack) {
+        activeTrk = GetLastTouchedTrack();
+    }
+    if (!activeTrk && trkCnt > 0 && GetTrack) {
+        activeTrk = GetTrack(proj, 0);
+    }
+    if (!activeTrk && GetMasterTrack) {
+        activeTrk = GetMasterTrack(proj);
+    }
+
+    std::string activeGuid;
+    std::string activeName;
+    int activeColor = 0;
+    int activeFxCnt = 0;
+    if (activeTrk) {
+        activeGuid = ProjectContext::TrackGuid(activeTrk);
+        if (GetTrackName) {
+            char nb[128]{};
+            GetTrackName(activeTrk, nb, sizeof(nb));
+            activeName = nb;
+        }
+        if (GetTrackColor) activeColor = GetTrackColor(activeTrk);
+        if (TrackFX_GetCount) activeFxCnt = TrackFX_GetCount(activeTrk);
+    }
+
     bool stateChanged = false;
     bool projectSwitched = false;
     bool transportChanged = false;
+    bool activeTrackChanged = false;
+    bool activeFxChanged = false;
     std::string projName;
     uint64_t newVersion = 0;
+    uint64_t newSelVersion = 0;
 
     {
         std::lock_guard<std::mutex> lock(g_projMutex);
@@ -272,6 +308,15 @@ void RefreshProjectSnapshot() {
         if (ps != g_proj.playState) {
             transportChanged = true;
         }
+        if (activeTrk != g_proj.activeTrack || activeGuid != g_proj.activeTrackGuid ||
+            selTrkCnt != g_proj.selectedTrackCount || activeName != g_proj.activeTrackName ||
+            activeColor != g_proj.activeTrackColorNative) {
+            activeTrackChanged = true;
+            ++g_proj.selectionVersion;
+        }
+        if (activeTrk == g_proj.activeTrack && activeFxCnt != g_proj.activeTrackFxCount) {
+            activeFxChanged = true;
+        }
         g_proj.project = proj;
         g_proj.stateChangeCount = scc;
         g_proj.playState = ps;
@@ -284,7 +329,14 @@ void RefreshProjectSnapshot() {
         g_proj.timeSigNum = tsNum;
         g_proj.timeSigDen = tsDen;
         g_proj.trackCount = trkCnt;
+        g_proj.activeTrack = activeTrk;
+        g_proj.activeTrackGuid = activeGuid;
+        g_proj.activeTrackName = activeName;
+        g_proj.activeTrackColorNative = activeColor;
+        g_proj.activeTrackFxCount = activeFxCnt;
+        g_proj.selectedTrackCount = selTrkCnt;
         newVersion = g_proj.version;
+        newSelVersion = g_proj.selectionVersion;
     }
 
     if (stateChanged) {
@@ -326,6 +378,21 @@ void RefreshProjectSnapshot() {
         EventBus::Publish("project.transport_changed", {
             {"play_state", std::to_string(ps)},
             {"playing", playing ? "1" : "0"},
+        });
+    }
+    if (activeTrackChanged) {
+        EventBus::Publish("project.active_track_changed", {
+            {"track_guid", activeGuid},
+            {"track_name", activeName},
+            {"selected_count", std::to_string(selTrkCnt)},
+            {"fx_count", std::to_string(activeFxCnt)},
+            {"version", std::to_string(newSelVersion)},
+        });
+    }
+    if (activeFxChanged) {
+        EventBus::Publish("project.track_fx_changed", {
+            {"track_guid", activeGuid},
+            {"fx_count", std::to_string(activeFxCnt)},
         });
     }
 }
@@ -1107,6 +1174,60 @@ uint64_t ArticulationContext::Version() noexcept {
 }
 
 // ============================================================================
+// MidiDeviceContext
+// ============================================================================
+MidiDeviceSnapshot MidiDeviceContext::Snapshot() {
+    std::lock_guard<std::mutex> lock(g_midiDevMutex);
+    return g_midiDev;
+}
+
+void MidiDeviceContext::Update(int onlineIn,
+                               int enabledIn,
+                               int onlineOut,
+                               int enabledOut,
+                               const std::string& lastEvent,
+                               const std::string& reason,
+                               bool publishEvent) {
+    uint64_t nextVer = 0;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_midiDevMutex);
+        if (onlineIn != g_midiDev.onlineInputs ||
+            enabledIn != g_midiDev.enabledInputs ||
+            onlineOut != g_midiDev.onlineOutputs ||
+            enabledOut != g_midiDev.enabledOutputs ||
+            lastEvent != g_midiDev.lastEventSummary ||
+            reason != g_midiDev.lastStatusReason) {
+            changed = true;
+            g_midiDev.onlineInputs = onlineIn;
+            g_midiDev.enabledInputs = enabledIn;
+            g_midiDev.onlineOutputs = onlineOut;
+            g_midiDev.enabledOutputs = enabledOut;
+            g_midiDev.lastEventSummary = lastEvent;
+            g_midiDev.lastStatusReason = reason;
+            nextVer = ++g_midiDev.version;
+        } else {
+            nextVer = g_midiDev.version;
+        }
+    }
+    if (publishEvent || changed) {
+        EventBus::Publish("midi.devices_changed", {
+            {"online_in", std::to_string(onlineIn)},
+            {"enabled_in", std::to_string(enabledIn)},
+            {"online_out", std::to_string(onlineOut)},
+            {"enabled_out", std::to_string(enabledOut)},
+            {"reason", reason},
+            {"version", std::to_string(nextVer)},
+        });
+    }
+}
+
+void MidiDeviceContext::Clear() {
+    std::lock_guard<std::mutex> lock(g_midiDevMutex);
+    g_midiDev = {};
+}
+
+// ============================================================================
 // NativeUi
 // ============================================================================
 void NativeUi::ApplyDarkTheme(HWND h, const wchar_t* themeName) noexcept {
@@ -1205,6 +1326,7 @@ void ContextServices::Shutdown() {
         std::lock_guard<std::mutex> lock(g_artMutex);
         g_trackArticulations.clear();
     }
+    MidiDeviceContext::Clear();
     {
         std::lock_guard<std::mutex> lock(g_midiMutex);
         g_visibleTakes.clear();
