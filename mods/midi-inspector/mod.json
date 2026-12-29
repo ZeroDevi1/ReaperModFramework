@@ -1,10 +1,10 @@
 {
   "id": "midi-inspector",
-  "displayName": "钢琴卷帘原生左侧 MIDI 检查器 (MIDI Inspector)",
-  "version": "1.1.0",
+  "displayName": "原生 MIDI 检查器与扫弦工作台 (MIDI Inspector & Strum)",
+  "version": "1.3.0",
   "priority": 29,
   "enabled": true,
-  "description": "在原生 MIDI 编辑器左侧无缝停靠可折叠/可滚动检查器，提供时值量化（网格/强度/摇摆）、和弦轨联动音阶吸附、Cubase 16 风格 MIDI 扫弦（起音/尾音强度、斜率、对齐、固定尾音、交替扫弦与力度斜率）、实时力度滑块、连奏移调及一键幽灵音符开关。",
+  "description": "嵌入钢琴卷帘右侧与原生轨道列表同槽切换的 REAPER 原生中性风 MIDI 检查器（左侧琴键零闪烁、支持原生分隔条拖拽调宽与一键弹出/收回独立可停靠窗），提供时值量化、和弦轨联动音阶吸附、Cubase 16 风格 MIDI 扫弦、实时力度、连奏移调及一键幽灵音符开关。",
   "native": {
     "sources": [
       "native/midi_strum_engine.cpp",

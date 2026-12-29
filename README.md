@@ -40,7 +40,7 @@ python .\build.py --release-zip v0.1.0
 | [smart-editing](mods/smart-editing/) | 在智能编辑菜单切换 Studio One 或 Cubase 风格的鼠标操作，恢复原分配。 |
 | [item-edge-smart-loop](mods/item-edge-smart-loop/) | 在编排视图片段右边缘区分上下半区：上半区拖拽循环，下半区拖拽延长留白，避让原生淡出角手柄。 |
 | [aux-send-workflow](mods/aux-send-workflow/) | 在原生 FX Browser `Alt+拖拽` 插件到轨道，或从轨道/通道菜单一步新建 Aux 效果轨、自动 100% Wet 并建立发送。 |
-| [channel-fx-strip](mods/channel-fx-strip/) | 底部原生停靠通道效果链、原生拆分器拓扑与 Pro Tools 风格纵向 Sends 槽（支持竖拖调电平、`Shift+单击` 静音）。 |
+| [channel-fx-strip](mods/channel-fx-strip/) | 嵌入 F3 调音台右侧的可折叠抽屉式通道效果链、原生拆分器拓扑与 Pro Tools 风格纵向 Sends 槽（不占额外 Docker 标签，在调音台双击轨道名称/空白区展开，随 F3 同步收起）。 |
 | [phrase-editing](mods/phrase-editing/) | 从 Item 菜单复制、重复、拆分、拉伸和移调 MIDI 乐句，单独复制表情。 |
 | [piano-roll-envelope](mods/piano-roll-envelope/) | 从原生 CC 下拉菜单绑定轨道或 FX 包络，支持画笔、直线、抛物线、周期曲线、擦除与 CC 转稀疏包络。 |
 | [expression-map](mods/expression-map/) | 在 Bank/Program 通道编辑演奏法，支持紧凑单行色块切段/拖移边界与泳道矩阵，兼容 `.expressionmap` 与 `.reabank`。 |
@@ -50,7 +50,7 @@ python .\build.py --release-zip v0.1.0
 | [global-tracks](mods/global-tracks/) | 在 MIDI 标尺显示和弦与标记、区域，或切换为速度、拍号与调性变化。 |
 | [track-inspector](mods/track-inspector/) | 从轨道面板或混音器菜单设置播放偏移、整轨移调，访问 FX 链、输入、发送与输出。 |
 | [arranger-track](mods/arranger-track/) | 以原生 Region 为乐段，循环试听、追加副本、交换相邻乐段或指定编曲顺序。 |
-| [midi-inspector](mods/midi-inspector/) | 在原生 MIDI 编辑器左侧停靠可折叠/可滚动检查器，提供时值量化（强度/摇摆）、和弦轨联动音阶吸附、Cubase 16 风格 MIDI 扫弦（起音/尾音强度、斜率、对齐、固定尾音、交替扫弦与力度斜率）、实时力度、连奏与移调及一键幽灵音符。 |
+| [midi-inspector](mods/midi-inspector/) | 嵌入钢琴卷帘右侧与原生轨道列表同槽切换的 REAPER 原生中性风 MIDI 检查器（左侧琴键零闪烁、原生分隔条拖拽调宽、支持一键弹出/收回独立可停靠窗），提供时值量化（强度/摇摆）、和弦轨联动音阶吸附、Cubase 16 风格 MIDI 扫弦（起音/尾音强度、斜率、对齐、固定尾音、交替扫弦与力度斜率）、实时力度、连奏移调及一键幽灵音符。 |
 | [midi-visibility-panel](mods/midi-visibility-panel/) | 将原生 MIDI Track List 停靠到左侧并与检查器协同布局，提供一键只读幽灵音符开关与网格精度菜单。 |
 | [piano-roll-default-zoom](mods/piano-roll-default-zoom/) | 首次打开空白 MIDI Item 时按 DPI 调整音符行高。 |
 | [score-sync](mods/score-sync/) | 在原生乐谱视图内显示多轨垂直总谱，支持 MuseScore 和 MusicXML 导入。 |

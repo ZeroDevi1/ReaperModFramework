@@ -1,10 +1,10 @@
 {
   "id": "channel-fx-strip",
   "displayName": "通道迷你效果链与原生拆分器工作台 (Channel FX & Splitter)",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "priority": 37,
   "enabled": true,
-  "description": "底部原生停靠轨道效果器工作台，集成 Studio One / Live 风格的横向迷你图形化插件卡片（内置 REAPER 原生与 FabFilter/Waves/VSL/UVI/Toontrack/Sonible/NI/Vovious/iZotope 语义识别及通用启发式引擎）与 REAPER 7 原生 FX Container 并行/通道/多段分频拆分器拓扑视图。",
+  "description": "嵌入 F3 调音台右侧的可折叠抽屉式通道效果链与原生拆分器工作台（不占额外 Docker 标签，随 F3 同步收起；在调音台双击轨道名称或空白区即可展开/收起，打开期间单击其他轨道自动跟随，支持左侧拖拽调宽与 Pro Tools 风格纵向 Sends 槽）。",
   "native": {
     "sources": [
       "native/fx_semantic_engine.cpp",

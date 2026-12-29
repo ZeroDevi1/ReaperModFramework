@@ -785,6 +785,9 @@ void CloseOverviewWindow() {
             DockWindowRemove(h);
         }
         DestroyWindow(h);
+        if (wasDocked && DockWindowRefresh) {
+            DockWindowRefresh();
+        }
     }
 }
 
@@ -931,6 +934,18 @@ LRESULT CALLBACK OverviewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             ShowContextMenu(hwnd, pt.x, pt.y);
             return 0;
         }
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDCANCEL) {
+                CloseOverviewWindow();
+                return 0;
+            }
+            break;
+        case WM_SYSCOMMAND:
+            if ((wParam & 0xFFF0) == SC_CLOSE) {
+                CloseOverviewWindow();
+                return 0;
+            }
+            break;
         case WM_CLOSE:
             CloseOverviewWindow();
             return 0;
@@ -1168,11 +1183,15 @@ public:
     }
 
     void OnStateChanged(const StateSnapshot& state) override {
-        g_modEnabled.store(IsEnabledInState(state), std::memory_order_release);
+        const bool next = IsEnabledInState(state);
+        const bool prev = g_modEnabled.exchange(next, std::memory_order_acq_rel);
         g_ov.mode = static_cast<WaveMode>(state.GetInt("wave_overview_mode", 0, 2, 0));
         g_ov.showMidiDensity = state.GetBool("wave_overview_midi", true);
         g_ov.showRegions = state.GetBool("wave_overview_regions", true);
         g_ov.dirtyWave = true;
+        if (prev != next && !next) {
+            CloseOverviewWindow();
+        }
     }
 
     void Shutdown(bool /*isProcessTerminating*/) override {

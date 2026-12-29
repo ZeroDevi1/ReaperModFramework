@@ -7,14 +7,15 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <commctrl.h>
 #include <cstdint>
 #include <cstdio>
-#include <dwmapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <windowsx.h>
 
 namespace rmf::mods {
 namespace {
@@ -22,7 +23,9 @@ namespace {
 using namespace rmf::fxstrip;
 
 constexpr wchar_t kWndClass[] = L"RMF_ChannelFxStripWnd";
-constexpr char kDockIdent[] = "RMF_CHANNEL_FX_STRIP";
+constexpr int kCmdToggleMixer = 40078;
+constexpr UINT_PTR kMixerDlgSubclassId = 0x524D464Du;  // 'RMFM'
+constexpr UINT_PTR kMcpDisplaySubclassId = 0x524D4654u; // 'RMFT'
 constexpr double kPi = 3.14159265358979323846;
 
 enum class ViewTab : uint8_t {
@@ -37,6 +40,7 @@ enum class HitKind : uint8_t {
     BtnAddFx,
     BtnAddSplitter,
     BtnAddSend,
+    BtnClose,
     TopChip,
     StripMute,
     StripSolo,
@@ -114,17 +118,6 @@ Gdiplus::Color PalCol(rmf::theme::ColorRgb c, uint8_t a = 255) noexcept {
     return Gdiplus::Color(a, c.r, c.g, c.b);
 }
 
-void ApplyDarkChrome(HWND hwnd) noexcept {
-    if (!hwnd) return;
-    const auto& pal = rmf::theme::CurrentPalette();
-    const BOOL dark = pal.isDark ? TRUE : FALSE;
-    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
-    COLORREF cap = pal.toolbarBg.ToColorRef();
-    COLORREF txt = pal.textPrimary.ToColorRef();
-    DwmSetWindowAttribute(hwnd, 35, &cap, sizeof(cap));
-    DwmSetWindowAttribute(hwnd, 36, &txt, sizeof(txt));
-}
-
 MediaTrack* ResolveActiveTrack() noexcept {
     // 统一消费框架共享 ProjectContext 解析活动轨道
     return ProjectContext::ResolveActiveTrack(false);
@@ -195,10 +188,36 @@ void DrawTextUtf8(Gdiplus::Graphics& g,
 
 struct StripState {
     HWND hwnd = nullptr;
-    bool docked = false;
+    // F3 调音台内嵌右侧抽屉状态（零多余 Docker 标签，随 F3 一同隐藏/显示）
+    HWND mixerDlgHwnd = nullptr;
+    HWND tracksDisplay = nullptr;
+    HWND masterDisplay = nullptr;
+    bool mixerDlgSubclassed = false;
+    bool tracksSubclassed = false;
+    bool masterSubclassed = false;
+    bool drawerOpen = false;
+    bool inRelayout = false;
+    int drawerWidthDip = 920;
+    bool pendingOpen = false;
+    MediaTrack* pendingOpenTrack = nullptr;
+    int pendingOpenTab = -1;
+
+    // 左侧分隔条拖拽与关闭按钮悬停
+    bool resizingSplitter = false;
+    int splitStartScreenX = 0;
+    int splitStartWidthPx = 0;
+    bool hoverClose = false;
+
+    // 手动双击兜底状态（仅在窗口类未带 CS_DBLCLKS 时启用）
+    ULONGLONG lastMcpClickMs = 0;
+    POINT lastMcpClickPt{0, 0};
+    HWND lastMcpClickHwnd = nullptr;
+    ULONGLONG lastMixerScanMs = 0;
+
     ViewTab tab = ViewTab::MiniChain;
 
     MediaTrack* track = nullptr;
+    MediaTrack* lastObservedSelectedTrack = nullptr;
     std::string trackName;
     uint32_t trackRgb = 0x5A88C8;
     int selectedSplitterFx = -1;
@@ -237,6 +256,12 @@ struct StripState {
 
 StripState g_st;
 std::atomic<bool> g_modEnabled{true};
+
+// 前向声明
+void LayoutMixerDrawer();
+void OpenDrawer(MediaTrack* targetTrack = nullptr, int forceTab = -1);
+void CloseDrawer(bool restoreMixer = true);
+void DetachMixerSubclasses(bool restoreMixer = true);
 
 void PushHit(const RECT& rc, HitKind kind, int a = 0, int b = 0, int c = 0, double aux = 0.0) {
     g_st.hits.push_back({rc, kind, a, b, c, aux});
@@ -1659,23 +1684,51 @@ void PaintStripWindow(HWND hwnd) {
         g.FillRectangle(&rootBg, 0, 0, w, h);
 
         Gdiplus::FontFamily fam(L"Microsoft YaHei UI");
-        Gdiplus::Font titleFont(&fam, static_cast<Gdiplus::REAL>(10.0 * dpi), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font smallFont(&fam, static_cast<Gdiplus::REAL>(10.5 * dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font tinyFont(&fam, static_cast<Gdiplus::REAL>(9.2 * dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font titleFont(&fam, static_cast<Gdiplus::REAL>(11.5 * dpi), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font smallFont(&fam, static_cast<Gdiplus::REAL>(11.5 * dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font tinyFont(&fam, static_cast<Gdiplus::REAL>(10.4 * dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
-        // 紧凑 REAPER 原生顶栏（高 26px * dpi）
-        const float topH = static_cast<float>(26.0 * dpi);
+        const float gripW = static_cast<float>(5.0 * dpi);
+        // 左侧可拖拽分隔条与三点抓手
+        Gdiplus::SolidBrush gripBg(PalCol(pal.toolbarBg));
+        g.FillRectangle(&gripBg, 0.0f, 0.0f, gripW, static_cast<float>(h));
+        Gdiplus::Pen gripDiv(PalCol(pal.border), 1.0f);
+        g.DrawLine(&gripDiv, 0.0f, 0.0f, 0.0f, static_cast<float>(h));
+        Gdiplus::SolidBrush dotBr(PalCol(pal.textMuted, 190));
+        const float dotSz = static_cast<float>(2.0 * dpi);
+        const float midY = static_cast<float>(h) * 0.5f;
+        for (int di = -1; di <= 1; ++di) {
+            g.FillEllipse(&dotBr, (gripW - dotSz) * 0.5f, midY + di * static_cast<float>(6.0 * dpi) - dotSz * 0.5f, dotSz, dotSz);
+        }
+
+        // 紧凑 REAPER 原生顶栏（高 30px * dpi）
+        const float topH = static_cast<float>(30.0 * dpi);
         Gdiplus::SolidBrush topBg(PalCol(pal.toolbarBg));
-        g.FillRectangle(&topBg, 0.0f, 0.0f, static_cast<float>(w), topH);
+        g.FillRectangle(&topBg, gripW, 0.0f, static_cast<float>(w) - gripW, topH);
         Gdiplus::Pen topDiv(PalCol(pal.border), 1.0f);
-        g.DrawLine(&topDiv, 0.0f, topH - 1, static_cast<float>(w), topH - 1);
+        g.DrawLine(&topDiv, gripW, topH - 1, static_cast<float>(w), topH - 1);
 
-        float tx = static_cast<float>(6.0 * dpi);
-        const float btnY = static_cast<float>(3.0 * dpi);
-        const float btnH = topH - static_cast<float>(6.0 * dpi);
+        float tx = gripW + static_cast<float>(6.0 * dpi);
+        const float btnY = static_cast<float>(4.0 * dpi);
+        const float btnH = topH - static_cast<float>(8.0 * dpi);
+
+        // 顶栏右侧原生 × 收起按钮
+        const float closeW = static_cast<float>(24.0 * dpi);
+        const float closeX = static_cast<float>(w) - static_cast<float>(6.0 * dpi) - closeW;
+        if (g_st.hoverClose) {
+            Gdiplus::SolidBrush hBg(PalCol(rmf::theme::AdjustLuma(pal.btnBg, pal.isDark ? 10 : -10)));
+            FillRoundRect(g, closeX, btnY, closeW, btnH, static_cast<float>(2.0 * dpi), hBg);
+        }
+        Gdiplus::Pen closePen(PalCol(g_st.hoverClose ? pal.textPrimary : pal.textSecondary), static_cast<float>(1.4 * dpi));
+        const float cx = closeX + closeW * 0.5f;
+        const float cy = btnY + btnH * 0.5f;
+        const float cr = static_cast<float>(4.2 * dpi);
+        g.DrawLine(&closePen, cx - cr, cy - cr, cx + cr, cy + cr);
+        g.DrawLine(&closePen, cx + cr, cy - cr, cx - cr, cy + cr);
+        PushHit(MakeRect(closeX, btnY, closeW, btnH), HitKind::BtnClose);
 
         // 轨道标识槽（左侧 3px 原生轨色条 + 中性暗槽，拒绝色块）
-        const float trW = static_cast<float>(104.0 * dpi);
+        const float trW = static_cast<float>(112.0 * dpi);
         Gdiplus::SolidBrush trBg(PalCol(pal.wellBg));
         g.FillRectangle(&trBg, tx, btnY, trW, btnH);
         Gdiplus::Pen trEdge(PalCol(pal.borderSubtle), 1.0f);
@@ -1689,6 +1742,7 @@ void PaintStripWindow(HWND hwnd) {
 
         // 原生扁平 2px 工具栏按钮（激活态仅底部 2px 主题细亮条）
         auto drawTopBtn = [&](const char* label, float bw, bool active, HitKind hk, int a = 0) {
+            if (tx + bw > closeX - static_cast<float>(6 * dpi)) return;
             Gdiplus::SolidBrush br(PalCol(active ? pal.btnActiveBg : pal.btnBg));
             FillRoundRect(g, tx, btnY, bw, btnH, static_cast<float>(2.0 * dpi), br);
             Gdiplus::Pen ed(PalCol(active ? pal.borderFocus : pal.border), 1.0f);
@@ -1703,22 +1757,24 @@ void PaintStripWindow(HWND hwnd) {
             PushHit(MakeRect(tx, btnY, bw, btnH), hk, a);
             tx += bw + static_cast<float>(4.0 * dpi);
         };
-        drawTopBtn("效果链", static_cast<float>(52 * dpi), g_st.tab == ViewTab::MiniChain, HitKind::TabMini);
-        drawTopBtn("拆分路由", static_cast<float>(60 * dpi), g_st.tab == ViewTab::Routing, HitKind::TabRouting);
+        drawTopBtn("效果链", static_cast<float>(58 * dpi), g_st.tab == ViewTab::MiniChain, HitKind::TabMini);
+        drawTopBtn("拆分路由", static_cast<float>(66 * dpi), g_st.tab == ViewTab::Routing, HitKind::TabRouting);
         tx += static_cast<float>(5.0 * dpi);
-        drawTopBtn("+ 插入", static_cast<float>(50 * dpi), false, HitKind::BtnAddFx);
-        drawTopBtn("+ 发送", static_cast<float>(50 * dpi), false, HitKind::BtnAddSend);
-        drawTopBtn("+ 拆分器", static_cast<float>(62 * dpi), false, HitKind::BtnAddSplitter);
+        drawTopBtn("+ 插入", static_cast<float>(56 * dpi), false, HitKind::BtnAddFx);
+        drawTopBtn("+ 发送", static_cast<float>(56 * dpi), false, HitKind::BtnAddSend);
+        drawTopBtn("+ 拆分器", static_cast<float>(68 * dpi), false, HitKind::BtnAddSplitter);
 
         // 当前轨 FX 插槽条（REAPER MCP FX 槽风格：2px 扁平框 + 左侧 2px 状态竖条）
         if (g_st.track && TrackFX_GetCount) {
             const int fxCount = TrackFX_GetCount(g_st.track);
             tx += static_cast<float>(6.0 * dpi);
-            for (int fx = 0; fx < fxCount && tx < static_cast<float>(w - 60); ++fx) {
+            for (int fx = 0; fx < fxCount && tx + static_cast<float>(46 * dpi) < closeX - static_cast<float>(8 * dpi); ++fx) {
                 const auto& prof = AnalyzeTrackFxCached(g_st.track, fx);
                 const bool en = TrackFX_GetEnabled ? TrackFX_GetEnabled(g_st.track, fx) : true;
-                const float chipW = (std::min)(static_cast<float>(92.0 * dpi),
-                                               static_cast<float>(22.0 * dpi + prof.shortTitle.size() * 5.6 * dpi));
+                const float maxRem = (std::max)(24.0f, closeX - static_cast<float>(8 * dpi) - tx);
+                const float chipW = (std::min)(maxRem,
+                                               (std::min)(static_cast<float>(98.0 * dpi),
+                                                          static_cast<float>(24.0 * dpi + prof.shortTitle.size() * 6.0 * dpi)));
                 Gdiplus::SolidBrush cBr(PalCol(en ? pal.btnBg : pal.wellBg));
                 g.FillRectangle(&cBr, tx, btnY, chipW, btnH);
                 Gdiplus::Pen cEd(PalCol(pal.borderSubtle), 1.0f);
@@ -1733,11 +1789,11 @@ void PaintStripWindow(HWND hwnd) {
             }
         }
 
-        // 主体区域
-        const Gdiplus::RectF bodyRc(0.0f, topH, static_cast<float>(w), (std::max)(10.0f, static_cast<float>(h) - topH));
+        // 主体区域（避开左侧 5px 拖拽分隔条）
+        const Gdiplus::RectF bodyRc(gripW, topH, (std::max)(10.0f, static_cast<float>(w) - gripW), (std::max)(10.0f, static_cast<float>(h) - topH));
         if (g_st.tab == ViewTab::MiniChain) {
             const float stripW = static_cast<float>(96.0 * dpi);
-            const float sendsW = static_cast<float>(114.0 * dpi);
+            const float sendsW = static_cast<float>(128.0 * dpi);
             DrawLeftChannelStrip(g, Gdiplus::RectF(bodyRc.X, bodyRc.Y, stripW, bodyRc.Height),
                                  g_st.track, titleFont, smallFont, dpi);
             DrawLeftSendsStrip(g, Gdiplus::RectF(bodyRc.X + stripW, bodyRc.Y, sendsW, bodyRc.Height),
@@ -1926,21 +1982,6 @@ void ShowSendSlotMenu(HWND hwnd, MediaTrack* track, int sendIdx, int sx, int sy)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-void CloseStripWindow() {
-    HWND h = g_st.hwnd;
-    if (!h) return;
-    g_st.hwnd = nullptr;
-    const bool wasDocked = g_st.docked;
-    g_st.docked = false;
-    StateStore::SetBool("fxstrip_open", false, true);
-    if (IsWindow(h)) {
-        if (wasDocked && DockWindowRemove) {
-            DockWindowRemove(h);
-        }
-        DestroyWindow(h);
-    }
-}
-
 LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_ERASEBKGND:
@@ -1951,6 +1992,25 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case WM_SIZE:
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                const int gripPx = static_cast<int>(std::lround(6.0 * GetDpiScale(hwnd)));
+                if (g_st.resizingSplitter || (pt.x >= 0 && pt.x < gripPx)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
+            }
+            break;
+        }
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) {
+                CloseDrawer(true);
+                return 0;
+            }
+            break;
         case WM_MOUSEWHEEL: {
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
@@ -1995,11 +2055,26 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             SetFocus(hwnd);
             const int mx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
             const int my = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+            const int gripPx = static_cast<int>(std::lround(6.0 * GetDpiScale(hwnd)));
+            if (mx >= 0 && mx < gripPx) {
+                g_st.resizingSplitter = true;
+                POINT sp{};
+                GetCursorPos(&sp);
+                g_st.splitStartScreenX = sp.x;
+                RECT cur{};
+                GetClientRect(hwnd, &cur);
+                g_st.splitStartWidthPx = cur.right - cur.left;
+                SetCapture(hwnd);
+                return 0;
+            }
             const HitZone* hz = FindHitAt(mx, my);
             if (!hz) return 0;
 
             MediaTrack* tr = g_st.track;
             switch (hz->kind) {
+                case HitKind::BtnClose:
+                    CloseDrawer(true);
+                    return 0;
                 case HitKind::TabMini:
                     g_st.tab = ViewTab::MiniChain;
                     StateStore::SetInt("fxstrip_tab", 0, true);
@@ -2214,9 +2289,28 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
         }
         case WM_MOUSEMOVE: {
-            if (!g_st.dragging) return 0;
             const int mx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
             const int my = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+            if (g_st.resizingSplitter) {
+                POINT sp{};
+                GetCursorPos(&sp);
+                const double dpi = GetDpiScale(hwnd);
+                const int nextPx = g_st.splitStartWidthPx + (g_st.splitStartScreenX - sp.x);
+                g_st.drawerWidthDip = std::clamp(static_cast<int>(std::lround(nextPx / dpi)), 320, 2200);
+                LayoutMixerDrawer();
+                return 0;
+            }
+            if (!g_st.dragging) {
+                const HitZone* hz = FindHitAt(mx, my);
+                const bool hc = (hz && hz->kind == HitKind::BtnClose);
+                if (hc != g_st.hoverClose) {
+                    g_st.hoverClose = hc;
+                    TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                    TrackMouseEvent(&tme);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
             if (g_st.dragHit.kind == HitKind::ScrollBarHThumb || g_st.dragHit.kind == HitKind::ScrollBarHTrack) {
                 const double usableW = (std::max)(1.0, static_cast<double>(g_st.dragHit.a - g_st.dragHit.b));
                 const double dx = static_cast<double>(mx - g_st.dragStartPt.x);
@@ -2338,7 +2432,19 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        case WM_MOUSELEAVE:
+            if (g_st.hoverClose) {
+                g_st.hoverClose = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
         case WM_LBUTTONUP:
+            if (g_st.resizingSplitter) {
+                g_st.resizingSplitter = false;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                StateStore::SetInt("fxstrip_drawer_w_dip", g_st.drawerWidthDip, true);
+                return 0;
+            }
             if (g_st.dragging) {
                 const bool wasShiftSendClick = (g_st.dragHit.kind == HitKind::SendSlot &&
                                                 g_st.dragShiftAtDown && !g_st.dragMoved && g_st.track);
@@ -2353,6 +2459,26 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     const bool curMute = GetTrackSendInfo_Value(g_st.track, 0, sendIdx, "B_MUTE") > 0.5;
                     ProjectContext::SetTrackSendMute(g_st.track, sendIdx, !curMute);
                 } else if (wasSendDrag) {
+                    ScopedUndoBlock undo("RMF：调整发送电平");
+                    ProjectContext::SetTrackSendVolume(g_st.track, sendIdx, finalDb <= -59.6 ? 0.0 : DbToVolLinear(finalDb));
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (g_st.resizingSplitter) {
+                g_st.resizingSplitter = false;
+                StateStore::SetInt("fxstrip_drawer_w_dip", g_st.drawerWidthDip, true);
+                return 0;
+            }
+            if (g_st.dragging) {
+                const bool wasSendDrag = (g_st.dragHit.kind == HitKind::SendSlot && g_st.dragMoved && g_st.track);
+                const int sendIdx = g_st.dragHit.a;
+                const double finalDb = g_st.activeSendDragDb;
+                g_st.dragging = false;
+                g_st.dragMoved = false;
+                g_st.dragShiftAtDown = false;
+                if (wasSendDrag) {
                     ScopedUndoBlock undo("RMF：调整发送电平");
                     ProjectContext::SetTrackSendVolume(g_st.track, sendIdx, finalDb <= -59.6 ? 0.0 : DbToVolLinear(finalDb));
                 }
@@ -2434,12 +2560,12 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
         }
         case WM_CLOSE:
-            CloseStripWindow();
+            CloseDrawer(true);
             return 0;
         case WM_DESTROY:
             if (g_st.hwnd == hwnd) {
                 g_st.hwnd = nullptr;
-                g_st.docked = false;
+                g_st.drawerOpen = false;
             }
             return 0;
         default:
@@ -2461,61 +2587,465 @@ void EnsureWindowClass() {
     if (RegisterClassExW(&wc)) registered = true;
 }
 
-void OpenOrToggleWindow(bool forceShow = false, int forceTab = -1) {
-    EnsureWindowClass();
-    if (forceTab >= 0) {
-        g_st.tab = static_cast<ViewTab>(std::clamp(forceTab, 0, 1));
-    }
-    if (!g_st.hwnd || !IsWindow(g_st.hwnd)) {
-        g_st.hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            kWndClass,
-            L"通道效果链 & 拆分器",
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            1160,
-            270,
-            ReaperBridge::MainHwnd(),
-            nullptr,
-            ReaperBridge::SelfInstance(),
-            nullptr);
-        if (!g_st.hwnd) return;
-        ApplyDarkChrome(g_st.hwnd);
-        if (DockWindowAddEx) {
-            DockWindowAddEx(g_st.hwnd, "通道效果链 & 拆分器", kDockIdent, true);
-            g_st.docked = true;
+// ============================================================================
+// F3 调音台内嵌右侧抽屉引擎（手势 B：双击 MCP 轨道名/空白区展开；按 F3 同步收起）
+// ============================================================================
+struct MixerHandles {
+    HWND mixerDlg = nullptr;
+    HWND tracksDisp = nullptr;
+    HWND masterDisp = nullptr;
+};
+
+MixerHandles FindVisibleMixerHandles() {
+    MixerHandles out{};
+    auto scanRoot = [&](HWND root) {
+        if (!root || !IsWindow(root) || out.tracksDisp) return;
+        struct Ctx {
+            HWND anyDisp = nullptr;
+        } ctx{};
+        EnumChildWindows(
+            root,
+            [](HWND ch, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<Ctx*>(lp);
+                if (!ch || !IsWindowVisible(ch)) return TRUE;
+                wchar_t cls[64]{};
+                GetClassNameW(ch, cls, 64);
+                if (_wcsicmp(cls, L"REAPERMCPDisplay") == 0) {
+                    c->anyDisp = ch;
+                    return FALSE;
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&ctx));
+        if (!ctx.anyDisp) return;
+        HWND dlg = GetParent(ctx.anyDisp);
+        if (!dlg || !IsWindow(dlg)) return;
+        out.mixerDlg = dlg;
+        for (HWND ch = GetWindow(dlg, GW_CHILD); ch; ch = GetWindow(ch, GW_HWNDNEXT)) {
+            wchar_t cls[64]{};
+            GetClassNameW(ch, cls, 64);
+            if (_wcsicmp(cls, L"REAPERMCPDisplay") != 0) continue;
+            const std::wstring txt = ReaperBridge::GetWindowTextWStr(ch);
+            if (_wcsicmp(txt.c_str(), L"master") == 0) {
+                out.masterDisp = ch;
+            } else {
+                out.tracksDisp = ch;
+            }
         }
-        ShowWindow(g_st.hwnd, SW_SHOW);
-        if (DockWindowActivate) DockWindowActivate(g_st.hwnd);
-        StateStore::SetBool("fxstrip_open", true, true);
-        InvalidateRect(g_st.hwnd, nullptr, FALSE);
+    };
+
+    scanRoot(ReaperBridge::MainHwnd());
+    if (!out.mixerDlg) {
+        struct TopCtx {
+            DWORD pid = 0;
+            HWND found = nullptr;
+        } tctx{GetCurrentProcessId(), nullptr};
+        EnumWindows(
+            [](HWND w, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<TopCtx*>(lp);
+                if (!w || !IsWindowVisible(w)) return TRUE;
+                DWORD p = 0;
+                GetWindowThreadProcessId(w, &p);
+                if (p != c->pid) return TRUE;
+                for (HWND ch = GetWindow(w, GW_CHILD); ch; ch = GetWindow(ch, GW_HWNDNEXT)) {
+                    wchar_t cls[64]{};
+                    GetClassNameW(ch, cls, 64);
+                    if (_wcsicmp(cls, L"REAPERMCPDisplay") == 0 && IsWindowVisible(ch)) {
+                        c->found = w;
+                        return FALSE;
+                    }
+                }
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&tctx));
+        if (tctx.found) scanRoot(tctx.found);
+    }
+    return out;
+}
+
+bool IsMcpTriggerRegion(const char* info) noexcept {
+    if (!info || !info[0]) return false;
+    return _stricmp(info, "mcp") == 0 ||
+           _stricmp(info, "mcp.label") == 0 ||
+           _stricmp(info, "mcp.idx") == 0 ||
+           _stricmp(info, "mcp.trackidx") == 0;
+}
+
+int ComputeDrawerWidthPx(HWND mixerDlg, int mixerW) noexcept {
+    const double dpi = GetDpiScale(mixerDlg);
+    const int minW = (std::min)(static_cast<int>(std::lround(320.0 * dpi)), (std::max)(120, mixerW / 2));
+    const int maxW = (std::max)(minW, mixerW - static_cast<int>(std::lround(180.0 * dpi)));
+    const int want = static_cast<int>(std::lround(g_st.drawerWidthDip * dpi));
+    return std::clamp(want, minW, maxW);
+}
+
+bool IsMasterDockedOnRight(HWND mixerDlg, int mixerW, int& outMasterW) noexcept {
+    outMasterW = 0;
+    if (!g_st.masterDisplay || !IsWindow(g_st.masterDisplay) || !IsWindowVisible(g_st.masterDisplay)) {
+        return false;
+    }
+    RECT mr{};
+    GetWindowRect(g_st.masterDisplay, &mr);
+    POINT tl{mr.left, mr.top}, br{mr.right, mr.bottom};
+    ScreenToClient(mixerDlg, &tl);
+    ScreenToClient(mixerDlg, &br);
+    outMasterW = (std::max)(0, static_cast<int>(br.x - tl.x));
+    if (outMasterW <= 0) return false;
+    if (g_st.tracksDisplay && IsWindow(g_st.tracksDisplay)) {
+        RECT tr{};
+        GetWindowRect(g_st.tracksDisplay, &tr);
+        POINT ttl{tr.left, tr.top};
+        ScreenToClient(mixerDlg, &ttl);
+        return tl.x > ttl.x;
+    }
+    return tl.x > mixerW / 2;
+}
+
+void LayoutMixerDrawer() {
+    if (!g_st.mixerDlgHwnd || !IsWindow(g_st.mixerDlgHwnd)) return;
+    if (!g_st.drawerOpen) {
+        if (g_st.hwnd && IsWindow(g_st.hwnd)) ShowWindow(g_st.hwnd, SW_HIDE);
+        return;
+    }
+    if (!IsWindowVisible(g_st.mixerDlgHwnd)) return;
+
+    RECT mrc{};
+    GetClientRect(g_st.mixerDlgHwnd, &mrc);
+    const int mw = mrc.right - mrc.left;
+    const int mh = mrc.bottom - mrc.top;
+    if (mw < 400 || mh < 120) {
+        if (g_st.hwnd && IsWindow(g_st.hwnd)) ShowWindow(g_st.hwnd, SW_HIDE);
         return;
     }
 
-    const bool visible = IsWindowVisible(g_st.hwnd) != FALSE;
-    if (visible && !forceShow) {
-        CloseStripWindow();
-    } else {
-        ShowWindow(g_st.hwnd, SW_SHOW);
-        if (DockWindowActivate) DockWindowActivate(g_st.hwnd);
-        StateStore::SetBool("fxstrip_open", true, true);
+    const int drawerW = ComputeDrawerWidthPx(g_st.mixerDlgHwnd, mw);
+    int masterW = 0;
+    const bool masterRight = IsMasterDockedOnRight(g_st.mixerDlgHwnd, mw, masterW);
+
+    g_st.inRelayout = true;
+    if (g_st.tracksDisplay && IsWindow(g_st.tracksDisplay)) {
+        if (masterRight) {
+            const int tracksW = (std::max)(80, mw - drawerW - masterW);
+            SetWindowPos(g_st.tracksDisplay, nullptr, 0, 0, tracksW, mh, SWP_NOZORDER | SWP_NOACTIVATE);
+            if (g_st.masterDisplay && IsWindow(g_st.masterDisplay)) {
+                SetWindowPos(g_st.masterDisplay, nullptr, tracksW, 0, masterW, mh, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        } else {
+            const int tracksLeft = (g_st.masterDisplay && IsWindow(g_st.masterDisplay) && IsWindowVisible(g_st.masterDisplay))
+                                       ? masterW
+                                       : 0;
+            const int tracksW = (std::max)(80, mw - drawerW - tracksLeft);
+            SetWindowPos(g_st.tracksDisplay, nullptr, tracksLeft, 0, tracksW, mh, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    if (g_st.hwnd && IsWindow(g_st.hwnd)) {
+        SetWindowPos(g_st.hwnd, HWND_TOP, mw - drawerW, 0, drawerW, mh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         InvalidateRect(g_st.hwnd, nullptr, FALSE);
+    }
+    g_st.inRelayout = false;
+}
+
+bool HandleMcpDoubleClick(HWND dispHwnd, int mx, int my) {
+    if (!g_modEnabled.load(std::memory_order_acquire)) return false;
+    if ((GetKeyState(VK_MENU) & 0x8000) != 0) return false; // Alt+双击保留给原生重命名
+    if (!GetThingFromPoint) return false;
+
+    POINT sp{mx, my};
+    ClientToScreen(dispHwnd, &sp);
+    char info[128]{};
+    MediaTrack* tr = GetThingFromPoint(sp.x, sp.y, info, sizeof(info));
+    if (!tr || !IsMcpTriggerRegion(info)) return false;
+
+    if (g_st.drawerOpen && g_st.track == tr) {
+        CloseDrawer(true);
+    } else {
+        OpenDrawer(tr, -1);
+    }
+    return true;
+}
+
+LRESULT CALLBACK McpDisplaySubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR refData) {
+    const bool isMaster = (refData != 0);
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, McpDisplaySubclassProc, subclassId);
+        if (g_st.tracksDisplay == hwnd) {
+            g_st.tracksDisplay = nullptr;
+            g_st.tracksSubclassed = false;
+        }
+        if (g_st.masterDisplay == hwnd) {
+            g_st.masterDisplay = nullptr;
+            g_st.masterSubclassed = false;
+        }
+        return DefSubclassProc(hwnd, msg, wParam, lParam);
+    }
+
+    // 手势 B：双击 MCP 轨道名称区或轨道空白区展开/收起右侧抽屉
+    if (msg == WM_LBUTTONDBLCLK) {
+        if (HandleMcpDoubleClick(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
+            return 0;
+        }
+    } else if (msg == WM_LBUTTONDOWN) {
+        if ((GetClassLongPtrW(hwnd, GCL_STYLE) & CS_DBLCLKS) == 0) {
+            const ULONGLONG now = GetTickCount64();
+            const int mx = GET_X_LPARAM(lParam);
+            const int my = GET_Y_LPARAM(lParam);
+            const bool sameSpot = (g_st.lastMcpClickHwnd == hwnd) &&
+                                  (now - g_st.lastMcpClickMs <= GetDoubleClickTime()) &&
+                                  (std::abs(mx - g_st.lastMcpClickPt.x) <= GetSystemMetrics(SM_CXDOUBLECLK)) &&
+                                  (std::abs(my - g_st.lastMcpClickPt.y) <= GetSystemMetrics(SM_CYDOUBLECLK));
+            if (sameSpot) {
+                g_st.lastMcpClickMs = 0;
+                if (HandleMcpDoubleClick(hwnd, mx, my)) {
+                    return 0;
+                }
+            } else {
+                g_st.lastMcpClickMs = now;
+                g_st.lastMcpClickPt = {mx, my};
+                g_st.lastMcpClickHwnd = hwnd;
+            }
+        }
+    } else if (msg == WM_WINDOWPOSCHANGING && lParam != 0 &&
+               g_st.drawerOpen && !g_st.inRelayout &&
+               g_st.mixerDlgHwnd && IsWindow(g_st.mixerDlgHwnd)) {
+        auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
+        const bool hasMoveOrSize = ((wp->flags & SWP_NOMOVE) == 0) || ((wp->flags & SWP_NOSIZE) == 0);
+        if (!(wp->flags & SWP_HIDEWINDOW) && hasMoveOrSize) {
+            RECT mrc{};
+            GetClientRect(g_st.mixerDlgHwnd, &mrc);
+            const int mw = mrc.right - mrc.left;
+            if (mw >= 400) {
+                RECT cur{};
+                GetWindowRect(hwnd, &cur);
+                POINT tl{cur.left, cur.top}, br{cur.right, cur.bottom};
+                ScreenToClient(g_st.mixerDlgHwnd, &tl);
+                ScreenToClient(g_st.mixerDlgHwnd, &br);
+
+                const int rawX = (wp->flags & SWP_NOMOVE) ? static_cast<int>(tl.x) : wp->x;
+                const int rawY = (wp->flags & SWP_NOMOVE) ? static_cast<int>(tl.y) : wp->y;
+                const int rawW = (wp->flags & SWP_NOSIZE) ? static_cast<int>(br.x - tl.x) : wp->cx;
+                const int rawH = (wp->flags & SWP_NOSIZE) ? static_cast<int>(br.y - tl.y) : wp->cy;
+                if (rawW > 0 && rawH > 0) {
+                    const int drawerW = ComputeDrawerWidthPx(g_st.mixerDlgHwnd, mw);
+                    int masterW = 0;
+                    const bool masterRight = IsMasterDockedOnRight(g_st.mixerDlgHwnd, mw, masterW);
+                    if (!isMaster) {
+                        const int allowedRight = masterRight ? (mw - drawerW - masterW) : (mw - drawerW);
+                        wp->x = rawX;
+                        wp->y = rawY;
+                        wp->cx = (std::max)(80, allowedRight - rawX);
+                        wp->cy = rawH;
+                        wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+                    } else if (masterRight) {
+                        wp->x = (std::max)(80, mw - drawerW - rawW);
+                        wp->y = rawY;
+                        wp->cx = rawW;
+                        wp->cy = rawH;
+                        wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+                    }
+                }
+            }
+        }
+    }
+
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+LRESULT CALLBACK MixerDlgSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR /*refData*/) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, MixerDlgSubclassProc, subclassId);
+        g_st.mixerDlgSubclassed = false;
+        if (g_st.mixerDlgHwnd == hwnd) {
+            DetachMixerSubclasses(false);
+        }
+        return DefSubclassProc(hwnd, msg, wParam, lParam);
+    }
+
+    const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+    if ((msg == WM_SIZE && wParam != SIZE_MINIMIZED) || msg == WM_DPICHANGED) {
+        if (g_st.drawerOpen && g_st.mixerDlgHwnd == hwnd) {
+            LayoutMixerDrawer();
+        }
+    }
+    return res;
+}
+
+void DetachMixerSubclasses(bool restoreMixer) {
+    HWND dlg = g_st.mixerDlgHwnd;
+    if (g_st.tracksDisplay && IsWindow(g_st.tracksDisplay) && g_st.tracksSubclassed) {
+        RemoveWindowSubclass(g_st.tracksDisplay, McpDisplaySubclassProc, kMcpDisplaySubclassId);
+    }
+    if (g_st.masterDisplay && IsWindow(g_st.masterDisplay) && g_st.masterSubclassed) {
+        RemoveWindowSubclass(g_st.masterDisplay, McpDisplaySubclassProc, kMcpDisplaySubclassId);
+    }
+    if (dlg && IsWindow(dlg) && g_st.mixerDlgSubclassed) {
+        RemoveWindowSubclass(dlg, MixerDlgSubclassProc, kMixerDlgSubclassId);
+    }
+    if (g_st.hwnd && IsWindow(g_st.hwnd)) {
+        DestroyWindow(g_st.hwnd);
+    }
+    g_st.hwnd = nullptr;
+    g_st.tracksDisplay = nullptr;
+    g_st.masterDisplay = nullptr;
+    g_st.mixerDlgHwnd = nullptr;
+    g_st.tracksSubclassed = false;
+    g_st.masterSubclassed = false;
+    g_st.mixerDlgSubclassed = false;
+    g_st.drawerOpen = false;
+    g_st.resizingSplitter = false;
+
+    if (restoreMixer && dlg && IsWindow(dlg)) {
+        RECT r{};
+        if (GetClientRect(dlg, &r) && (r.right - r.left) > 40) {
+            SendMessageW(dlg, WM_SIZE, SIZE_RESTORED, MAKELPARAM(r.right - r.left, r.bottom - r.top));
+        }
+    }
+}
+
+bool EnsureMixerAttached() {
+    const MixerHandles mh = FindVisibleMixerHandles();
+    if (!mh.mixerDlg || !mh.tracksDisp) return false;
+
+    if (g_st.mixerDlgHwnd != mh.mixerDlg) {
+        DetachMixerSubclasses(true);
+        g_st.mixerDlgHwnd = mh.mixerDlg;
+        if (SetWindowSubclass(mh.mixerDlg, MixerDlgSubclassProc, kMixerDlgSubclassId, 0)) {
+            g_st.mixerDlgSubclassed = true;
+        }
+    }
+    if (g_st.tracksDisplay != mh.tracksDisp) {
+        if (g_st.tracksDisplay && IsWindow(g_st.tracksDisplay) && g_st.tracksSubclassed) {
+            RemoveWindowSubclass(g_st.tracksDisplay, McpDisplaySubclassProc, kMcpDisplaySubclassId);
+        }
+        g_st.tracksDisplay = mh.tracksDisp;
+        g_st.tracksSubclassed = SetWindowSubclass(mh.tracksDisp, McpDisplaySubclassProc, kMcpDisplaySubclassId, 0) != FALSE;
+    }
+    if (mh.masterDisp && g_st.masterDisplay != mh.masterDisp) {
+        if (g_st.masterDisplay && IsWindow(g_st.masterDisplay) && g_st.masterSubclassed) {
+            RemoveWindowSubclass(g_st.masterDisplay, McpDisplaySubclassProc, kMcpDisplaySubclassId);
+        }
+        g_st.masterDisplay = mh.masterDisp;
+        g_st.masterSubclassed = SetWindowSubclass(mh.masterDisp, McpDisplaySubclassProc, kMcpDisplaySubclassId, 1) != FALSE;
+    }
+
+    EnsureWindowClass();
+    if (!g_st.hwnd || !IsWindow(g_st.hwnd)) {
+        g_st.hwnd = CreateWindowExW(
+            0,
+            kWndClass,
+            L"通道效果链 & 拆分器",
+            WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+            0, 0, 600, 300,
+            g_st.mixerDlgHwnd,
+            nullptr,
+            ReaperBridge::SelfInstance(),
+            nullptr);
+    }
+    return g_st.hwnd != nullptr;
+}
+
+void OpenDrawer(MediaTrack* targetTrack, int forceTab) {
+    if (forceTab >= 0) {
+        g_st.tab = static_cast<ViewTab>(std::clamp(forceTab, 0, 1));
+    }
+    const bool mixerVisible = (GetToggleCommandState && GetToggleCommandState(kCmdToggleMixer) == 1);
+    if (!mixerVisible && Main_OnCommandEx) {
+        Main_OnCommandEx(kCmdToggleMixer, 0, nullptr);
+    }
+
+    if (!EnsureMixerAttached()) {
+        g_st.pendingOpen = true;
+        g_st.pendingOpenTrack = targetTrack;
+        g_st.pendingOpenTab = forceTab;
+        return;
+    }
+    g_st.pendingOpen = false;
+    g_st.pendingOpenTrack = nullptr;
+    g_st.pendingOpenTab = -1;
+
+    MediaTrack* tr = targetTrack ? targetTrack : ResolveActiveTrack();
+    if (tr) {
+        g_st.track = tr;
+        g_st.lastTrackPtr = nullptr; // 强制刷新轨名/轨色缓存
+    }
+    g_st.lastObservedSelectedTrack = ResolveActiveTrack();
+    g_st.drawerOpen = true;
+    LayoutMixerDrawer();
+}
+
+void CloseDrawer(bool restoreMixer) {
+    g_st.pendingOpen = false;
+    g_st.drawerOpen = false;
+    g_st.resizingSplitter = false;
+    g_st.dragging = false;
+    if (g_st.hwnd && IsWindow(g_st.hwnd)) {
+        ShowWindow(g_st.hwnd, SW_HIDE);
+    }
+    if (restoreMixer && g_st.mixerDlgHwnd && IsWindow(g_st.mixerDlgHwnd)) {
+        RECT mrc{};
+        if (GetClientRect(g_st.mixerDlgHwnd, &mrc) && (mrc.right - mrc.left) > 40) {
+            SendMessageW(g_st.mixerDlgHwnd, WM_SIZE, SIZE_RESTORED,
+                         MAKELPARAM(mrc.right - mrc.left, mrc.bottom - mrc.top));
+        }
+    }
+}
+
+void ToggleDrawerAction(int forceTab = -1) {
+    const bool mixerVisible = (GetToggleCommandState && GetToggleCommandState(kCmdToggleMixer) == 1);
+    if (g_st.drawerOpen && mixerVisible && forceTab < 0) {
+        CloseDrawer(true);
+    } else {
+        OpenDrawer(nullptr, forceTab);
     }
 }
 
 void OnTimerTick() {
     if (!g_modEnabled.load(std::memory_order_acquire)) return;
-    if (!g_st.hwnd || !IsWindow(g_st.hwnd) || !IsWindowVisible(g_st.hwnd) || IsIconic(g_st.hwnd)) {
-        return; // 收起即完全休眠（0% CPU）
+
+    const ULONGLONG now = GetTickCount64();
+    const bool mixerOn = (GetToggleCommandState && GetToggleCommandState(kCmdToggleMixer) == 1);
+
+    if (mixerOn) {
+        if (g_st.pendingOpen) {
+            if (EnsureMixerAttached()) {
+                OpenDrawer(g_st.pendingOpenTrack, g_st.pendingOpenTab);
+            }
+        } else if (!g_st.mixerDlgHwnd || !IsWindow(g_st.mixerDlgHwnd) ||
+                   !g_st.tracksDisplay || !IsWindow(g_st.tracksDisplay)) {
+            if (now - g_st.lastMixerScanMs >= 250) {
+                g_st.lastMixerScanMs = now;
+                EnsureMixerAttached();
+                if (g_st.drawerOpen && g_st.mixerDlgHwnd && IsWindowVisible(g_st.mixerDlgHwnd)) {
+                    LayoutMixerDrawer();
+                }
+            }
+        } else if (g_st.drawerOpen && IsWindowVisible(g_st.mixerDlgHwnd) &&
+                   g_st.hwnd && IsWindow(g_st.hwnd) && !IsWindowVisible(g_st.hwnd)) {
+            // F3 重新展开调音台时同步恢复右侧抽屉布局
+            LayoutMixerDrawer();
+        }
     }
 
-    MediaTrack* tr = ResolveActiveTrack();
+    if (!g_st.drawerOpen || !g_st.hwnd || !IsWindow(g_st.hwnd) || !IsWindowVisible(g_st.hwnd) ||
+        !g_st.mixerDlgHwnd || !IsWindowVisible(g_st.mixerDlgHwnd)) {
+        return; // 抽屉收起或 F3 调音台隐藏时完全休眠（0% CPU）
+    }
+
+    // 抽屉展开期间：在调音台或编排区切换选中轨道时自动跟随（保留双击 Master 后的主轨焦点直到切换选中轨）
+    MediaTrack* selTr = ResolveActiveTrack();
+    if (selTr && selTr != g_st.lastObservedSelectedTrack) {
+        g_st.lastObservedSelectedTrack = selTr;
+        g_st.track = selTr;
+    } else if (!g_st.track && selTr) {
+        g_st.track = selTr;
+    }
+
+    MediaTrack* tr = g_st.track;
     bool needRepaint = false;
 
     if (tr != g_st.lastTrackPtr) {
         g_st.lastTrackPtr = tr;
-        g_st.track = tr;
         g_st.scrollX = 0;
         g_st.scrollY = 0;
         g_st.sendScrollOffset = 0;
@@ -2525,7 +3055,11 @@ void OnTimerTick() {
 
     if (tr) {
         char nameBuf[128]{};
-        if (GetTrackName) GetTrackName(tr, nameBuf, sizeof(nameBuf));
+        if (GetMasterTrack && tr == GetMasterTrack(0)) {
+            std::snprintf(nameBuf, sizeof(nameBuf), "Master");
+        } else if (GetTrackName) {
+            GetTrackName(tr, nameBuf, sizeof(nameBuf));
+        }
         const std::string nm = nameBuf[0] ? std::string(nameBuf) : "Track";
         if (nm != g_st.trackName) {
             g_st.trackName = nm;
@@ -2603,17 +3137,19 @@ public:
 
         // 预先确保无界面高性能 JSFX 分频/汇合脚本就绪
         EnsureSplitterJsfxInstalled();
+        g_st.drawerWidthDip = StateStore::GetInt("fxstrip_drawer_w_dip", 320, 2200, 920);
 
         if (CommandRegistry::Register(
                 Domain(),
                 "RMF_FXSTRIP_TOGGLE",
                 "RMF：显示/隐藏通道迷你效果链",
-                []() { OpenOrToggleWindow(false, 0); },
+                []() { ToggleDrawerAction(-1); },
                 "🎛️  通道迷你效果链",
                 "🎛️  效果链与拆分器",
                 0,
                 []() -> int {
-                    return (g_st.hwnd && IsWindow(g_st.hwnd) && IsWindowVisible(g_st.hwnd)) ? 1 : 0;
+                    const bool mixerOn = (GetToggleCommandState && GetToggleCommandState(kCmdToggleMixer) == 1);
+                    return (g_st.drawerOpen && mixerOn) ? 1 : 0;
                 }) > 0) {
             ++actions;
         }
@@ -2622,7 +3158,7 @@ public:
                 Domain(),
                 "RMF_FXSTRIP_ROUTING",
                 "RMF：打开拆分器路由视图",
-                []() { OpenOrToggleWindow(true, 1); },
+                []() { OpenDrawer(nullptr, 1); },
                 "🔀  拆分器路由视图",
                 "🎛️  效果链与拆分器",
                 0) > 0) {
@@ -2640,7 +3176,7 @@ public:
                             g_st.selectedSplitterFx = cIdx;
                             InvalidateProfileCache();
                             ProjectContext::RefreshNow();
-                            OpenOrToggleWindow(true, 1);
+                            OpenDrawer(tr, 1);
                         }
                     }
                 },
@@ -2654,7 +3190,7 @@ public:
         ReaperBridge::AddContextGroup("Mixer context", "🎛️  效果链与拆分器");
 
         auto onContextInvalidated = [](const EventPayload&) {
-            if (g_st.hwnd && IsWindow(g_st.hwnd) && IsWindowVisible(g_st.hwnd)) {
+            if (g_st.drawerOpen && g_st.hwnd && IsWindow(g_st.hwnd) && IsWindowVisible(g_st.hwnd)) {
                 ReaperBridge::PostUiTask([]() {
                     if (g_st.hwnd && IsWindow(g_st.hwnd)) InvalidateRect(g_st.hwnd, nullptr, FALSE);
                 });
@@ -2670,27 +3206,27 @@ public:
             Id(),
             "通道迷你效果链 & 拆分器",
             "",
-            []() { OpenOrToggleWindow(true); },
-            "打开工作台",
+            []() { OpenDrawer(nullptr, 0); },
+            "展开抽屉",
         });
-
-        if (StateStore::GetBool("fxstrip_open", false)) {
-            ReaperBridge::PostUiTask([]() { OpenOrToggleWindow(true); });
-        }
 
         res.status = ModHealthStatus::Active;
         res.installedHooks = 0;
         res.registeredActions = actions;
-        res.detail = "Channel FX mini-strip + native Container splitter engine active";
+        res.detail = "Mixer right-drawer Channel FX strip + double-click MCP trigger + Splitter engine active";
         return res;
     }
 
     void OnStateChanged(const StateSnapshot& state) override {
-        g_modEnabled.store(IsEnabledInState(state), std::memory_order_release);
+        const bool next = IsEnabledInState(state);
+        const bool prev = g_modEnabled.exchange(next, std::memory_order_acq_rel);
         g_st.tab = static_cast<ViewTab>(state.GetInt("fxstrip_tab", 0, 1, 0));
+        if (prev != next && !next) {
+            DetachMixerSubclasses(true);
+        }
     }
 
-    void Shutdown(bool /*isProcessTerminating*/) override {
+    void Shutdown(bool isProcessTerminating) override {
         if (evTrack_) { EventBus::Unsubscribe(evTrack_); evTrack_ = 0; }
         if (evFx_) { EventBus::Unsubscribe(evFx_); evFx_ = 0; }
         if (evMidiEd_) { EventBus::Unsubscribe(evMidiEd_); evMidiEd_ = 0; }
@@ -2698,16 +3234,11 @@ public:
             ReaperBridge::RemoveTimerCallback(timerToken_);
             timerToken_ = 0;
         }
-        if (g_st.hwnd && IsWindow(g_st.hwnd)) {
-            if (g_st.docked && DockWindowRemove) {
-                DockWindowRemove(g_st.hwnd);
-            }
-            DestroyWindow(g_st.hwnd);
-        }
-        g_st.hwnd = nullptr;
-        g_st.docked = false;
+        DetachMixerSubclasses(!isProcessTerminating);
         InvalidateProfileCache();
-        g_gdip.Shutdown();
+        if (!isProcessTerminating) {
+            g_gdip.Shutdown();
+        }
     }
 
 private:

@@ -711,6 +711,9 @@ void CloseMidiPanel() {
             DockWindowRemove(h);
         }
         DestroyWindow(h);
+        if (wasDocked && DockWindowRefresh) {
+            DockWindowRefresh();
+        }
     }
 }
 
@@ -819,6 +822,18 @@ LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDCANCEL) {
+                CloseMidiPanel();
+                return 0;
+            }
+            break;
+        case WM_SYSCOMMAND:
+            if ((wParam & 0xFFF0) == SC_CLOSE) {
+                CloseMidiPanel();
+                return 0;
+            }
+            break;
         case WM_CLOSE:
             CloseMidiPanel();
             return 0;
@@ -1061,9 +1076,13 @@ public:
     }
 
     void OnStateChanged(const StateSnapshot& state) override {
-        g_modEnabled.store(IsEnabledInState(state), std::memory_order_release);
+        const bool next = IsEnabledInState(state);
+        const bool prev = g_modEnabled.exchange(next, std::memory_order_acq_rel);
         g_mm.autoHotplug = state.GetBool("midi_mgr_auto_hotplug", true);
         g_mm.deferWhilePlaying = state.GetBool("midi_mgr_defer_play", true);
+        if (prev != next && !next) {
+            CloseMidiPanel();
+        }
     }
 
     void Shutdown(bool /*isProcessTerminating*/) override {

@@ -71,6 +71,41 @@ bool IsClassicWin32Dialog(HWND hwnd) {
     return cls == L"#32770";
 }
 
+bool IsNativeMessageOrTaskDialog(HWND hwnd) {
+    int totalChildren = 0;
+    int btnCount = 0;
+    bool hasMsgText = false;
+    bool onlyStaticAndStdButtons = true;
+
+    for (HWND child = GetWindow(hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        ++totalChildren;
+        const std::wstring cls = ReaperBridge::GetWindowClassWStr(child);
+        // Windows Vista+ TaskDialog / 现代文件对话框（原生 Per-Monitor V2 高 DPI）
+        if (cls == L"DirectUIHWND" || cls == L"DUIViewWndClassName") {
+            return true;
+        }
+        if (cls == L"Static") {
+            const int id = GetDlgCtrlID(child);
+            if (id == 65535 || id == -1) hasMsgText = true;
+            continue;
+        }
+        if (cls == L"Button") {
+            const int id = GetDlgCtrlID(child);
+            const LONG_PTR style = GetWindowLongPtrW(child, GWL_STYLE);
+            const LONG_PTR btnType = style & BS_TYPEMASK;
+            const bool isPush = (btnType == BS_PUSHBUTTON || btnType == BS_DEFPUSHBUTTON);
+            if (isPush && id >= IDOK && id <= IDCONTINUE) {
+                ++btnCount;
+                continue;
+            }
+        }
+        onlyStaticAndStdButtons = false;
+    }
+
+    // 标准 Win32 MessageBoxW（user32!MB_DlgProc 自带高 DPI，且底部灰条按原始模板尺寸自绘）
+    return totalChildren > 0 && onlyStaticAndStdButtons && hasMsgText && btnCount >= 1 && btnCount <= 4;
+}
+
 bool ShouldSkipDialog(HWND hwnd) {
     if (!IsClassicWin32Dialog(hwnd)) return true;
     // 跳过极小工具提示类或未知非 REAPER 进程窗口
@@ -85,6 +120,10 @@ bool ShouldSkipDialog(HWND hwnd) {
         title.find(L"CLAP:") != std::wstring::npos ||
         title.find(L"AU:") != std::wstring::npos ||
         title.find(L"JS:") != std::wstring::npos) {
+        return true;
+    }
+    // 跳过 Windows 原生 MessageBox / TaskDialog，避免破坏系统自绘底部按钮区灰条
+    if (IsNativeMessageOrTaskDialog(hwnd)) {
         return true;
     }
     return false;
