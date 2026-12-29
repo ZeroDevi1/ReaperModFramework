@@ -17,12 +17,14 @@ namespace {
 
 constexpr wchar_t kPropScaledPct[] = L"RMF_HIDPI_SCALED_PCT";
 
-std::atomic<bool> g_modEnabled{true};
-std::atomic<int> g_scalePct{120}; // 默认 120%（可选 100 / 115 / 120 / 130 / 140）
+std::atomic<bool> g_modEnabled{false}; // 默认关闭：REAPER 7.x 原生 Per-Monitor V2 高 DPI 零闪烁；仅按需手动启用
+std::atomic<int> g_scalePct{120};      // 启用后可选 100 / 115 / 120 / 130 / 140
 
 std::mutex g_hidpiMutex;
 std::unordered_set<HWND> g_trackedDialogs;
 std::unordered_map<int, HFONT> g_fontCache;
+HHOOK g_callWndHook = nullptr;
+thread_local bool t_inScalePass = false;
 
 UINT GetWindowDpi(HWND hwnd) noexcept {
     using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
@@ -175,7 +177,7 @@ void ScaleDialogTreeOnce(HWND dlg, double factor, bool isTopLevel) {
         children.push_back({child, rc});
     }
 
-    // 1. 缩放顶层弹窗外框（受限于当前显示器工作区 90%）
+    // 1. 缩放顶层弹窗外框（受限于当前显示器工作区 88%，若已接近工作区则不重复撑大避免偏好设置留白畸形）
     if (isTopLevel) {
         RECT winRc{};
         RECT cliRc{};
@@ -186,24 +188,30 @@ void ScaleDialogTreeOnce(HWND dlg, double factor, bool isTopLevel) {
         const int ncW = curW - (cliRc.right - cliRc.left);
         const int ncH = curH - (cliRc.bottom - cliRc.top);
 
-        int newW = static_cast<int>(std::lround((cliRc.right - cliRc.left) * factor)) + ncW;
-        int newH = static_cast<int>(std::lround((cliRc.bottom - cliRc.top) * factor)) + ncH;
-
         HMONITOR mon = MonitorFromWindow(dlg, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(mon, &mi)) {
-            const int maxW = static_cast<int>((mi.rcWork.right - mi.rcWork.left) * 0.90);
-            const int maxH = static_cast<int>((mi.rcWork.bottom - mi.rcWork.top) * 0.90);
-            newW = (std::min)(newW, maxW);
-            newH = (std::min)(newH, maxH);
-            const int cx = (winRc.left + winRc.right) / 2;
-            const int cy = (winRc.top + winRc.bottom) / 2;
-            const int nx = std::clamp(cx - newW / 2, static_cast<int>(mi.rcWork.left), static_cast<int>(mi.rcWork.right) - newW);
-            const int ny = std::clamp(cy - newH / 2, static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom) - newH);
-            SetWindowPos(dlg, nullptr, nx, ny, newW, newH, SWP_NOZORDER | SWP_NOACTIVATE);
-        } else {
-            SetWindowPos(dlg, nullptr, 0, 0, newW, newH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        const bool hasMon = (GetMonitorInfoW(mon, &mi) != FALSE);
+        const int workW = hasMon ? static_cast<int>(mi.rcWork.right - mi.rcWork.left) : 1920;
+        const int workH = hasMon ? static_cast<int>(mi.rcWork.bottom - mi.rcWork.top) : 1080;
+
+        // 若窗口已占工作区 75% 以上（如已记忆大尺寸的偏好设置窗），保持外框不再二次拉扯
+        if (curW < static_cast<int>(workW * 0.75) && curH < static_cast<int>(workH * 0.75)) {
+            int newW = static_cast<int>(std::lround((cliRc.right - cliRc.left) * factor)) + ncW;
+            int newH = static_cast<int>(std::lround((cliRc.bottom - cliRc.top) * factor)) + ncH;
+            if (hasMon) {
+                const int maxW = static_cast<int>(workW * 0.88);
+                const int maxH = static_cast<int>(workH * 0.88);
+                newW = (std::min)(newW, maxW);
+                newH = (std::min)(newH, maxH);
+                const int cx = (winRc.left + winRc.right) / 2;
+                const int cy = (winRc.top + winRc.bottom) / 2;
+                const int nx = std::clamp(cx - newW / 2, static_cast<int>(mi.rcWork.left), static_cast<int>(mi.rcWork.right) - newW);
+                const int ny = std::clamp(cy - newH / 2, static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom) - newH);
+                SetWindowPos(dlg, nullptr, nx, ny, newW, newH, SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
+                SetWindowPos(dlg, nullptr, 0, 0, newW, newH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
         }
     }
 
@@ -275,75 +283,71 @@ void ScaleDialogTreeOnce(HWND dlg, double factor, bool isTopLevel) {
     RedrawWindow(dlg, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
-void ProcessTrackedDialogsSubpages() {
-    if (!g_modEnabled.load(std::memory_order_acquire)) return;
-    const int pct = g_scalePct.load(std::memory_order_acquire);
-    if (pct <= 102) return;
-    const double factor = static_cast<double>(pct) / 100.0;
-
-    std::vector<HWND> active;
-    {
-        std::lock_guard<std::mutex> lock(g_hidpiMutex);
-        for (auto it = g_trackedDialogs.begin(); it != g_trackedDialogs.end();) {
-            if (!IsWindow(*it)) {
-                it = g_trackedDialogs.erase(it);
-            } else {
-                active.push_back(*it);
-                ++it;
-            }
-        }
-    }
-
-    // 轻量巡检偏好设置等容器内新切换出的嵌套子 #32770 页面
-    for (HWND topDlg : active) {
-        if (!IsWindowVisible(topDlg)) continue;
-        for (HWND child = GetWindow(topDlg, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
-            if (!IsWindowVisible(child)) continue;
-            if (IsClassicWin32Dialog(child)) {
-                if (!GetPropW(child, kPropScaledPct)) {
-                    // 子页在切换到新页面时是 REAPER 按原始 1.0 尺寸创建的，此时等比放大子页外框与内部控件
-                    RECT rc{};
-                    GetWindowRect(child, &rc);
-                    MapWindowPoints(HWND_DESKTOP, topDlg, reinterpret_cast<LPPOINT>(&rc), 2);
-                    const int nw = static_cast<int>(std::lround((rc.right - rc.left) * factor));
-                    const int nh = static_cast<int>(std::lround((rc.bottom - rc.top) * factor));
-                    // 保持子页贴在左侧分类树右侧
-                    RECT topCli{};
-                    GetClientRect(topDlg, &topCli);
-                    const int nx = static_cast<int>(std::lround(rc.left * factor));
-                    const int ny = static_cast<int>(std::lround(rc.top * factor));
-                    const int clampedW = (std::min)(nw, (std::max)(80, static_cast<int>(topCli.right) - nx - 4));
-                    const int clampedH = (std::min)(nh, (std::max)(80, static_cast<int>(topCli.bottom) - ny - 4));
-                    SetWindowPos(child, nullptr, nx, ny, clampedW, clampedH, SWP_NOZORDER | SWP_NOACTIVATE);
-                    ScaleDialogTreeOnce(child, factor, false);
-                }
-            }
-        }
-    }
-}
-
 void ApplyScaleToDialogIfEligible(HWND hwnd) {
     if (!g_modEnabled.load(std::memory_order_acquire)) return;
+    if (t_inScalePass) return;
     const int pct = g_scalePct.load(std::memory_order_acquire);
     if (pct <= 102) return;
     if (ShouldSkipDialog(hwnd)) return;
 
-    // 确认是顶层弹窗（子页由父窗处理）
-    if (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) return;
-
-    {
-        std::lock_guard<std::mutex> lock(g_hidpiMutex);
-        g_trackedDialogs.insert(hwnd);
-    }
-
     const double factor = static_cast<double>(pct) / 100.0;
-    ScaleDialogTreeOnce(hwnd, factor, true);
+    const bool isChild = (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) != 0;
+
+    t_inScalePass = true;
+    if (!isChild) {
+        {
+            std::lock_guard<std::mutex> lock(g_hidpiMutex);
+            g_trackedDialogs.insert(hwnd);
+        }
+        ScaleDialogTreeOnce(hwnd, factor, true);
+    } else {
+        // 动态切换出的嵌套子页（如偏好设置右侧页）：仅在其父顶层窗已被缩放时同步于首次显示前缩放
+        HWND parent = GetParent(hwnd);
+        if (parent && GetPropW(parent, kPropScaledPct) && !GetPropW(hwnd, kPropScaledPct)) {
+            RECT rc{};
+            GetWindowRect(hwnd, &rc);
+            MapWindowPoints(HWND_DESKTOP, parent, reinterpret_cast<LPPOINT>(&rc), 2);
+            const int nw = static_cast<int>(std::lround((rc.right - rc.left) * factor));
+            const int nh = static_cast<int>(std::lround((rc.bottom - rc.top) * factor));
+            RECT topCli{};
+            GetClientRect(parent, &topCli);
+            const int nx = static_cast<int>(std::lround(rc.left * factor));
+            const int ny = static_cast<int>(std::lround(rc.top * factor));
+            const int clampedW = (std::min)(nw, (std::max)(80, static_cast<int>(topCli.right) - nx - 4));
+            const int clampedH = (std::min)(nh, (std::max)(80, static_cast<int>(topCli.bottom) - ny - 4));
+            SetWindowPos(hwnd, nullptr, nx, ny, clampedW, clampedH, SWP_NOZORDER | SWP_NOACTIVATE);
+            ScaleDialogTreeOnce(hwnd, factor, false);
+        }
+    }
+    t_inScalePass = false;
+}
+
+// 同步在首帧绘制前介入 WM_SHOWWINDOW，彻底消除“先闪一下原始窗口再缩放”
+LRESULT CALLBACK PreShowCallWndProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && lParam != 0 && g_modEnabled.load(std::memory_order_acquire) && !t_inScalePass) {
+        const auto* cwp = reinterpret_cast<const CWPSTRUCT*>(lParam);
+        if (cwp->message == WM_SHOWWINDOW && cwp->wParam == TRUE && cwp->lParam == 0 && cwp->hwnd) {
+            if (!GetPropW(cwp->hwnd, kPropScaledPct) && IsClassicWin32Dialog(cwp->hwnd)) {
+                ApplyScaleToDialogIfEligible(cwp->hwnd);
+            }
+        }
+    }
+    return CallNextHookEx(g_callWndHook, nCode, wParam, lParam);
+}
+
+void SyncCallWndHook(bool enable) {
+    if (enable && !g_callWndHook) {
+        g_callWndHook = SetWindowsHookExW(WH_CALLWNDPROC, PreShowCallWndProc, nullptr, GetCurrentThreadId());
+    } else if (!enable && g_callWndHook) {
+        UnhookWindowsHookEx(g_callWndHook);
+        g_callWndHook = nullptr;
+    }
 }
 
 class DialogHiDpiPolishMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "dialog-hidpi-polish"; }
-    const char* DisplayName() const noexcept override { return "原生弹窗高 DPI 清晰缩放"; }
+    const char* DisplayName() const noexcept override { return "旧式弹窗等比缩放（可选兼容）"; }
     ModDomain Domain() const noexcept override { return ModDomain::NativeUi; }
     int Priority() const noexcept override { return 42; }
 
@@ -354,7 +358,7 @@ public:
         if (CommandRegistry::Register(
                 Domain(),
                 "RMF_HIDPI_CYCLE_SCALE",
-                "RMF：切换弹窗高 DPI 缩放倍率（100% / 115% / 120% / 130% / 140%）",
+                "RMF：切换旧式弹窗兼容缩放倍率（100% / 115% / 120% / 130% / 140%）",
                 []() {
                     static constexpr int kSteps[5] = {100, 115, 120, 130, 140};
                     const int cur = g_scalePct.load(std::memory_order_acquire);
@@ -368,13 +372,8 @@ public:
                     StateStore::SetInt("dialog_hidpi_scale_pct", next, true);
                     StateStore::NotifyListeners();
                     EventBus::Publish("ui.dialog_scale_changed", {{"scale_pct", std::to_string(next)}});
-                    if (ShowMessageBox) {
-                        char msg[64]{};
-                        std::snprintf(msg, sizeof(msg), "原生弹窗缩放倍率已设为 %d%%（新打开弹窗生效）", next);
-                        ShowMessageBox(msg, "弹窗高 DPI 缩放", 0);
-                    }
                 },
-                "🔍  切换弹窗缩放倍率",
+                "🔍  切换旧式弹窗缩放倍率",
                 "📐  弹窗列宽",
                 0) > 0) {
             ++actions;
@@ -383,13 +382,13 @@ public:
         if (CommandRegistry::Register(
                 Domain(),
                 "RMF_HIDPI_TOGGLE",
-                "RMF：启用/关闭原生弹窗高 DPI 清晰缩放",
+                "RMF：启用/关闭旧式弹窗兼容缩放（默认关闭，使用 REAPER 原生高 DPI）",
                 []() {
-                    const bool next = !StateStore::GetBool("mod_dialog_hidpi_polish_enabled", true);
-                    StateStore::SetBool("mod_dialog_hidpi_polish_enabled", next, true);
+                    const bool next = !StateStore::GetBool("dialog_hidpi_legacy_scale", false);
+                    StateStore::SetBool("dialog_hidpi_legacy_scale", next, true);
                     StateStore::NotifyListeners();
                 },
-                "🖥️  弹窗高 DPI 清晰缩放",
+                "🖥️  旧式弹窗兼容缩放",
                 "📐  弹窗列宽",
                 0,
                 []() -> int { return g_modEnabled.load(std::memory_order_acquire) ? 1 : 0; }) > 0) {
@@ -397,55 +396,44 @@ public:
         }
 
         observerToken_ = Win32DialogObserver::Subscribe([](const WindowEvent& evt) {
-            if (!g_modEnabled.load(std::memory_order_acquire)) return;
             if (evt.kind == WindowEventKind::Destroyed) {
                 std::lock_guard<std::mutex> lock(g_hidpiMutex);
                 g_trackedDialogs.erase(evt.hwnd);
-                return;
             }
-            if (!evt.isDialog) return;
-            HWND target = evt.hwnd;
-            ReaperBridge::PostUiTask([target]() {
-                if (IsWindow(target) && IsWindowVisible(target)) {
-                    ApplyScaleToDialogIfEligible(target);
-                }
-            });
         });
-
-        timerToken_ = ReaperBridge::AddTimerCallback(ProcessTrackedDialogsSubpages);
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
-            "弹窗高 DPI 清晰缩放",
+            "旧式弹窗兼容缩放",
             "",
             []() {
-                if (int cmd = CommandRegistry::LookupCommandId("RMF_HIDPI_CYCLE_SCALE"); cmd > 0 && Main_OnCommandEx) {
-                    Main_OnCommandEx(cmd, 0, nullptr);
-                }
+                const bool next = !StateStore::GetBool("dialog_hidpi_legacy_scale", false);
+                StateStore::SetBool("dialog_hidpi_legacy_scale", next, true);
+                StateStore::NotifyListeners();
             },
-            "切换倍率",
+            "启用 / 关闭",
         });
 
         res.status = ModHealthStatus::Active;
         res.installedHooks = 0;
         res.registeredActions = actions;
-        res.detail = "Win32 #32770 HiDPI proportional scaler + Preferences subpage tracker active";
+        res.detail = "Opt-in synchronous WM_SHOWWINDOW #32770 HiDPI scaler (default off; REAPER native HiDPI preserved)";
         return res;
     }
 
     void OnStateChanged(const StateSnapshot& state) override {
-        g_modEnabled.store(IsEnabledInState(state), std::memory_order_release);
+        const bool next = state.GetBool("rmf_master_enabled", true) &&
+                          state.GetBool("dialog_hidpi_legacy_scale", false);
+        g_modEnabled.store(next, std::memory_order_release);
         g_scalePct.store(state.GetInt("dialog_hidpi_scale_pct", 100, 160, 120), std::memory_order_release);
+        SyncCallWndHook(next);
     }
 
     void Shutdown(bool /*isProcessTerminating*/) override {
+        SyncCallWndHook(false);
         if (observerToken_) {
             Win32DialogObserver::Unsubscribe(observerToken_);
             observerToken_ = 0;
-        }
-        if (timerToken_) {
-            ReaperBridge::RemoveTimerCallback(timerToken_);
-            timerToken_ = 0;
         }
         {
             std::lock_guard<std::mutex> lock(g_hidpiMutex);
@@ -456,7 +444,6 @@ public:
 
 private:
     Win32DialogObserver::Token observerToken_ = 0;
-    uint64_t timerToken_ = 0;
 };
 
 } // namespace

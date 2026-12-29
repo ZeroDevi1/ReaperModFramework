@@ -1,5 +1,6 @@
 #include "fx_semantic_engine.h"
 #include "fx_splitter_engine.h"
+#include "rmf/hook_registry.h"
 #include "rmf/mod_api.h"
 #include "rmf/native_theme.h"
 
@@ -26,27 +27,26 @@ constexpr wchar_t kWndClass[] = L"RMF_ChannelFxStripWnd";
 constexpr int kCmdToggleMixer = 40078;
 constexpr UINT_PTR kMixerDlgSubclassId = 0x524D464Du;  // 'RMFM'
 constexpr UINT_PTR kMcpDisplaySubclassId = 0x524D4654u; // 'RMFT'
+constexpr UINT_PTR kAnimTimerId = 1001u;
+constexpr ULONGLONG kAnimDurationMs = 135u;
 constexpr double kPi = 3.14159265358979323846;
 
 enum class ViewTab : uint8_t {
-    MiniChain = 0, // 图 2：横向迷你图形化效果链
-    Routing = 1,   // 图 3：原生拆分器与路由拓扑图
+    MiniChain = 0, // 横向硬件微视图效果链
+    Routing = 1,   // 原生拆分器与路由拓扑图
 };
 
 enum class HitKind : uint8_t {
     None = 0,
     TabMini,
     TabRouting,
+    BtnTrackFxBypass,
+    BtnToggleSends,
     BtnAddFx,
     BtnAddSplitter,
     BtnAddSend,
     BtnClose,
     TopChip,
-    StripMute,
-    StripSolo,
-    StripRec,
-    StripPan,
-    StripVol,
     SendSlot,
     CardBypass,
     CardTitle,
@@ -54,6 +54,7 @@ enum class HitKind : uint8_t {
     CardNextPreset,
     CardOpenSplitter,
     CardKnob,
+    CardParamToggle,
     CardEqNode,
     CardDynKnee,
     CardSpaceGraph,
@@ -188,7 +189,7 @@ void DrawTextUtf8(Gdiplus::Graphics& g,
 
 struct StripState {
     HWND hwnd = nullptr;
-    // F3 调音台内嵌右侧抽屉状态（零多余 Docker 标签，随 F3 一同隐藏/显示）
+    // F3 调音台内嵌贴轨滑出抽屉状态（零多余 Docker 标签，底部保留原生轨号切换条，随 F3 同步收起）
     HWND mixerDlgHwnd = nullptr;
     HWND tracksDisplay = nullptr;
     HWND masterDisplay = nullptr;
@@ -196,17 +197,38 @@ struct StripState {
     bool tracksSubclassed = false;
     bool masterSubclassed = false;
     bool drawerOpen = false;
-    bool inRelayout = false;
-    int drawerWidthDip = 920;
+    bool expandRight = true;
+    bool customWidth = false;
+    int drawerWidthDip = 0; // 0 = 自动铺满目标轨外侧工作区
+    bool showSendsCol = true;
     bool pendingOpen = false;
     MediaTrack* pendingOpenTrack = nullptr;
     int pendingOpenTab = -1;
 
-    // 左侧分隔条拖拽与关闭按钮悬停
+    // 滑出动画与锚点跟踪
+    bool animating = false;
+    ULONGLONG animStartMs = 0;
+    int lastAnchorX = -1;
+    int lastAnchorTop = -1;
+    int lastAnchorH = -1;
+
+    // 右侧轨道物理推挤视口状态（tracksDisplay 内 splitX 右侧所有轨按 +drawerW 移位绘制与交互）
+    bool pushShiftActive = false;
+    int pushSplitX = 0;   // tracksDisplay 客户区 X：左侧原位绘制，右侧向右推开 pushDrawerW
+    int pushDrawerW = 0;  // 当前推开像素宽度
+    bool mcpPushCapture = false;
+    HDC mcpBackDc = nullptr;
+    HBITMAP mcpBackBmp = nullptr;
+    HBITMAP mcpBackOldBmp = nullptr;
+    int mcpBackW = 0;
+    int mcpBackH = 0;
+
+    // 外侧分隔条拖拽与悬停态
     bool resizingSplitter = false;
     int splitStartScreenX = 0;
     int splitStartWidthPx = 0;
-    bool hoverClose = false;
+    HitKind hoverKind = HitKind::None;
+    int hoverA = -1;
 
     // 手动双击兜底状态（仅在窗口类未带 CS_DBLCLKS 时启用）
     ULONGLONG lastMcpClickMs = 0;
@@ -219,18 +241,20 @@ struct StripState {
     MediaTrack* track = nullptr;
     MediaTrack* lastObservedSelectedTrack = nullptr;
     std::string trackName;
+    int trackNumber = 0;
     uint32_t trackRgb = 0x5A88C8;
+    bool hasCustomTrackColor = false;
     int selectedSplitterFx = -1;
+    int focusedFxIdx = -1;
 
-    // 滚动状态
+    // 滚动状态与卡片位置索引
     int scrollX = 0;
     int maxScrollX = 0;
     int scrollY = 0;
     int maxScrollY = 0;
+    std::vector<float> cardXOffsets;
 
-    // 实时电平平滑（避免抖动）
-    double meterL = 0.0;
-    double meterR = 0.0;
+    // 动态插件实时 GR 平滑
     std::unordered_map<int, double> smoothedGrDb;
 
     // 交互命中的热点表（每次 Paint 重建）
@@ -257,6 +281,158 @@ struct StripState {
 StripState g_st;
 std::atomic<bool> g_modEnabled{true};
 
+// Win32 系统 API 链式 Hook（用于 REAPERMCPDisplay 零侵入分屏移位：左侧原位 + 中间抽屉 + 右侧推开后续轨）
+HookHandle g_hookBeginPaint{};
+HookHandle g_hookEndPaint{};
+HookHandle g_hookInvalidateRect{};
+HookHandle g_hookGetCursorPos{};
+
+struct McpPaintRedirect {
+    bool active = false;
+    bool hookedBegin = false;
+    HWND targetHwnd = nullptr;
+    HDC realScreenDc = nullptr;
+    int splitX = 0;
+    int drawerW = 0;
+    int clientW = 0;
+    int clientH = 0;
+};
+
+thread_local McpPaintRedirect t_mcpPaint{};
+thread_local int t_shiftCursorX = 0;
+
+struct ScopedCursorShiftX {
+    int prev = 0;
+    explicit ScopedCursorShiftX(int dx) noexcept : prev(t_shiftCursorX) { t_shiftCursorX = dx; }
+    ~ScopedCursorShiftX() noexcept { t_shiftCursorX = prev; }
+};
+
+void ReleaseMcpBackBuffer() noexcept {
+    if (g_st.mcpBackDc) {
+        if (g_st.mcpBackOldBmp) SelectObject(g_st.mcpBackDc, g_st.mcpBackOldBmp);
+        if (g_st.mcpBackBmp) DeleteObject(g_st.mcpBackBmp);
+        DeleteDC(g_st.mcpBackDc);
+    }
+    g_st.mcpBackDc = nullptr;
+    g_st.mcpBackBmp = nullptr;
+    g_st.mcpBackOldBmp = nullptr;
+    g_st.mcpBackW = 0;
+    g_st.mcpBackH = 0;
+}
+
+bool EnsureMcpBackBuffer(HWND hwnd, int w, int h) noexcept {
+    if (w <= 0 || h <= 0) return false;
+    if (g_st.mcpBackDc && g_st.mcpBackBmp && g_st.mcpBackW == w && g_st.mcpBackH == h) {
+        return true;
+    }
+    ReleaseMcpBackBuffer();
+    HDC screenDc = GetDC(hwnd);
+    if (!screenDc) return false;
+    g_st.mcpBackDc = CreateCompatibleDC(screenDc);
+    if (g_st.mcpBackDc) {
+        g_st.mcpBackBmp = CreateCompatibleBitmap(screenDc, w, h);
+        if (g_st.mcpBackBmp) {
+            g_st.mcpBackOldBmp = static_cast<HBITMAP>(SelectObject(g_st.mcpBackDc, g_st.mcpBackBmp));
+            g_st.mcpBackW = w;
+            g_st.mcpBackH = h;
+        } else {
+            DeleteDC(g_st.mcpBackDc);
+            g_st.mcpBackDc = nullptr;
+        }
+    }
+    ReleaseDC(hwnd, screenDc);
+    return g_st.mcpBackDc != nullptr && g_st.mcpBackBmp != nullptr;
+}
+
+bool IsPushShiftActive() noexcept {
+    return g_st.drawerOpen && g_st.pushShiftActive && g_st.pushDrawerW > 0 &&
+           g_st.tracksDisplay && IsWindow(g_st.tracksDisplay);
+}
+
+HDC WINAPI HookedBeginPaint(HWND hwnd, LPPAINTSTRUCT lpPaint) {
+    ScopedHookCall guard(g_hookBeginPaint);
+    auto orig = g_hookBeginPaint.Next<decltype(&BeginPaint)>();
+    HDC realDc = orig ? orig(hwnd, lpPaint) : nullptr;
+    if (guard.ShouldRun() && realDc && lpPaint &&
+        t_mcpPaint.active && hwnd == t_mcpPaint.targetHwnd &&
+        g_st.mcpBackDc && g_st.mcpBackW >= t_mcpPaint.clientW && g_st.mcpBackH >= t_mcpPaint.clientH) {
+        t_mcpPaint.realScreenDc = realDc;
+        t_mcpPaint.hookedBegin = true;
+        // 展开源绘制矩形以覆盖左侧原位轨与被抽屉覆盖的右侧源轨道区
+        const int srcRight = (std::max)(t_mcpPaint.splitX, t_mcpPaint.clientW - t_mcpPaint.drawerW);
+        lpPaint->rcPaint.left = 0;
+        lpPaint->rcPaint.top = 0;
+        lpPaint->rcPaint.right = std::clamp(srcRight, 0, t_mcpPaint.clientW);
+        lpPaint->rcPaint.bottom = t_mcpPaint.clientH;
+        lpPaint->hdc = g_st.mcpBackDc;
+        return g_st.mcpBackDc;
+    }
+    return realDc;
+}
+
+BOOL WINAPI HookedEndPaint(HWND hwnd, const PAINTSTRUCT* lpPaint) {
+    ScopedHookCall guard(g_hookEndPaint);
+    auto orig = g_hookEndPaint.Next<decltype(&EndPaint)>();
+    if (guard.ShouldRun() && lpPaint &&
+        t_mcpPaint.active && t_mcpPaint.hookedBegin && hwnd == t_mcpPaint.targetHwnd &&
+        t_mcpPaint.realScreenDc && g_st.mcpBackDc) {
+        HDC screenDc = t_mcpPaint.realScreenDc;
+        t_mcpPaint.hookedBegin = false;
+
+        // 1. 左侧 [0, splitX)：当前目标轨及其左侧轨道原位显示
+        if (t_mcpPaint.splitX > 0) {
+            BitBlt(screenDc, 0, 0, t_mcpPaint.splitX, t_mcpPaint.clientH,
+                   g_st.mcpBackDc, 0, 0, SRCCOPY);
+        }
+        // 2. 右侧 [splitX + drawerW, clientW)：把原本紧跟目标轨的后续轨物理推挤到抽屉右侧展示
+        const int rightDstX = t_mcpPaint.splitX + t_mcpPaint.drawerW;
+        const int rightW = t_mcpPaint.clientW - rightDstX;
+        if (rightW > 0) {
+            BitBlt(screenDc, rightDstX, 0, rightW, t_mcpPaint.clientH,
+                   g_st.mcpBackDc, t_mcpPaint.splitX, 0, SRCCOPY);
+        }
+
+        PAINTSTRUCT restored = *lpPaint;
+        restored.hdc = screenDc;
+        return orig ? orig(hwnd, &restored) : TRUE;
+    }
+    return orig ? orig(hwnd, lpPaint) : FALSE;
+}
+
+BOOL WINAPI HookedInvalidateRect(HWND hwnd, const RECT* lpRect, BOOL bErase) {
+    ScopedHookCall guard(g_hookInvalidateRect);
+    auto orig = g_hookInvalidateRect.Next<decltype(&InvalidateRect)>();
+    if (!orig) return FALSE;
+    if (guard.ShouldRun() && lpRect && hwnd == g_st.tracksDisplay && IsPushShiftActive()) {
+        // 当 REAPER 刷新被抽屉位置覆盖的右侧源轨道（如 30Hz VU 表/静音/推子拖动）时，同步映射到右侧推挤显示区
+        if (lpRect->right > g_st.pushSplitX) {
+            RECT shifted{};
+            shifted.left = (std::max)(static_cast<int>(lpRect->left), g_st.pushSplitX) + g_st.pushDrawerW;
+            shifted.top = lpRect->top;
+            shifted.right = static_cast<int>(lpRect->right) + g_st.pushDrawerW;
+            shifted.bottom = lpRect->bottom;
+            orig(hwnd, &shifted, FALSE);
+        }
+        if (lpRect->left < g_st.pushSplitX) {
+            RECT leftPart = *lpRect;
+            if (leftPart.right > g_st.pushSplitX) leftPart.right = g_st.pushSplitX;
+            return orig(hwnd, &leftPart, FALSE);
+        }
+        return TRUE;
+    }
+    return orig(hwnd, lpRect, bErase);
+}
+
+BOOL WINAPI HookedGetCursorPos(LPPOINT lpPoint) {
+    ScopedHookCall guard(g_hookGetCursorPos);
+    auto orig = g_hookGetCursorPos.Next<decltype(&GetCursorPos)>();
+    const BOOL ok = orig ? orig(lpPoint) : FALSE;
+    if (ok && lpPoint && guard.ShouldRun() && t_shiftCursorX != 0) {
+        lpPoint->x += t_shiftCursorX;
+    }
+    return ok;
+}
+
 // 前向声明
 void LayoutMixerDrawer();
 void OpenDrawer(MediaTrack* targetTrack = nullptr, int forceTab = -1);
@@ -276,7 +452,77 @@ RECT MakeRect(float x, float y, float w, float h) noexcept {
     };
 }
 
-// 绘制 REAPER 7 原生扁平环状旋钮（中性暗灰圆盘 + 细腻 1px 描边 + 清晰指针与单像素进度弧）
+// 基于当前 REAPER 主题派生深凹仪表井底色（暗色主题微偏冷深炭蓝，亮色主题保持中性深槽）
+rmf::theme::ColorRgb InstrumentWellColor(const rmf::theme::NativePalette& pal) noexcept {
+    if (!pal.isDark) {
+        return rmf::theme::AdjustLuma(pal.wellBg, -8);
+    }
+    const auto base = rmf::theme::AdjustLuma(pal.wellBg, -12);
+    return {
+        static_cast<uint8_t>((std::max)(8, static_cast<int>(base.r) - 2)),
+        static_cast<uint8_t>((std::max)(11, static_cast<int>(base.g) - 1)),
+        static_cast<uint8_t>((std::min)(255, static_cast<int>(base.b) + 4)),
+    };
+}
+
+rmf::theme::ColorRgb DrawerFrameColor(const rmf::theme::NativePalette& pal) noexcept {
+    if (g_st.hasCustomTrackColor) {
+        return rmf::theme::FromRgb24(g_st.trackRgb);
+    }
+    return rmf::theme::MixRgb(pal.accent, pal.borderFocus, 0.55f);
+}
+
+void DrawPowerIcon(Gdiplus::Graphics& g, float cx, float cy, float r, const Gdiplus::Color& col, float strokeW) {
+    Gdiplus::Pen pen(col, strokeW);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawArc(&pen, cx - r, cy - r, r * 2.0f, r * 2.0f, -52.0f, 284.0f);
+    g.DrawLine(&pen, cx, cy - r * 1.12f, cx, cy - r * 0.08f);
+}
+
+void DrawPopoutIcon(Gdiplus::Graphics& g, float x, float y, float sz, const Gdiplus::Color& col, float strokeW) {
+    Gdiplus::Pen pen(col, strokeW);
+    g.DrawRectangle(&pen, x + 1.0f, y + 1.0f, sz - 2.0f, sz - 2.0f);
+    Gdiplus::SolidBrush hdr(col);
+    g.FillRectangle(&hdr, x + 1.0f, y + 1.0f, sz - 2.0f, (std::max)(2.0f, sz * 0.28f));
+}
+
+void DrawSplitterIcon(Gdiplus::Graphics& g, float cx, float cy, float r, const Gdiplus::Color& col, float strokeW) {
+    Gdiplus::Pen pen(col, strokeW);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    const float topY = cy - r * 0.68f;
+    const float midY = cy - r * 0.06f;
+    const float botY = cy + r * 0.56f;
+    const float spread = r * 0.58f;
+    g.DrawLine(&pen, cx, topY, cx, midY);
+    g.DrawLine(&pen, cx - spread, midY, cx + spread, midY);
+    g.DrawLine(&pen, cx - spread, midY, cx - spread, botY);
+    g.DrawLine(&pen, cx, midY, cx, botY);
+    g.DrawLine(&pen, cx + spread, midY, cx + spread, botY);
+
+    Gdiplus::SolidBrush br(col);
+    const float boxW = r * 0.36f;
+    const float boxH = r * 0.28f;
+    g.FillRectangle(&br, cx - boxW * 0.5f, topY - boxH * 0.35f, boxW, boxH);
+    g.FillRectangle(&br, cx - spread - boxW * 0.5f, botY - boxH * 0.2f, boxW, boxH);
+    g.FillRectangle(&br, cx - boxW * 0.5f, botY - boxH * 0.2f, boxW, boxH);
+    g.FillRectangle(&br, cx + spread - boxW * 0.5f, botY - boxH * 0.2f, boxW, boxH);
+}
+
+bool IsBinaryParamText(const std::string& raw) noexcept {
+    std::string lo;
+    lo.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (!std::isspace(c)) lo.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return lo == "on" || lo == "off" || lo == "yes" || lo == "no" ||
+           lo == "enabled" || lo == "disabled" || lo == "bypassed" || lo == "active" ||
+           lo == "inverted" || lo == "normal" || lo == "mono" || lo == "stereo" ||
+           lo == "swapped" || lo == "true" || lo == "false";
+}
+
+// 绘制 REAPER 原生主题驱动的立体拉丝旋钮（暗底投影 + 270° 发光弧 + 微渐变金属帽 + 高对比指针）
 void DrawKnob(Gdiplus::Graphics& g,
               float cx,
               float cy,
@@ -293,49 +539,76 @@ void DrawKnob(Gdiplus::Graphics& g,
     const auto& pal = rmf::theme::CurrentPalette();
     normVal = std::clamp(normVal, 0.0, 1.0);
     const float r = radius;
-    const float arcR = r + static_cast<float>(2.8 * dpi);
+    const float arcR = r + static_cast<float>(3.2 * dpi);
 
     // 顶部参数短名
     Gdiplus::SolidBrush lblBr(PalCol(pal.textSecondary));
     DrawTextUtf8(g, topLabel, labelFont,
-                 Gdiplus::RectF(cx - r * 1.95f, cy - r - static_cast<float>(18.5 * dpi), r * 3.9f, static_cast<float>(14.0 * dpi)),
+                 Gdiplus::RectF(cx - r * 2.1f, cy - r - static_cast<float>(19.5 * dpi), r * 4.2f, static_cast<float>(14.5 * dpi)),
                  lblBr, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentFar);
 
-    // 背景轨道弧（270°）
-    Gdiplus::Pen trackPen(PalCol(pal.border), static_cast<float>(1.8 * dpi));
-    trackPen.SetStartCap(Gdiplus::LineCapFlat);
-    trackPen.SetEndCap(Gdiplus::LineCapFlat);
+    // 背景凹槽轨道弧（270°）
+    const auto grooveCol = rmf::theme::AdjustLuma(pal.wellBg, pal.isDark ? -6 : -14);
+    Gdiplus::Pen trackPen(PalCol(grooveCol), static_cast<float>(2.4 * dpi));
+    trackPen.SetStartCap(Gdiplus::LineCapRound);
+    trackPen.SetEndCap(Gdiplus::LineCapRound);
     g.DrawArc(&trackPen, cx - arcR, cy - arcR, arcR * 2.0f, arcR * 2.0f, 135.0f, 270.0f);
 
-    // 数值高亮弧（克制融入主题）
+    // 主题融合发光进度弧
     const float sweep = static_cast<float>(normVal * 270.0);
     if (sweep > 1.0f) {
-        const auto mixed = rmf::theme::MixRgb(rmf::theme::FromRgb24(accentRgb), pal.accent, 0.45f);
-        Gdiplus::Pen valPen(PalCol(mixed), static_cast<float>(2.0 * dpi));
-        valPen.SetStartCap(Gdiplus::LineCapFlat);
-        valPen.SetEndCap(Gdiplus::LineCapFlat);
+        const auto mixed = rmf::theme::MixRgb(rmf::theme::FromRgb24(accentRgb), pal.accent, 0.50f);
+        if (pal.isDark) {
+            Gdiplus::Pen glowPen(PalCol(mixed, 58), static_cast<float>(4.4 * dpi));
+            glowPen.SetStartCap(Gdiplus::LineCapRound);
+            glowPen.SetEndCap(Gdiplus::LineCapRound);
+            g.DrawArc(&glowPen, cx - arcR, cy - arcR, arcR * 2.0f, arcR * 2.0f, 135.0f, sweep);
+        }
+        Gdiplus::Pen valPen(PalCol(mixed), static_cast<float>(2.4 * dpi));
+        valPen.SetStartCap(Gdiplus::LineCapRound);
+        valPen.SetEndCap(Gdiplus::LineCapRound);
         g.DrawArc(&valPen, cx - arcR, cy - arcR, arcR * 2.0f, arcR * 2.0f, 135.0f, sweep);
     }
 
-    // 扁平原生旋钮本体（零浮夸塑料渐变）
-    Gdiplus::SolidBrush capBr(PalCol(pal.btnBg));
-    g.FillEllipse(&capBr, cx - r, cy - r, r * 2.0f, r * 2.0f);
-    Gdiplus::Pen rimPen(PalCol(rmf::theme::AdjustLuma(pal.wellBg, -6)), static_cast<float>(1.1 * dpi));
-    g.DrawEllipse(&rimPen, cx - r, cy - r, r * 2.0f, r * 2.0f);
+    // 旋钮底部柔和暗影底座
+    Gdiplus::SolidBrush shadowBr(Gdiplus::Color(pal.isDark ? 95 : 42, 0, 0, 0));
+    g.FillEllipse(&shadowBr, cx - r + 0.5f, cy - r + static_cast<float>(1.6 * dpi), r * 2.0f, r * 2.0f);
 
-    // 清晰单线指针
+    // 垂直微渐变金属拉丝帽（严格基于当前 REAPER 主题明暗派生，保留原生质感）
+    const auto capTop = rmf::theme::AdjustLuma(pal.btnActiveBg, pal.isDark ? 16 : 8);
+    const auto capBot = rmf::theme::AdjustLuma(pal.wellBg, pal.isDark ? -2 : -10);
+    Gdiplus::LinearGradientBrush capBr(
+        Gdiplus::PointF(cx, cy - r),
+        Gdiplus::PointF(cx, cy + r),
+        PalCol(capTop),
+        PalCol(capBot));
+    g.FillEllipse(&capBr, cx - r, cy - r, r * 2.0f, r * 2.0f);
+
+    // 旋钮外圈细描边 + 顶部细微金属高光弧
+    Gdiplus::Pen rimPen(PalCol(rmf::theme::AdjustLuma(pal.wellBg, pal.isDark ? -14 : -20)), static_cast<float>(1.15 * dpi));
+    g.DrawEllipse(&rimPen, cx - r, cy - r, r * 2.0f, r * 2.0f);
+    if (pal.isDark) {
+        Gdiplus::Pen bevelPen(Gdiplus::Color(44, 255, 255, 255), static_cast<float>(1.0 * dpi));
+        g.DrawArc(&bevelPen, cx - r + 1.2f, cy - r + 1.2f, (r - 1.2f) * 2.0f, (r - 1.2f) * 2.0f, 205.0f, 130.0f);
+    }
+
+    // 高对比指针线 + 指示端圆点
     const double angleRad = (135.0 + normVal * 270.0) * (kPi / 180.0);
-    const float px0 = cx + static_cast<float>(std::cos(angleRad)) * (r * 0.22f);
-    const float py0 = cy + static_cast<float>(std::sin(angleRad)) * (r * 0.22f);
-    const float px1 = cx + static_cast<float>(std::cos(angleRad)) * (r * 0.86f);
-    const float py1 = cy + static_cast<float>(std::sin(angleRad)) * (r * 0.86f);
-    Gdiplus::Pen ptrPen(PalCol(pal.textPrimary), static_cast<float>(1.6 * dpi));
+    const float cosA = static_cast<float>(std::cos(angleRad));
+    const float sinA = static_cast<float>(std::sin(angleRad));
+    const float px0 = cx + cosA * (r * 0.18f);
+    const float py0 = cy + sinA * (r * 0.18f);
+    const float px1 = cx + cosA * (r * 0.80f);
+    const float py1 = cy + sinA * (r * 0.80f);
+    Gdiplus::Pen ptrPen(PalCol(pal.textPrimary), static_cast<float>(1.8 * dpi));
+    ptrPen.SetStartCap(Gdiplus::LineCapRound);
+    ptrPen.SetEndCap(Gdiplus::LineCapRound);
     g.DrawLine(&ptrPen, px0, py0, px1, py1);
 
-    // 底部读数
+    // 底部精确读数
     Gdiplus::SolidBrush valBr(PalCol(pal.textPrimary));
     DrawTextUtf8(g, botValue, valFont,
-                 Gdiplus::RectF(cx - r * 2.0f, cy + r + static_cast<float>(4.5 * dpi), r * 4.0f, static_cast<float>(14.0 * dpi)),
+                 Gdiplus::RectF(cx - r * 2.2f, cy + r + static_cast<float>(4.8 * dpi), r * 4.4f, static_cast<float>(14.5 * dpi)),
                  valBr, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentNear);
 
     PushHit(MakeRect(cx - r - 6.0f, cy - r - 6.0f, (r + 6.0f) * 2.0f, (r + 6.0f) * 2.0f),
@@ -385,15 +658,18 @@ void DrawEqGraph(Gdiplus::Graphics& g,
                  const Gdiplus::Font& tinyFont,
                  double dpi) {
     const auto& pal = rmf::theme::CurrentPalette();
-    Gdiplus::SolidBrush bgBr(PalCol(pal.wellBg));
-    FillRoundRect(g, plot.X, plot.Y, plot.Width, plot.Height, static_cast<float>(2.0 * dpi), bgBr);
-    Gdiplus::Pen borderPen(PalCol(pal.border), 1.0f);
-    DrawRoundRect(g, plot.X, plot.Y, plot.Width, plot.Height, static_cast<float>(2.0 * dpi), borderPen);
+    const auto wellCol = InstrumentWellColor(pal);
+    Gdiplus::SolidBrush bgBr(PalCol(wellCol));
+    FillRoundRect(g, plot.X, plot.Y, plot.Width, plot.Height, static_cast<float>(3.0 * dpi), bgBr);
+    Gdiplus::Pen borderPen(PalCol(rmf::theme::AdjustLuma(pal.border, pal.isDark ? -6 : 0)), 1.0f);
+    DrawRoundRect(g, plot.X, plot.Y, plot.Width, plot.Height, static_cast<float>(3.0 * dpi), borderPen);
 
-    // 频率网格与 dB 网格
-    Gdiplus::Pen gridPen(PalCol(pal.borderSubtle), 1.0f);
-    Gdiplus::Pen zeroPen(PalCol(pal.border), 1.0f);
-    static constexpr double kGridFreqs[6] = {50, 100, 250, 1000, 4000, 10000};
+    // 对数频率网格与 dB 水平网格
+    const auto fineGridCol = rmf::theme::AdjustLuma(wellCol, pal.isDark ? 14 : -14);
+    const auto majorGridCol = rmf::theme::AdjustLuma(wellCol, pal.isDark ? 24 : -24);
+    Gdiplus::Pen gridPen(PalCol(fineGridCol), 1.0f);
+    Gdiplus::Pen zeroPen(PalCol(majorGridCol), 1.0f);
+    static constexpr double kGridFreqs[8] = {50, 100, 200, 500, 1000, 2000, 5000, 10000};
     for (double gf : kGridFreqs) {
         const float tx = static_cast<float>((std::log10(gf) - std::log10(20.0)) / (std::log10(20000.0) - std::log10(20.0)));
         const float x = plot.X + tx * plot.Width;
@@ -401,8 +677,20 @@ void DrawEqGraph(Gdiplus::Graphics& g,
     }
     const float midY = plot.Y + plot.Height * 0.5f;
     g.DrawLine(&zeroPen, plot.X + 2, midY, plot.X + plot.Width - 2, midY);
-    g.DrawLine(&gridPen, plot.X + 2, plot.Y + plot.Height * 0.25f, plot.X + plot.Width - 2, plot.Y + plot.Height * 0.25f);
-    g.DrawLine(&gridPen, plot.X + 2, plot.Y + plot.Height * 0.75f, plot.X + plot.Width - 2, plot.Y + plot.Height * 0.75f);
+    for (int step : {-2, -1, 1, 2}) {
+        const float gy = midY - static_cast<float>(step) * (plot.Height * 0.153f);
+        if (gy > plot.Y + 4 && gy < plot.Y + plot.Height - 4) {
+            g.DrawLine(&gridPen, plot.X + 2, gy, plot.X + plot.Width - 2, gy);
+        }
+    }
+
+    // 左侧紧凑 dB 刻度（+12 / 0 / -12）
+    Gdiplus::SolidBrush tickBr(PalCol(pal.textMuted, 190));
+    const float tickW = static_cast<float>(26.0 * dpi);
+    const float tickH = static_cast<float>(11.0 * dpi);
+    DrawTextUtf8(g, "+12", tinyFont, Gdiplus::RectF(plot.X + 3, midY - plot.Height * 0.306f - tickH * 0.5f, tickW, tickH), tickBr);
+    DrawTextUtf8(g, "0 dB", tinyFont, Gdiplus::RectF(plot.X + 3, midY - tickH * 0.5f, tickW + 6, tickH), tickBr);
+    DrawTextUtf8(g, "-12", tinyFont, Gdiplus::RectF(plot.X + 3, midY + plot.Height * 0.306f - tickH * 0.5f, tickW, tickH), tickBr);
 
     // 解析各频段实时值（严格过滤未建/禁用频段，实时读取真实滤波形状 Shape）
     struct LiveBand {
@@ -517,37 +805,55 @@ void DrawEqGraph(Gdiplus::Graphics& g,
         fillPath.AddLine(curvePts.back().X, curvePts.back().Y, curvePts.back().X, midY);
         fillPath.CloseFigure();
 
-        Gdiplus::SolidBrush fillBr(PalCol(pal.accent, 38));
+        Gdiplus::LinearGradientBrush fillBr(
+            Gdiplus::PointF(plot.X, plot.Y),
+            Gdiplus::PointF(plot.X, plot.Y + plot.Height),
+            PalCol(pal.accent, pal.isDark ? 68 : 48),
+            PalCol(pal.accent, 14));
         g.FillPath(&fillBr, &fillPath);
 
-        Gdiplus::Pen curvePen(PalCol(pal.textPrimary), static_cast<float>(1.5 * dpi));
+        if (pal.isDark) {
+            Gdiplus::Pen glowPen(PalCol(pal.accent, 64), static_cast<float>(3.6 * dpi));
+            g.DrawLines(&glowPen, curvePts.data(), static_cast<INT>(curvePts.size()));
+        }
+        Gdiplus::Pen curvePen(PalCol(rmf::theme::MixRgb(pal.textPrimary, pal.accent, 0.28f)), static_cast<float>(1.7 * dpi));
         g.DrawLines(&curvePen, curvePts.data(), static_cast<INT>(curvePts.size()));
     }
 
     // 彩色可拖拽频段节点（拖节点改 Freq/Gain，滚轮改 Q）
-    const float nodeR = static_cast<float>(4.4 * dpi);
+    const float nodeR = static_cast<float>(4.5 * dpi);
     for (const auto& lb : live) {
         const double tx = (std::log10(lb.freqHz) - std::log10(20.0)) / (std::log10(20000.0) - std::log10(20.0));
         const float nx = plot.X + static_cast<float>(std::clamp(tx, 0.02, 0.98)) * plot.Width;
         const float ny = std::clamp(midY - static_cast<float>(lb.gainDb / kMaxDispDb) * (plot.Height * 0.46f),
                                     plot.Y + nodeR + 1, plot.Y + plot.Height - nodeR - 1);
 
-        Gdiplus::SolidBrush glowBr(RgbCol(lb.color, 55));
-        g.FillEllipse(&glowBr, nx - nodeR * 1.6f, ny - nodeR * 1.6f, nodeR * 3.2f, nodeR * 3.2f);
+        Gdiplus::SolidBrush glowBr(RgbCol(lb.color, 65));
+        g.FillEllipse(&glowBr, nx - nodeR * 1.7f, ny - nodeR * 1.7f, nodeR * 3.4f, nodeR * 3.4f);
         Gdiplus::SolidBrush dotBr(RgbCol(lb.color));
         g.FillEllipse(&dotBr, nx - nodeR, ny - nodeR, nodeR * 2.0f, nodeR * 2.0f);
-        Gdiplus::Pen ringPen(RgbCol(0xFFFFFF, 210), 1.0f);
+        Gdiplus::Pen ringPen(RgbCol(0xFFFFFF, 220), 1.0f);
         g.DrawEllipse(&ringPen, nx - nodeR, ny - nodeR, nodeR * 2.0f, nodeR * 2.0f);
 
         PushHit(MakeRect(nx - nodeR * 2.4f, ny - nodeR * 2.4f, nodeR * 4.8f, nodeR * 4.8f),
                 HitKind::CardEqNode, fxIdx, lb.bandVecIdx, lb.freqParam, static_cast<double>(lb.gainParam));
     }
 
-    // 底部极简频标
-    Gdiplus::SolidBrush lblBr(RgbCol(0x6D7787));
-    DrawTextUtf8(g, "100", tinyFont, Gdiplus::RectF(plot.X + plot.Width * 0.20f, plot.Y + plot.Height - static_cast<float>(12 * dpi), static_cast<float>(28 * dpi), static_cast<float>(11 * dpi)), lblBr);
-    DrawTextUtf8(g, "1k", tinyFont, Gdiplus::RectF(plot.X + plot.Width * 0.53f, plot.Y + plot.Height - static_cast<float>(12 * dpi), static_cast<float>(24 * dpi), static_cast<float>(11 * dpi)), lblBr);
-    DrawTextUtf8(g, "10k", tinyFont, Gdiplus::RectF(plot.X + plot.Width * 0.85f, plot.Y + plot.Height - static_cast<float>(12 * dpi), static_cast<float>(28 * dpi), static_cast<float>(11 * dpi)), lblBr);
+    // 底部对数频标（50 / 100 / 500 / 1k / 5k / 10k）
+    struct FreqMark { double hz; const char* lbl; };
+    static constexpr FreqMark kMarks[] = {
+        {50, "50"}, {100, "100"}, {500, "500"}, {1000, "1k"}, {5000, "5k"}, {10000, "10k"}
+    };
+    const float fLblY = plot.Y + plot.Height - static_cast<float>(12.5 * dpi);
+    for (const auto& m : kMarks) {
+        const float tx = static_cast<float>((std::log10(m.hz) - std::log10(20.0)) / (std::log10(20000.0) - std::log10(20.0)));
+        const float lx = plot.X + tx * plot.Width;
+        if (lx > plot.X + 26.0f * dpi && lx < plot.X + plot.Width - 16.0f * dpi) {
+            DrawTextUtf8(g, m.lbl, tinyFont,
+                         Gdiplus::RectF(lx - static_cast<float>(14 * dpi), fLblY, static_cast<float>(28 * dpi), static_cast<float>(11.5 * dpi)),
+                         tickBr, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+        }
+    }
 }
 
 void DrawDynamicsGraph(Gdiplus::Graphics& g,
@@ -555,27 +861,40 @@ void DrawDynamicsGraph(Gdiplus::Graphics& g,
                        MediaTrack* track,
                        int fxIdx,
                        const FxSemanticProfile& prof,
+                       const Gdiplus::Font& tinyFont,
                        double dpi) {
     const auto& pal = rmf::theme::CurrentPalette();
-    Gdiplus::SolidBrush bgBr(PalCol(pal.wellBg));
-    FillRoundRect(g, plot.X, plot.Y, plot.Width, plot.Height, static_cast<float>(2.0 * dpi), bgBr);
-    Gdiplus::Pen borderPen(PalCol(pal.border), 1.0f);
-    DrawRoundRect(g, plot.X, plot.Y, plot.Width, plot.Height, static_cast<float>(2.0 * dpi), borderPen);
+    const auto wellCol = InstrumentWellColor(pal);
+    Gdiplus::SolidBrush bgBr(PalCol(wellCol));
+    FillRoundRect(g, plot.X, plot.Y, plot.Width, plot.Height, static_cast<float>(3.0 * dpi), bgBr);
+    Gdiplus::Pen borderPen(PalCol(rmf::theme::AdjustLuma(pal.border, pal.isDark ? -6 : 0)), 1.0f);
+    DrawRoundRect(g, plot.X, plot.Y, plot.Width, plot.Height, static_cast<float>(3.0 * dpi), borderPen);
 
-    const float grBarW = static_cast<float>(9.0 * dpi);
-    const Gdiplus::RectF curveRc(plot.X + 4, plot.Y + 4, plot.Width - grBarW - 10, plot.Height - 8);
+    const float grBarW = static_cast<float>(10.0 * dpi);
+    const Gdiplus::RectF curveRc(plot.X + static_cast<float>(5 * dpi), plot.Y + static_cast<float>(5 * dpi),
+                                 (std::max)(24.0f, plot.Width - grBarW - static_cast<float>(14 * dpi)),
+                                 (std::max)(24.0f, plot.Height - static_cast<float>(14 * dpi)));
 
-    // 4x4 网格 + 1:1 参考对角线
-    Gdiplus::Pen gridPen(PalCol(pal.borderSubtle), 1.0f);
-    for (int i = 1; i < 4; ++i) {
-        const float gx = curveRc.X + curveRc.Width * (i * 0.25f);
-        const float gy = curveRc.Y + curveRc.Height * (i * 0.25f);
+    // 5x5 网格 + 1:1 参考对角线 + -36/-24/-12 刻度
+    const auto fineGridCol = rmf::theme::AdjustLuma(wellCol, pal.isDark ? 15 : -15);
+    const auto majorGridCol = rmf::theme::AdjustLuma(wellCol, pal.isDark ? 26 : -26);
+    Gdiplus::Pen gridPen(PalCol(fineGridCol), 1.0f);
+    for (int i = 1; i < 5; ++i) {
+        const float gx = curveRc.X + curveRc.Width * (i * 0.2f);
+        const float gy = curveRc.Y + curveRc.Height * (i * 0.2f);
         g.DrawLine(&gridPen, gx, curveRc.Y, gx, curveRc.Y + curveRc.Height);
         g.DrawLine(&gridPen, curveRc.X, gy, curveRc.X + curveRc.Width, gy);
     }
-    Gdiplus::Pen refPen(PalCol(pal.border), 1.0f);
+    Gdiplus::Pen refPen(PalCol(majorGridCol), 1.0f);
     refPen.SetDashStyle(Gdiplus::DashStyleDash);
     g.DrawLine(&refPen, curveRc.X, curveRc.Y + curveRc.Height, curveRc.X + curveRc.Width, curveRc.Y);
+
+    Gdiplus::SolidBrush tickBr(PalCol(pal.textMuted, 185));
+    const float th = static_cast<float>(10.0 * dpi);
+    DrawTextUtf8(g, "-36", tinyFont, Gdiplus::RectF(curveRc.X + curveRc.Width * 0.36f - 10, curveRc.Y + curveRc.Height, static_cast<float>(22 * dpi), th), tickBr, Gdiplus::StringAlignmentCenter);
+    DrawTextUtf8(g, "-12", tinyFont, Gdiplus::RectF(curveRc.X + curveRc.Width * 0.78f - 10, curveRc.Y + curveRc.Height, static_cast<float>(22 * dpi), th), tickBr, Gdiplus::StringAlignmentCenter);
+    DrawTextUtf8(g, "-12", tinyFont, Gdiplus::RectF(curveRc.X + 2, curveRc.Y + curveRc.Height * 0.2f - th * 0.5f, static_cast<float>(24 * dpi), th), tickBr);
+    DrawTextUtf8(g, "-36", tinyFont, Gdiplus::RectF(curveRc.X + 2, curveRc.Y + curveRc.Height * 0.6f - th * 0.5f, static_cast<float>(24 * dpi), th), tickBr);
 
     // 读取实时阈值/驱动增益、上限与比率
     const bool isLimiter = (prof.category == FxCategory::Limiter);
@@ -653,15 +972,24 @@ void DrawDynamicsGraph(Gdiplus::Graphics& g,
         }
         pts.push_back({dbToX(inDb), dbToY(outDb)});
     }
-    Gdiplus::Pen curvePen(RgbCol(CategoryAccentRgb(prof.category)), static_cast<float>(2.0 * dpi));
+    const auto lineCol = rmf::theme::MixRgb(rmf::theme::FromRgb24(CategoryAccentRgb(prof.category)), pal.accent, 0.45f);
+    if (pal.isDark) {
+        Gdiplus::Pen glowPen(PalCol(lineCol, 65), static_cast<float>(3.8 * dpi));
+        g.DrawLines(&glowPen, pts.data(), static_cast<INT>(pts.size()));
+    }
+    Gdiplus::Pen curvePen(PalCol(lineCol), static_cast<float>(1.9 * dpi));
     g.DrawLines(&curvePen, pts.data(), static_cast<INT>(pts.size()));
 
     // 拐点圆球 + 注册整块动态曲线画布直接拖拽（横拖调 Threshold/Gain，纵拖调 Ratio/Ceiling）
     const float kx = dbToX(threshDb);
     const float ky = dbToY(isLimiter ? (limiterUsesPositiveGain ? ceilingDb : (std::min)(threshDb, ceilingDb)) : threshDb);
-    const float kr = static_cast<float>(4.0 * dpi);
-    Gdiplus::SolidBrush kBr(PalCol(pal.accent));
+    const float kr = static_cast<float>(4.2 * dpi);
+    Gdiplus::SolidBrush kGlow(PalCol(lineCol, 65));
+    g.FillEllipse(&kGlow, kx - kr * 1.7f, ky - kr * 1.7f, kr * 3.4f, kr * 3.4f);
+    Gdiplus::SolidBrush kBr(PalCol(lineCol));
     g.FillEllipse(&kBr, kx - kr, ky - kr, kr * 2.0f, kr * 2.0f);
+    Gdiplus::Pen kRing(Gdiplus::Color(220, 255, 255, 255), 1.0f);
+    g.DrawEllipse(&kRing, kx - kr, ky - kr, kr * 2.0f, kr * 2.0f);
 
     const int dynXParam = prof.idxThresh;
     const int dynYParam = (prof.category == FxCategory::Limiter) ? prof.idxCeiling : prof.idxRatio;
@@ -670,19 +998,25 @@ void DrawDynamicsGraph(Gdiplus::Graphics& g,
                 HitKind::CardDynKnee, fxIdx, dynXParam, dynYParam);
     }
 
-    // 右侧实时 GR（增益衰减）表
-    const float gx = plot.X + plot.Width - grBarW - 3.0f;
-    const float gy = plot.Y + 4.0f;
-    const float gh = plot.Height - 8.0f;
-    Gdiplus::SolidBrush grBg(RgbCol(0x1E232B));
+    // 右侧分段实时 GR（增益衰减）表
+    const float gx = plot.X + plot.Width - grBarW - static_cast<float>(4.0 * dpi);
+    const float gy = plot.Y + static_cast<float>(5.0 * dpi);
+    const float gh = (std::max)(20.0f, plot.Height - static_cast<float>(10.0 * dpi));
+    Gdiplus::SolidBrush grBg(PalCol(rmf::theme::AdjustLuma(wellCol, pal.isDark ? -4 : -8)));
     g.FillRectangle(&grBg, gx, gy, grBarW, gh);
+    Gdiplus::Pen grBorder(PalCol(fineGridCol), 1.0f);
+    g.DrawRectangle(&grBorder, gx, gy, grBarW, gh);
+    for (int ti = 1; ti < 4; ++ti) {
+        const float ty = gy + gh * (ti * 0.25f);
+        g.DrawLine(&grBorder, gx, ty, gx + grBarW, ty);
+    }
 
     const double grDb = g_st.smoothedGrDb.count(fxIdx) ? g_st.smoothedGrDb[fxIdx] : 0.0;
     const double grNorm = std::clamp(-grDb / 24.0, 0.0, 1.0);
     if (grNorm > 0.005) {
         const float fillH = static_cast<float>(grNorm) * gh;
-        Gdiplus::SolidBrush grFill(RgbCol(prof.category == FxCategory::Limiter ? 0xFF645C : 0x4EA6FF));
-        g.FillRectangle(&grFill, gx + 1.0f, gy, grBarW - 2.0f, fillH);
+        Gdiplus::SolidBrush grFill(prof.category == FxCategory::Limiter ? PalCol(pal.vuHigh) : PalCol(lineCol));
+        g.FillRectangle(&grFill, gx + 1.0f, gy + 1.0f, grBarW - 2.0f, (std::max)(1.0f, fillH - 1.0f));
     }
 }
 
@@ -693,10 +1027,16 @@ void DrawSpaceEnvelopeGraph(Gdiplus::Graphics& g,
                             const FxSemanticProfile& prof,
                             double dpi) {
     const auto& pal = rmf::theme::CurrentPalette();
-    Gdiplus::SolidBrush bgBr(PalCol(pal.wellBg));
-    FillRoundRect(g, plot.X, plot.Y, plot.Width, plot.Height, static_cast<float>(2.0 * dpi), bgBr);
-    Gdiplus::Pen borderPen(PalCol(pal.border), 1.0f);
-    DrawRoundRect(g, plot.X, plot.Y, plot.Width, plot.Height, static_cast<float>(2.0 * dpi), borderPen);
+    const auto wellCol = InstrumentWellColor(pal);
+    Gdiplus::SolidBrush bgBr(PalCol(wellCol));
+    FillRoundRect(g, plot.X, plot.Y, plot.Width, plot.Height, static_cast<float>(3.0 * dpi), bgBr);
+    Gdiplus::Pen borderPen(PalCol(rmf::theme::AdjustLuma(pal.border, pal.isDark ? -6 : 0)), 1.0f);
+    DrawRoundRect(g, plot.X, plot.Y, plot.Width, plot.Height, static_cast<float>(3.0 * dpi), borderPen);
+    Gdiplus::Pen gridPen(PalCol(rmf::theme::AdjustLuma(wellCol, pal.isDark ? 14 : -14)), 1.0f);
+    for (int i = 1; i < 4; ++i) {
+        const float gx = plot.X + plot.Width * (i * 0.25f);
+        g.DrawLine(&gridPen, gx, plot.Y + 2, gx, plot.Y + plot.Height - 2);
+    }
 
     const uint32_t acc = CategoryAccentRgb(prof.category);
     if (prof.category == FxCategory::Delay) {
@@ -753,130 +1093,6 @@ void DrawSpaceEnvelopeGraph(Gdiplus::Graphics& g,
         PushHit(MakeRect(plot.X, plot.Y, plot.Width, plot.Height),
                 HitKind::CardSpaceGraph, fxIdx, sxParam, syParam);
     }
-}
-
-void DrawLeftChannelStrip(Gdiplus::Graphics& g,
-                          const Gdiplus::RectF& rc,
-                          MediaTrack* track,
-                          const Gdiplus::Font& titleFont,
-                          const Gdiplus::Font& smallFont,
-                          double dpi) {
-    const auto& pal = rmf::theme::CurrentPalette();
-    Gdiplus::SolidBrush bgBr(PalCol(pal.panelBg));
-    g.FillRectangle(&bgBr, rc);
-    Gdiplus::Pen divPen(PalCol(pal.border), 1.0f);
-    g.DrawLine(&divPen, rc.X + rc.Width - 1, rc.Y, rc.X + rc.Width - 1, rc.Y + rc.Height);
-
-    if (!track) return;
-
-    const float pad = static_cast<float>(6.0 * dpi);
-    float y = rc.Y + pad + static_cast<float>(2.0 * dpi);
-
-    // 轨色顶部细条（对齐 MCP 轨道色带）
-    Gdiplus::SolidBrush colBar(RgbCol(g_st.trackRgb));
-    g.FillRectangle(&colBar, rc.X, rc.Y, rc.Width - 1, static_cast<float>(3.0 * dpi));
-
-    // M / S / R 三个 REAPER 原生 2px 扁平方形按键
-    const bool muted = GetMediaTrackInfo_Value && GetMediaTrackInfo_Value(track, "B_MUTE") > 0.5;
-    const bool solo = GetMediaTrackInfo_Value && GetMediaTrackInfo_Value(track, "I_SOLO") > 0.5;
-    const bool rec = GetMediaTrackInfo_Value && GetMediaTrackInfo_Value(track, "I_RECARM") > 0.5;
-    const float gap = static_cast<float>(3.0 * dpi);
-    const float btnW = (rc.Width - pad * 2 - gap * 2.0f) / 3.0f;
-    const float btnH = static_cast<float>(20.0 * dpi);
-
-    auto drawToggle = [&](float bx, const char* lbl, bool on, rmf::theme::ColorRgb onCol, HitKind hk) {
-        Gdiplus::SolidBrush br(PalCol(on ? onCol : pal.btnBg));
-        FillRoundRect(g, bx, y, btnW, btnH, static_cast<float>(2.0 * dpi), br);
-        Gdiplus::Pen edge(PalCol(on ? rmf::theme::AdjustLuma(onCol, 28) : pal.border), 1.0f);
-        DrawRoundRect(g, bx, y, btnW, btnH, static_cast<float>(2.0 * dpi), edge);
-        Gdiplus::SolidBrush txtBr(on ? Gdiplus::Color(255, 245, 245, 245) : PalCol(pal.textSecondary));
-        DrawTextUtf8(g, lbl, smallFont, Gdiplus::RectF(bx, y, btnW, btnH), txtBr,
-                     Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
-        PushHit(MakeRect(bx, y, btnW, btnH), hk);
-    };
-    drawToggle(rc.X + pad, "M", muted, pal.muteRed, HitKind::StripMute);
-    drawToggle(rc.X + pad + btnW + gap, "S", solo, pal.soloYellow, HitKind::StripSolo);
-    drawToggle(rc.X + pad + (btnW + gap) * 2.0f, "R", rec, pal.recRed, HitKind::StripRec);
-    y += btnH + static_cast<float>(6.0 * dpi);
-
-    // 声像平衡槽（原生凹槽 + 中心刻线）
-    const double pan = GetMediaTrackInfo_Value ? std::clamp(GetMediaTrackInfo_Value(track, "D_PAN"), -1.0, 1.0) : 0.0;
-    const float panH = static_cast<float>(14.0 * dpi);
-    const Gdiplus::RectF panRc(rc.X + pad, y, rc.Width - pad * 2, panH);
-    Gdiplus::SolidBrush panBg(PalCol(pal.wellBg));
-    FillRoundRect(g, panRc.X, panRc.Y, panRc.Width, panRc.Height, static_cast<float>(2.0 * dpi), panBg);
-    Gdiplus::Pen panEdge(PalCol(pal.border), 1.0f);
-    DrawRoundRect(g, panRc.X, panRc.Y, panRc.Width, panRc.Height, static_cast<float>(2.0 * dpi), panEdge);
-    const float panCenter = panRc.X + panRc.Width * 0.5f;
-    const float panPos = panCenter + static_cast<float>(pan) * (panRc.Width * 0.45f);
-    Gdiplus::SolidBrush panFill(PalCol(pal.accent, 110));
-    g.FillRectangle(&panFill, (std::min)(panCenter, panPos), panRc.Y + 2, std::fabs(panPos - panCenter), panRc.Height - 4);
-    Gdiplus::Pen panPtr(PalCol(pal.textPrimary), static_cast<float>(1.6 * dpi));
-    g.DrawLine(&panPtr, panPos, panRc.Y + 1, panPos, panRc.Y + panRc.Height - 1);
-    PushHit(MakeRect(panRc.X, panRc.Y, panRc.Width, panRc.Height), HitKind::StripPan, 0, 0, 0, pan);
-    y += panH + static_cast<float>(6.0 * dpi);
-
-    // 立体声实时 VU 表（直用主题色）+ 原生矩形推子
-    const float dbLblH = static_cast<float>(17.0 * dpi);
-    const float faderAreaH = (std::max)(40.0f, rc.Y + rc.Height - y - dbLblH - pad - 2.0f);
-    const float meterW = static_cast<float>(6.5 * dpi);
-    const float meterGap = static_cast<float>(2.5 * dpi);
-    const float meterX = rc.X + pad + static_cast<float>(5.0 * dpi);
-
-    auto drawMeterBar = [&](float mx, double linPeak) {
-        Gdiplus::SolidBrush mBg(PalCol(pal.wellBg));
-        g.FillRectangle(&mBg, mx, y, meterW, faderAreaH);
-        const double db = std::clamp(VolLinearToDb(linPeak), -60.0, 6.0);
-        const float norm = static_cast<float>((db + 60.0) / 66.0);
-        if (norm > 0.005f) {
-            const float fillH = norm * faderAreaH;
-            const auto col = (db > -0.2) ? pal.vuHigh : ((db > -9.0) ? pal.vuMid : pal.vuLow);
-            Gdiplus::SolidBrush mFill(PalCol(col));
-            g.FillRectangle(&mFill, mx + 1, y + faderAreaH - fillH, meterW - 2, fillH);
-        }
-    };
-    drawMeterBar(meterX, g_st.meterL);
-    drawMeterBar(meterX + meterW + meterGap, g_st.meterR);
-
-    // 音量推子深槽与 REAPER 扁平矩形推子帽
-    const double volLin = GetMediaTrackInfo_Value ? GetMediaTrackInfo_Value(track, "D_VOL") : 1.0;
-    const double faderN = VolToFaderNorm(volLin);
-    const float faderTrackX = rc.X + rc.Width * 0.65f;
-    Gdiplus::Pen faderRail(PalCol(pal.wellBg), static_cast<float>(3.5 * dpi));
-    g.DrawLine(&faderRail, faderTrackX, y + 3, faderTrackX, y + faderAreaH - 3);
-
-    // 0 dB 刻度线
-    const float zeroY = y + faderAreaH - static_cast<float>((60.0 / 72.0) * faderAreaH);
-    Gdiplus::Pen zeroTick(PalCol(pal.border), 1.0f);
-    g.DrawLine(&zeroTick, faderTrackX - static_cast<float>(9 * dpi), zeroY, faderTrackX + static_cast<float>(9 * dpi), zeroY);
-
-    const float thumbH = static_cast<float>(16.0 * dpi);
-    const float thumbW = static_cast<float>(18.0 * dpi);
-    const float thumbY = std::clamp(y + faderAreaH - static_cast<float>(faderN) * faderAreaH - thumbH * 0.5f,
-                                    y, y + faderAreaH - thumbH);
-    Gdiplus::SolidBrush thumbBr(PalCol(pal.btnActiveBg));
-    FillRoundRect(g, faderTrackX - thumbW * 0.5f, thumbY, thumbW, thumbH, static_cast<float>(1.5 * dpi), thumbBr);
-    Gdiplus::Pen thumbEdge(PalCol(pal.border), 1.0f);
-    DrawRoundRect(g, faderTrackX - thumbW * 0.5f, thumbY, thumbW, thumbH, static_cast<float>(1.5 * dpi), thumbEdge);
-    Gdiplus::Pen thumbLine(PalCol(pal.textPrimary), static_cast<float>(1.2 * dpi));
-    g.DrawLine(&thumbLine, faderTrackX - thumbW * 0.36f, thumbY + thumbH * 0.5f, faderTrackX + thumbW * 0.36f, thumbY + thumbH * 0.5f);
-
-    PushHit(MakeRect(faderTrackX - thumbW * 0.75f, y, thumbW * 1.5f, faderAreaH),
-            HitKind::StripVol, 0, 0, 0, faderN);
-
-    // 底部原生凹槽 dB 读数框
-    const Gdiplus::RectF dbBox(rc.X + pad, y + faderAreaH + 3.0f, rc.Width - pad * 2, dbLblH);
-    Gdiplus::SolidBrush dbBg(PalCol(pal.wellBg));
-    g.FillRectangle(&dbBg, dbBox);
-    Gdiplus::Pen dbEdge(PalCol(pal.borderSubtle), 1.0f);
-    g.DrawRectangle(&dbEdge, dbBox);
-
-    char dbText[32]{};
-    const double dbVal = VolLinearToDb(volLin);
-    if (dbVal <= -110.0) std::snprintf(dbText, sizeof(dbText), "-inf");
-    else std::snprintf(dbText, sizeof(dbText), "%+.1f dB", dbVal);
-    Gdiplus::SolidBrush dbBr(PalCol(pal.textPrimary));
-    DrawTextUtf8(g, dbText, titleFont, dbBox, dbBr, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
 }
 
 // Pro Tools 风格 REAPER 原生纵向发送槽（支持竖拖实时调电平、Shift+单击静音、双击开目标 FX）
@@ -1027,16 +1243,72 @@ void DrawMiniFxChainView(Gdiplus::Graphics& g,
                          double dpi) {
     if (!track || !TrackFX_GetCount) return;
 
+    const auto& pal = rmf::theme::CurrentPalette();
+    // 机架底托微沉，令硬件效果器卡片自然浮起并保留 REAPER 原生灰调
+    Gdiplus::SolidBrush trayBg(PalCol(rmf::theme::AdjustLuma(pal.panelBg, pal.isDark ? -4 : -3)));
+    g.FillRectangle(&trayBg, area);
+
     const int fxCount = TrackFX_GetCount(track);
-    const float pad = static_cast<float>(6.0 * dpi);
-    const float cardGap = static_cast<float>(6.0 * dpi);
+    g_st.cardXOffsets.assign(static_cast<size_t>(fxCount), 0.0f);
+
+    const float pad = static_cast<float>(8.0 * dpi);
+    const float cardGap = static_cast<float>(7.0 * dpi);
     const float sbBarH = static_cast<float>(10.0 * dpi);
-    const float cardH = (std::max)(112.0f, area.Height - pad * 2.0f - sbBarH);
-    const float headerH = static_cast<float>(25.0 * dpi);
+    const float cardH = (std::max)(118.0f, area.Height - pad * 2.0f - sbBarH);
+    const float headerH = static_cast<float>(27.0 * dpi);
 
     // 设置剪裁区，仅绘制可见范围内的卡片
     g.SetClip(area);
 
+    // 空效果链时展示紧凑自解释硬件空槽（零说明文案，拒绝大片死灰空白）
+    if (fxCount == 0) {
+        const float slotW = (std::min)(static_cast<float>(168.0 * dpi), (area.Width - pad * 2.0f - cardGap) * 0.5f);
+        const float slotH = (std::min)(cardH, static_cast<float>(240.0 * dpi));
+        const float slotY = area.Y + pad;
+        auto drawEmptySlot = [&](float sx, const char* label, bool isSplitter, HitKind hk) {
+            if (slotW < static_cast<float>(80 * dpi)) return;
+            const bool hov = (g_st.hoverKind == hk);
+            Gdiplus::SolidBrush sBg(PalCol(hov ? pal.btnBg : pal.wellBg, hov ? 245 : 165));
+            FillRoundRect(g, sx, slotY, slotW, slotH, static_cast<float>(4.5 * dpi), sBg);
+            Gdiplus::Pen dashPen(PalCol(hov ? pal.borderFocus : pal.border), 1.0f);
+            dashPen.SetDashStyle(Gdiplus::DashStyleDash);
+            DrawRoundRect(g, sx, slotY, slotW, slotH, static_cast<float>(4.5 * dpi), dashPen);
+
+            const float cx = sx + slotW * 0.5f;
+            const float cy = slotY + slotH * 0.44f;
+            const float medR = static_cast<float>(22.0 * dpi);
+            Gdiplus::SolidBrush medBg(PalCol(rmf::theme::AdjustLuma(pal.surfaceBg, pal.isDark ? -4 : -4)));
+            g.FillEllipse(&medBg, cx - medR, cy - medR, medR * 2.0f, medR * 2.0f);
+            Gdiplus::Pen medEd(PalCol(hov ? pal.accent : pal.borderSubtle), 1.0f);
+            g.DrawEllipse(&medEd, cx - medR, cy - medR, medR * 2.0f, medR * 2.0f);
+
+            const Gdiplus::Color iconCol = PalCol(hov ? pal.textPrimary : pal.textSecondary);
+            if (isSplitter) {
+                DrawSplitterIcon(g, cx, cy, static_cast<float>(12.0 * dpi), iconCol, static_cast<float>(1.6 * dpi));
+            } else {
+                Gdiplus::Pen plusPen(iconCol, static_cast<float>(1.8 * dpi));
+                plusPen.SetStartCap(Gdiplus::LineCapRound);
+                plusPen.SetEndCap(Gdiplus::LineCapRound);
+                const float pr = static_cast<float>(8.0 * dpi);
+                g.DrawLine(&plusPen, cx - pr, cy, cx + pr, cy);
+                g.DrawLine(&plusPen, cx, cy - pr, cx, cy + pr);
+            }
+
+            Gdiplus::SolidBrush lblBr(PalCol(hov ? pal.textPrimary : pal.textSecondary));
+            DrawTextUtf8(g, label, smallFont,
+                         Gdiplus::RectF(sx + 6, cy + medR + static_cast<float>(10 * dpi), slotW - 12, static_cast<float>(20 * dpi)),
+                         lblBr, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+            PushHit(MakeRect(sx, slotY, slotW, slotH), hk);
+        };
+        drawEmptySlot(area.X + pad, "插入效果器", false, HitKind::BtnAddFx);
+        drawEmptySlot(area.X + pad + slotW + cardGap, "插入拆分器", true, HitKind::BtnAddSplitter);
+        g_st.maxScrollX = 0;
+        g_st.scrollX = 0;
+        g.ResetClip();
+        return;
+    }
+
+    float contentX = pad;
     float curX = area.X + pad - static_cast<float>(g_st.scrollX);
     float totalWidth = pad * 2.0f;
 
@@ -1044,133 +1316,160 @@ void DrawMiniFxChainView(Gdiplus::Graphics& g,
         const FxSemanticProfile& prof = AnalyzeTrackFxCached(track, fx);
         const bool enabled = TrackFX_GetEnabled ? TrackFX_GetEnabled(track, fx) : true;
 
-        float cardW = static_cast<float>(236.0 * dpi);
-        if (prof.category == FxCategory::Eq) cardW = static_cast<float>(312.0 * dpi);
+        float cardW = static_cast<float>(244.0 * dpi);
+        if (prof.category == FxCategory::Eq) cardW = static_cast<float>(342.0 * dpi);
         else if (prof.category == FxCategory::Compressor || prof.category == FxCategory::ExpanderGate || prof.category == FxCategory::Limiter)
-            cardW = static_cast<float>(324.0 * dpi);
+            cardW = static_cast<float>(346.0 * dpi);
         else if (prof.category == FxCategory::Reverb || prof.category == FxCategory::Delay)
-            cardW = static_cast<float>(258.0 * dpi);
+            cardW = static_cast<float>(272.0 * dpi);
         else if (prof.category == FxCategory::SplitterContainer)
-            cardW = static_cast<float>(206.0 * dpi);
+            cardW = static_cast<float>(138.0 * dpi); // Studio One 同款紧凑竖卡
         else if (prof.knobs.empty())
-            cardW = static_cast<float>(146.0 * dpi); // ARA / 零暴露参数插件紧凑窄卡
+            cardW = static_cast<float>(152.0 * dpi);
 
+        g_st.cardXOffsets[static_cast<size_t>(fx)] = contentX;
+        contentX += cardW + cardGap;
         totalWidth += cardW + cardGap;
 
         const float cardY = area.Y + pad;
         if (curX + cardW >= area.X && curX <= area.X + area.Width) {
-            const auto& pal = rmf::theme::CurrentPalette();
-            const uint32_t acc = CategoryAccentRgb(prof.category);
-            // REAPER 原生 2px 微圆角扁平效果槽卡片
-            Gdiplus::SolidBrush cardBg(PalCol(enabled ? pal.surfaceBg : pal.panelBg));
-            FillRoundRect(g, curX, cardY, cardW, cardH, static_cast<float>(2.0 * dpi), cardBg);
-            Gdiplus::Pen cardEdge(PalCol(enabled ? pal.border : pal.borderSubtle), 1.0f);
-            DrawRoundRect(g, curX, cardY, cardW, cardH, static_cast<float>(2.0 * dpi), cardEdge);
+            const float rad = static_cast<float>(4.5 * dpi);
+            const bool isFocused = (g_st.focusedFxIdx == fx);
 
-            // 顶栏（与卡片同源中性灰 + 1px 底分隔线）
-            Gdiplus::SolidBrush hdrBg(PalCol(pal.toolbarBg));
-            g.FillRectangle(&hdrBg, curX + 1, cardY + 1, cardW - 2, headerH - 1);
+            // 分层硬件机架卡片壳体（主题原生灰底微渐变 + 顶边 1px 金属高光 + 清晰外框）
+            const auto baseTop = rmf::theme::AdjustLuma(enabled ? pal.surfaceBg : pal.panelBg, pal.isDark ? 4 : 2);
+            const auto baseBot = rmf::theme::AdjustLuma(enabled ? pal.surfaceBg : pal.panelBg, pal.isDark ? -4 : -3);
+            Gdiplus::LinearGradientBrush cardBg(
+                Gdiplus::PointF(curX, cardY),
+                Gdiplus::PointF(curX, cardY + cardH),
+                PalCol(baseTop),
+                PalCol(baseBot));
+            FillRoundRect(g, curX, cardY, cardW, cardH, rad, cardBg);
+
+            // 顶栏微暗分色区
+            Gdiplus::SolidBrush hdrBg(PalCol(rmf::theme::AdjustLuma(pal.toolbarBg, pal.isDark ? 1 : -1)));
+            FillRoundRect(g, curX + 1.0f, cardY + 1.0f, cardW - 2.0f, headerH, rad - 0.5f, hdrBg);
+            g.FillRectangle(&hdrBg, curX + 1.0f, cardY + headerH * 0.55f, cardW - 2.0f, headerH * 0.45f + 1.0f);
             Gdiplus::Pen hdrDiv(PalCol(pal.borderSubtle), 1.0f);
-            g.DrawLine(&hdrDiv, curX + 1, cardY + headerH, curX + cardW - 1, cardY + headerH);
+            g.DrawLine(&hdrDiv, curX + 1.0f, cardY + headerH, curX + cardW - 1.0f, cardY + headerH);
 
-            // REAPER MCP 同款 3px 左侧启停竖条（替代大圆灯）
-            const float ledW = static_cast<float>(3.5 * dpi);
-            const float ledH = headerH - static_cast<float>(10.0 * dpi);
-            const float ledX = curX + static_cast<float>(7.0 * dpi);
-            const float ledY = cardY + static_cast<float>(5.0 * dpi);
-            Gdiplus::SolidBrush pwrBr(PalCol(enabled ? pal.accent : pal.textMuted));
-            g.FillRectangle(&pwrBr, ledX, ledY, ledW, ledH);
-            PushHit(MakeRect(curX + 2, cardY + 1, static_cast<float>(18 * dpi), headerH - 2),
+            if (pal.isDark) {
+                Gdiplus::Pen hiPen(Gdiplus::Color(22, 255, 255, 255), 1.0f);
+                g.DrawLine(&hiPen, curX + rad, cardY + 1.0f, curX + cardW - rad, cardY + 1.0f);
+            }
+
+            Gdiplus::Pen cardEdge(PalCol(isFocused ? pal.borderFocus : (enabled ? pal.border : pal.borderSubtle)),
+                                  isFocused ? static_cast<float>(1.4 * dpi) : 1.0f);
+            DrawRoundRect(g, curX, cardY, cardW, cardH, rad, cardEdge);
+
+            // 卡片顶栏左侧：矢量 ⏻ 电源启停图标
+            const float pwrCx = curX + static_cast<float>(13.5 * dpi);
+            const float pwrCy = cardY + headerH * 0.5f;
+            const auto pwrCol = enabled ? rmf::theme::MixRgb(rmf::theme::FromRgb24(CategoryAccentRgb(prof.category)), pal.accent, 0.55f)
+                                        : pal.textMuted;
+            DrawPowerIcon(g, pwrCx, pwrCy, static_cast<float>(5.2 * dpi), PalCol(pwrCol), static_cast<float>(1.45 * dpi));
+            PushHit(MakeRect(curX + 2.0f, cardY + 1.0f, static_cast<float>(22.0 * dpi), headerH - 2.0f),
                     HitKind::CardBypass, fx);
 
-            // 极简分类文字标记（无浮夸底色胶囊）
-            const float badgeW = static_cast<float>(34.0 * dpi);
-            const float badgeH = static_cast<float>(14.0 * dpi);
-            const float badgeX = curX + cardW - badgeW - static_cast<float>(40.0 * dpi);
-            const float badgeY = cardY + (headerH - badgeH) * 0.5f;
-            Gdiplus::Pen badgeEdge(PalCol(pal.borderSubtle), 1.0f);
-            g.DrawRectangle(&badgeEdge, badgeX, badgeY, badgeW, badgeH);
-            Gdiplus::SolidBrush badgeTxt(PalCol(enabled ? pal.textSecondary : pal.textMuted));
-            DrawTextUtf8(g, CategoryBadgeText(prof.category), tinyFont,
-                         Gdiplus::RectF(badgeX, badgeY, badgeW, badgeH),
-                         badgeTxt, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+            // 卡片顶栏最右侧：◫ 打开原插件浮窗按钮
+            const float popSz = static_cast<float>(12.0 * dpi);
+            const float popX = curX + cardW - popSz - static_cast<float>(8.0 * dpi);
+            const float popY = cardY + (headerH - popSz) * 0.5f;
+            DrawPopoutIcon(g, popX, popY, popSz, PalCol(enabled ? pal.textSecondary : pal.textMuted), static_cast<float>(1.15 * dpi));
+            PushHit(MakeRect(popX - 4.0f, cardY + 1.0f, popSz + 8.0f, headerH - 2.0f), HitKind::CardTitle, fx);
 
-            // 上下预设箭头
-            const float navBtnW = static_cast<float>(15.0 * dpi);
-            const float navX1 = curX + cardW - navBtnW * 2 - static_cast<float>(6.0 * dpi);
-            const float navX2 = curX + cardW - navBtnW - static_cast<float>(4.0 * dpi);
-            Gdiplus::SolidBrush navTxt(PalCol(pal.textSecondary));
-            DrawTextUtf8(g, "<", smallFont, Gdiplus::RectF(navX1, cardY + 2, navBtnW, headerH - 4), navTxt,
-                         Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
-            DrawTextUtf8(g, ">", smallFont, Gdiplus::RectF(navX2, cardY + 2, navBtnW, headerH - 4), navTxt,
-                         Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
-            PushHit(MakeRect(navX1, cardY + 2, navBtnW, headerH - 4), HitKind::CardPrevPreset, fx);
-            PushHit(MakeRect(navX2, cardY + 2, navBtnW, headerH - 4), HitKind::CardNextPreset, fx);
+            // 中间凹陷预设切换胶囊（宽卡启用，对齐 Studio One 卡片顶栏预设框质感）
+            float titleMaxX = popX - static_cast<float>(6.0 * dpi);
+            if (cardW >= static_cast<float>(220.0 * dpi)) {
+                const float presetW = (std::min)(static_cast<float>(128.0 * dpi), cardW * 0.42f);
+                const float presetH = headerH - static_cast<float>(8.0 * dpi);
+                const float presetX = popX - presetW - static_cast<float>(8.0 * dpi);
+                const float presetY = cardY + (headerH - presetH) * 0.5f;
 
-            // 标题（点击开浮窗）
+                Gdiplus::SolidBrush preBg(PalCol(rmf::theme::AdjustLuma(pal.wellBg, pal.isDark ? -3 : -2)));
+                FillRoundRect(g, presetX, presetY, presetW, presetH, static_cast<float>(2.5 * dpi), preBg);
+                Gdiplus::Pen preEd(PalCol(pal.borderSubtle), 1.0f);
+                DrawRoundRect(g, presetX, presetY, presetW, presetH, static_cast<float>(2.5 * dpi), preEd);
+
+                const float navW = static_cast<float>(14.0 * dpi);
+                Gdiplus::SolidBrush navTxt(PalCol(pal.textSecondary));
+                DrawTextUtf8(g, "<", tinyFont, Gdiplus::RectF(presetX + 1.0f, presetY, navW, presetH), navTxt,
+                             Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+                DrawTextUtf8(g, ">", tinyFont, Gdiplus::RectF(presetX + presetW - navW - 1.0f, presetY, navW, presetH), navTxt,
+                             Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+                PushHit(MakeRect(presetX, presetY - 1.0f, navW + 2.0f, presetH + 2.0f), HitKind::CardPrevPreset, fx);
+                PushHit(MakeRect(presetX + presetW - navW - 2.0f, presetY - 1.0f, navW + 2.0f, presetH + 2.0f), HitKind::CardNextPreset, fx);
+
+                char preBuf[128]{};
+                if (TrackFX_GetPreset) TrackFX_GetPreset(track, fx, preBuf, sizeof(preBuf));
+                const std::string preLbl = preBuf[0] ? std::string(preBuf) : prof.shortTitle;
+                Gdiplus::SolidBrush preTxt(PalCol(enabled ? pal.textSecondary : pal.textMuted));
+                DrawTextUtf8(g, preLbl, tinyFont,
+                             Gdiplus::RectF(presetX + navW, presetY, (std::max)(16.0f, presetW - navW * 2.0f), presetH),
+                             preTxt, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+                titleMaxX = presetX - static_cast<float>(6.0 * dpi);
+            }
+
+            // 插件标题（单击开浮窗）
             Gdiplus::SolidBrush titleBr(PalCol(enabled ? pal.textPrimary : pal.textMuted));
-            const float titleX = curX + static_cast<float>(18.0 * dpi);
-            const float titleW = (std::max)(20.0f, badgeX - titleX - 4.0f);
+            const float titleX = curX + static_cast<float>(24.0 * dpi);
+            const float titleW = (std::max)(20.0f, titleMaxX - titleX);
             DrawTextUtf8(g, prof.shortTitle, titleFont,
-                         Gdiplus::RectF(titleX, cardY + 1, titleW, headerH - 2), titleBr);
-            PushHit(MakeRect(titleX, cardY + 1, titleW, headerH - 2), HitKind::CardTitle, fx);
-            (void)acc;
+                         Gdiplus::RectF(titleX, cardY + 1.0f, titleW, headerH - 2.0f), titleBr);
+            PushHit(MakeRect(titleX, cardY + 1.0f, titleW, headerH - 2.0f), HitKind::CardTitle, fx);
 
             // 卡片主体区域
-            const Gdiplus::RectF body(curX + static_cast<float>(8.0 * dpi),
-                                      cardY + headerH + static_cast<float>(6.0 * dpi),
-                                      cardW - static_cast<float>(16.0 * dpi),
-                                      cardH - headerH - static_cast<float>(12.0 * dpi));
+            const Gdiplus::RectF body(curX + static_cast<float>(9.0 * dpi),
+                                      cardY + headerH + static_cast<float>(7.0 * dpi),
+                                      cardW - static_cast<float>(18.0 * dpi),
+                                      cardH - headerH - static_cast<float>(14.0 * dpi));
 
             if (prof.category == FxCategory::SplitterContainer) {
                 SplitterInfo sp{};
-                if (InspectSplitterContainer(track, fx, sp)) {
-                    const char* modeLbl = sp.mode == SplitterMode::NormalParallel ? "并行拆分" :
-                                          (sp.mode == SplitterMode::ChannelLR ? "L/R 通道" : "多段分频");
-                    char summary[64]{};
+                const bool hasSp = InspectSplitterContainer(track, fx, sp);
+                // Studio One 同款紧凑竖卡：居中深凹圆环 + 矢量分支拓扑图标，点击即刻切入拆分路由视图
+                const float medCx = body.X + body.Width * 0.5f;
+                const float medCy = body.Y + body.Height * 0.45f;
+                const float medR = (std::min)(body.Width * 0.38f, (std::min)(body.Height * 0.32f, static_cast<float>(34.0 * dpi)));
+                const bool hovSp = (g_st.hoverKind == HitKind::CardOpenSplitter && g_st.hoverA == fx);
+
+                Gdiplus::SolidBrush wellBr(PalCol(InstrumentWellColor(pal)));
+                g.FillEllipse(&wellBr, medCx - medR, medCy - medR, medR * 2.0f, medR * 2.0f);
+                Gdiplus::Pen ringPen(PalCol(hovSp ? pal.accent : pal.border), static_cast<float>(2.0 * dpi));
+                g.DrawEllipse(&ringPen, medCx - medR, medCy - medR, medR * 2.0f, medR * 2.0f);
+                DrawSplitterIcon(g, medCx, medCy, medR * 0.54f,
+                                 PalCol(hovSp ? pal.accent : (enabled ? pal.textSecondary : pal.textMuted)),
+                                 static_cast<float>(2.0 * dpi));
+
+                char summary[48]{};
+                if (hasSp) {
+                    const char* modeLbl = sp.mode == SplitterMode::NormalParallel ? "并行" :
+                                          (sp.mode == SplitterMode::ChannelLR ? "L/R" : "分频");
                     std::snprintf(summary, sizeof(summary), "%s · %d 路", modeLbl, sp.splitCount);
-                    Gdiplus::SolidBrush sBr(PalCol(pal.textSecondary));
-                    DrawTextUtf8(g, summary, smallFont, Gdiplus::RectF(body.X, body.Y + 4, body.Width, static_cast<float>(18 * dpi)), sBr);
-
-                    float by = body.Y + static_cast<float>(26 * dpi);
-                    for (int b = 0; b < sp.splitCount; ++b) {
-                        const float barH = static_cast<float>(17 * dpi);
-                        Gdiplus::SolidBrush barBg(PalCol(pal.wellBg));
-                        g.FillRectangle(&barBg, body.X, by, body.Width, barH);
-                        Gdiplus::Pen barEd(PalCol(pal.borderSubtle), 1.0f);
-                        g.DrawRectangle(&barEd, body.X, by, body.Width, barH);
-                        const float n = static_cast<float>(std::clamp((sp.branchGainDb[b] + 60.0) / 72.0, 0.0, 1.0));
-                        Gdiplus::SolidBrush barFg(PalCol(sp.branchMute[b] ? pal.textMuted : pal.accent));
-                        g.FillRectangle(&barFg, body.X + 1, by + barH - static_cast<float>(3 * dpi), (body.Width - 2) * n, static_cast<float>(2.5 * dpi));
-                        char bTxt[32]{};
-                        std::snprintf(bTxt, sizeof(bTxt), "%d   %.1f dB", b + 1, sp.branchGainDb[b]);
-                        Gdiplus::SolidBrush btBr(PalCol(sp.branchMute[b] ? pal.textMuted : pal.textPrimary));
-                        DrawTextUtf8(g, bTxt, tinyFont, Gdiplus::RectF(body.X + 6, by, body.Width - 12, barH - 2), btBr);
-                        by += barH + static_cast<float>(5 * dpi);
-                    }
-
-                    const float btnH = static_cast<float>(22 * dpi);
-                    const float btnY = body.Y + body.Height - btnH - 2;
-                    Gdiplus::SolidBrush openBr(PalCol(pal.btnBg));
-                    FillRoundRect(g, body.X, btnY, body.Width, btnH, static_cast<float>(2 * dpi), openBr);
-                    Gdiplus::Pen openEd(PalCol(pal.border), 1.0f);
-                    DrawRoundRect(g, body.X, btnY, body.Width, btnH, static_cast<float>(2 * dpi), openEd);
-                    Gdiplus::SolidBrush openTxt(PalCol(pal.textPrimary));
-                    DrawTextUtf8(g, "路由视图", smallFont, Gdiplus::RectF(body.X, btnY, body.Width, btnH),
-                                 openTxt, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
-                    PushHit(MakeRect(body.X, btnY, body.Width, btnH), HitKind::CardOpenSplitter, fx);
+                } else {
+                    std::snprintf(summary, sizeof(summary), "路由视图");
                 }
+                const float chipH = static_cast<float>(22.0 * dpi);
+                const float chipY = body.Y + body.Height - chipH - 2.0f;
+                Gdiplus::SolidBrush cBg(PalCol(hovSp ? pal.btnActiveBg : pal.btnBg));
+                FillRoundRect(g, body.X + 2.0f, chipY, body.Width - 4.0f, chipH, static_cast<float>(3.0 * dpi), cBg);
+                Gdiplus::Pen cEd(PalCol(hovSp ? pal.borderFocus : pal.borderSubtle), 1.0f);
+                DrawRoundRect(g, body.X + 2.0f, chipY, body.Width - 4.0f, chipH, static_cast<float>(3.0 * dpi), cEd);
+                Gdiplus::SolidBrush cTxt(PalCol(enabled ? pal.textPrimary : pal.textMuted));
+                DrawTextUtf8(g, summary, tinyFont, Gdiplus::RectF(body.X + 2.0f, chipY, body.Width - 4.0f, chipH),
+                             cTxt, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+                PushHit(MakeRect(body.X, body.Y, body.Width, body.Height), HitKind::CardOpenSplitter, fx);
             } else if (prof.category == FxCategory::Eq) {
                 const bool hasKnobs = !prof.knobs.empty();
-                const float knobRowH = hasKnobs ? static_cast<float>(64.0 * dpi) : 0.0f;
-                const Gdiplus::RectF plot(body.X, body.Y, body.Width, (std::max)(60.0f, body.Height - knobRowH - 4.0f));
+                const float knobRowH = hasKnobs ? static_cast<float>(66.0 * dpi) : 0.0f;
+                const Gdiplus::RectF plot(body.X, body.Y, body.Width, (std::max)(66.0f, body.Height - knobRowH - 5.0f));
                 DrawEqGraph(g, plot, track, fx, prof, tinyFont, dpi);
 
                 if (hasKnobs) {
                     const size_t n = (std::min)(prof.knobs.size(), static_cast<size_t>(4));
                     const float cellW = body.Width / static_cast<float>(n);
-                    const float r = static_cast<float>(13.5 * dpi);
-                    const float cy = plot.Y + plot.Height + knobRowH * 0.52f;
+                    const float r = static_cast<float>(14.0 * dpi);
+                    const float cy = plot.Y + plot.Height + knobRowH * 0.54f;
                     for (size_t i = 0; i < n; ++i) {
                         const auto& k = prof.knobs[i];
                         const double nv = TrackFX_GetParamNormalized ? TrackFX_GetParamNormalized(track, fx, k.paramIdx) : 0.5;
@@ -1181,14 +1480,14 @@ void DrawMiniFxChainView(Gdiplus::Graphics& g,
             } else if (prof.category == FxCategory::Compressor ||
                        prof.category == FxCategory::ExpanderGate ||
                        prof.category == FxCategory::Limiter) {
-                // 经典 Studio One 布局：左 2 旋钮 + 中央曲线与 GR 表 + 右 2~4 旋钮
-                const float sideW = static_cast<float>(66.0 * dpi);
-                const float rightW = prof.knobs.size() > 4 ? static_cast<float>(116.0 * dpi) : sideW;
-                const float plotW = (std::max)(86.0f, body.Width - sideW - rightW - static_cast<float>(12.0 * dpi));
-                const Gdiplus::RectF plot(body.X + sideW + static_cast<float>(6.0 * dpi), body.Y + 2, plotW, body.Height - 4);
-                DrawDynamicsGraph(g, plot, track, fx, prof, dpi);
+                // Studio One 经典三段式布局：左 2 旋钮 + 中央深凹转移曲线与分段 GR 表 + 右 2~4 旋钮
+                const float sideW = static_cast<float>(72.0 * dpi);
+                const float rightW = prof.knobs.size() > 4 ? static_cast<float>(124.0 * dpi) : sideW;
+                const float plotW = (std::max)(92.0f, body.Width - sideW - rightW - static_cast<float>(14.0 * dpi));
+                const Gdiplus::RectF plot(body.X + sideW + static_cast<float>(7.0 * dpi), body.Y + 2.0f, plotW, body.Height - 4.0f);
+                DrawDynamicsGraph(g, plot, track, fx, prof, tinyFont, dpi);
 
-                const float r = static_cast<float>(15.0 * dpi);
+                const float r = static_cast<float>(15.5 * dpi);
                 const float row1Y = body.Y + body.Height * 0.28f;
                 const float row2Y = body.Y + body.Height * 0.76f;
 
@@ -1203,7 +1502,7 @@ void DrawMiniFxChainView(Gdiplus::Graphics& g,
                 drawAt(0, body.X + sideW * 0.5f, row1Y);
                 drawAt(1, body.X + sideW * 0.5f, row2Y);
 
-                const float rx0 = plot.X + plot.Width + static_cast<float>(6.0 * dpi);
+                const float rx0 = plot.X + plot.Width + static_cast<float>(7.0 * dpi);
                 if (prof.knobs.size() <= 4) {
                     drawAt(2, rx0 + rightW * 0.5f, row1Y);
                     drawAt(3, rx0 + rightW * 0.5f, row2Y);
@@ -1214,18 +1513,18 @@ void DrawMiniFxChainView(Gdiplus::Graphics& g,
                     drawAt(5, rx0 + rightW * 0.74f, row2Y);
                 }
             } else if (prof.category == FxCategory::Reverb || prof.category == FxCategory::Delay) {
-                const float graphH = static_cast<float>(56.0 * dpi);
+                const float graphH = static_cast<float>(62.0 * dpi);
                 const Gdiplus::RectF plot(body.X, body.Y, body.Width, graphH);
                 DrawSpaceEnvelopeGraph(g, plot, track, fx, prof, dpi);
 
                 const size_t n = (std::min)(prof.knobs.size(), static_cast<size_t>(6));
                 const int cols = (n <= 4) ? 2 : 3;
                 const int rows = (n <= 2) ? 1 : 2;
-                const float gridTop = body.Y + graphH + static_cast<float>(6.0 * dpi);
-                const float gridH = (std::max)(44.0f, body.Height - graphH - static_cast<float>(6.0 * dpi));
+                const float gridTop = body.Y + graphH + static_cast<float>(7.0 * dpi);
+                const float gridH = (std::max)(46.0f, body.Height - graphH - static_cast<float>(7.0 * dpi));
                 const float cellW = body.Width / static_cast<float>(cols);
                 const float cellH = gridH / static_cast<float>(rows);
-                const float r = static_cast<float>(13.5 * dpi);
+                const float r = static_cast<float>(14.0 * dpi);
 
                 for (size_t i = 0; i < n; ++i) {
                     const int col = static_cast<int>(i) % cols;
@@ -1237,33 +1536,77 @@ void DrawMiniFxChainView(Gdiplus::Graphics& g,
                              tinyFont, tinyFont, dpi, fx, k.paramIdx);
                 }
             } else if (prof.knobs.empty()) {
-                // ARA / 无暴露参数插件（如 Vovious）：原生紧凑直达按钮，零多余占位
-                const float btnH = static_cast<float>(24.0 * dpi);
+                // ARA / 无暴露参数插件：紧凑直达按钮
+                const float btnH = static_cast<float>(26.0 * dpi);
                 const float btnY = body.Y + (body.Height - btnH) * 0.5f;
                 Gdiplus::SolidBrush bBg(PalCol(pal.btnBg));
-                FillRoundRect(g, body.X + 4, btnY, body.Width - 8, btnH, static_cast<float>(2.0 * dpi), bBg);
+                FillRoundRect(g, body.X + 4, btnY, body.Width - 8, btnH, static_cast<float>(3.0 * dpi), bBg);
                 Gdiplus::Pen bEd(PalCol(pal.border), 1.0f);
-                DrawRoundRect(g, body.X + 4, btnY, body.Width - 8, btnH, static_cast<float>(2.0 * dpi), bEd);
+                DrawRoundRect(g, body.X + 4, btnY, body.Width - 8, btnH, static_cast<float>(3.0 * dpi), bEd);
                 Gdiplus::SolidBrush bTxt(PalCol(pal.textPrimary));
                 DrawTextUtf8(g, "打开界面", smallFont, Gdiplus::RectF(body.X + 4, btnY, body.Width - 8, btnH),
                              bTxt, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
                 PushHit(MakeRect(body.X + 4, btnY, body.Width - 8, btnH), HitKind::CardTitle, fx);
             } else {
-                // 通用 / 人声 / 饱和 / 调制旋钮卡片
-                const size_t n = (std::min)(prof.knobs.size(), static_cast<size_t>(6));
-                const int cols = (n <= 4) ? 2 : 3;
-                const int rows = (n <= 2) ? 1 : 2;
-                const float cellW = body.Width / static_cast<float>(cols);
-                const float cellH = body.Height / static_cast<float>(rows);
-                const float r = static_cast<float>(16.0 * dpi);
-                for (size_t i = 0; i < n; ++i) {
-                    const int col = static_cast<int>(i) % cols;
-                    const int row = static_cast<int>(i) / cols;
-                    const auto& k = prof.knobs[i];
-                    const double nv = TrackFX_GetParamNormalized ? TrackFX_GetParamNormalized(track, fx, k.paramIdx) : 0.5;
-                    DrawKnob(g, body.X + cellW * (col + 0.5f), body.Y + cellH * (row + 0.52f), r, nv,
-                             k.accentRgb, k.label, FormatFxParamValue(track, fx, k.paramIdx),
-                             tinyFont, tinyFont, dpi, fx, k.paramIdx);
+                // 通用 / 工具卡片（参照 Studio One Mixtool：连续参数绘金属旋钮，开关参数绘扁平状态键）
+                std::vector<size_t> contIdx;
+                std::vector<size_t> toggleIdx;
+                for (size_t i = 0; i < prof.knobs.size() && i < 6; ++i) {
+                    const std::string fv = FormatFxParamValue(track, fx, prof.knobs[i].paramIdx);
+                    if (IsBinaryParamText(fv)) toggleIdx.push_back(i);
+                    else contIdx.push_back(i);
+                }
+
+                if (!toggleIdx.empty() && !contIdx.empty()) {
+                    const float leftW = body.Width * 0.42f;
+                    const float rightX = body.X + leftW + static_cast<float>(8.0 * dpi);
+                    const float rightW = (std::max)(60.0f, body.Width - leftW - static_cast<float>(8.0 * dpi));
+                    const float cellH = body.Height / static_cast<float>(contIdx.size());
+                    const float r = static_cast<float>(15.5 * dpi);
+                    for (size_t ci = 0; ci < contIdx.size(); ++ci) {
+                        const auto& k = prof.knobs[contIdx[ci]];
+                        const double nv = TrackFX_GetParamNormalized ? TrackFX_GetParamNormalized(track, fx, k.paramIdx) : 0.5;
+                        DrawKnob(g, body.X + leftW * 0.5f, body.Y + cellH * (static_cast<float>(ci) + 0.52f), r, nv,
+                                 k.accentRgb, k.label, FormatFxParamValue(track, fx, k.paramIdx),
+                                 tinyFont, tinyFont, dpi, fx, k.paramIdx);
+                    }
+                    const float tBtnH = static_cast<float>(24.0 * dpi);
+                    const float tGap = static_cast<float>(6.0 * dpi);
+                    const float totalTH = static_cast<float>(toggleIdx.size()) * tBtnH + static_cast<float>(toggleIdx.size() - 1) * tGap;
+                    float ty = body.Y + (std::max)(4.0f, (body.Height - totalTH) * 0.5f);
+                    for (size_t ti : toggleIdx) {
+                        const auto& k = prof.knobs[ti];
+                        const double nv = TrackFX_GetParamNormalized ? TrackFX_GetParamNormalized(track, fx, k.paramIdx) : 0.0;
+                        const bool isOn = nv >= 0.5;
+                        Gdiplus::SolidBrush tbBg(PalCol(isOn ? pal.btnActiveBg : pal.btnBg));
+                        FillRoundRect(g, rightX, ty, rightW, tBtnH, static_cast<float>(3.0 * dpi), tbBg);
+                        Gdiplus::Pen tbEd(PalCol(isOn ? pal.borderFocus : pal.border), 1.0f);
+                        DrawRoundRect(g, rightX, ty, rightW, tBtnH, static_cast<float>(3.0 * dpi), tbEd);
+                        Gdiplus::SolidBrush dotBr(PalCol(isOn ? pal.accent : pal.textMuted));
+                        g.FillRectangle(&dotBr, rightX + 2.0f, ty + 3.0f, static_cast<float>(2.5 * dpi), tBtnH - 6.0f);
+                        Gdiplus::SolidBrush tbTxt(PalCol(isOn ? pal.textPrimary : pal.textSecondary));
+                        DrawTextUtf8(g, k.label, tinyFont,
+                                     Gdiplus::RectF(rightX + static_cast<float>(8 * dpi), ty, rightW - static_cast<float>(12 * dpi), tBtnH),
+                                     tbTxt, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+                        PushHit(MakeRect(rightX, ty, rightW, tBtnH), HitKind::CardParamToggle, fx, k.paramIdx, 0, nv);
+                        ty += tBtnH + tGap;
+                    }
+                } else {
+                    const size_t n = (std::min)(prof.knobs.size(), static_cast<size_t>(6));
+                    const int cols = (n <= 4) ? 2 : 3;
+                    const int rows = (n <= 2) ? 1 : 2;
+                    const float cellW = body.Width / static_cast<float>(cols);
+                    const float cellH = body.Height / static_cast<float>(rows);
+                    const float r = static_cast<float>(16.0 * dpi);
+                    for (size_t i = 0; i < n; ++i) {
+                        const int col = static_cast<int>(i) % cols;
+                        const int row = static_cast<int>(i) / cols;
+                        const auto& k = prof.knobs[i];
+                        const double nv = TrackFX_GetParamNormalized ? TrackFX_GetParamNormalized(track, fx, k.paramIdx) : 0.5;
+                        DrawKnob(g, body.X + cellW * (col + 0.5f), body.Y + cellH * (row + 0.52f), r, nv,
+                                 k.accentRgb, k.label, FormatFxParamValue(track, fx, k.paramIdx),
+                                 tinyFont, tinyFont, dpi, fx, k.paramIdx);
+                    }
                 }
             }
         }
@@ -1276,7 +1619,6 @@ void DrawMiniFxChainView(Gdiplus::Graphics& g,
 
     // 底部原生可拖拽横向滚动条（支持滑块左键拖拽与点击槽位跳转）
     if (g_st.maxScrollX > 0) {
-        const auto& pal = rmf::theme::CurrentPalette();
         const float sbY = area.Y + area.Height - sbBarH;
         const float trackX = area.X + 2.0f;
         const float trackW = (std::max)(40.0f, area.Width - 4.0f);
@@ -1680,76 +2022,96 @@ void PaintStripWindow(HWND hwnd) {
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
         const auto& pal = rmf::theme::CurrentPalette();
+        const auto frameCol = DrawerFrameColor(pal);
         Gdiplus::SolidBrush rootBg(PalCol(pal.panelBg));
         g.FillRectangle(&rootBg, 0, 0, w, h);
 
         Gdiplus::FontFamily fam(L"Microsoft YaHei UI");
-        Gdiplus::Font titleFont(&fam, static_cast<Gdiplus::REAL>(11.5 * dpi), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font smallFont(&fam, static_cast<Gdiplus::REAL>(11.5 * dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font tinyFont(&fam, static_cast<Gdiplus::REAL>(10.4 * dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font titleFont(&fam, static_cast<Gdiplus::REAL>(12.2 * dpi), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font smallFont(&fam, static_cast<Gdiplus::REAL>(12.0 * dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font tinyFont(&fam, static_cast<Gdiplus::REAL>(11.0 * dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
-        const float gripW = static_cast<float>(5.0 * dpi);
-        // 左侧可拖拽分隔条与三点抓手
-        Gdiplus::SolidBrush gripBg(PalCol(pal.toolbarBg));
-        g.FillRectangle(&gripBg, 0.0f, 0.0f, gripW, static_cast<float>(h));
-        Gdiplus::Pen gripDiv(PalCol(pal.border), 1.0f);
-        g.DrawLine(&gripDiv, 0.0f, 0.0f, 0.0f, static_cast<float>(h));
-        Gdiplus::SolidBrush dotBr(PalCol(pal.textMuted, 190));
-        const float dotSz = static_cast<float>(2.0 * dpi);
-        const float midY = static_cast<float>(h) * 0.5f;
-        for (int di = -1; di <= 1; ++di) {
-            g.FillEllipse(&dotBr, (gripW - dotSz) * 0.5f, midY + di * static_cast<float>(6.0 * dpi) - dotSz * 0.5f, dotSz, dotSz);
-        }
+        const float borderW = static_cast<float>(2.0 * dpi);
+        const float gripW = static_cast<float>(6.0 * dpi);
+        const float innerLeft = g_st.expandRight ? (borderW + 1.0f) : (gripW + 1.0f);
+        const float innerRight = g_st.expandRight ? (static_cast<float>(w) - gripW - 1.0f) : (static_cast<float>(w) - borderW - 1.0f);
+        const float innerW = (std::max)(20.0f, innerRight - innerLeft);
 
-        // 紧凑 REAPER 原生顶栏（高 30px * dpi）
-        const float topH = static_cast<float>(30.0 * dpi);
+        // 紧凑顶栏（高 32px * dpi）：REAPER 原生工具栏底 + Studio One 同款插入链胶囊导航条
+        const float topY = borderW;
+        const float topH = static_cast<float>(32.0 * dpi);
         Gdiplus::SolidBrush topBg(PalCol(pal.toolbarBg));
-        g.FillRectangle(&topBg, gripW, 0.0f, static_cast<float>(w) - gripW, topH);
+        g.FillRectangle(&topBg, innerLeft, topY, innerW, topH);
         Gdiplus::Pen topDiv(PalCol(pal.border), 1.0f);
-        g.DrawLine(&topDiv, gripW, topH - 1, static_cast<float>(w), topH - 1);
+        g.DrawLine(&topDiv, innerLeft, topY + topH - 1.0f, innerRight, topY + topH - 1.0f);
 
-        float tx = gripW + static_cast<float>(6.0 * dpi);
-        const float btnY = static_cast<float>(4.0 * dpi);
-        const float btnH = topH - static_cast<float>(8.0 * dpi);
+        float tx = innerLeft + static_cast<float>(6.0 * dpi);
+        const float btnY = topY + static_cast<float>(5.0 * dpi);
+        const float btnH = topH - static_cast<float>(10.0 * dpi);
 
-        // 顶栏右侧原生 × 收起按钮
+        // 顶栏右侧：× 收起按钮 + 紧凑轨道标识芯片
         const float closeW = static_cast<float>(24.0 * dpi);
-        const float closeX = static_cast<float>(w) - static_cast<float>(6.0 * dpi) - closeW;
-        if (g_st.hoverClose) {
-            Gdiplus::SolidBrush hBg(PalCol(rmf::theme::AdjustLuma(pal.btnBg, pal.isDark ? 10 : -10)));
-            FillRoundRect(g, closeX, btnY, closeW, btnH, static_cast<float>(2.0 * dpi), hBg);
+        const float closeX = innerRight - static_cast<float>(6.0 * dpi) - closeW;
+        const bool hovClose = (g_st.hoverKind == HitKind::BtnClose);
+        if (hovClose) {
+            Gdiplus::SolidBrush hBg(PalCol(rmf::theme::AdjustLuma(pal.btnBg, pal.isDark ? 12 : -10)));
+            FillRoundRect(g, closeX, btnY, closeW, btnH, static_cast<float>(2.5 * dpi), hBg);
         }
-        Gdiplus::Pen closePen(PalCol(g_st.hoverClose ? pal.textPrimary : pal.textSecondary), static_cast<float>(1.4 * dpi));
-        const float cx = closeX + closeW * 0.5f;
-        const float cy = btnY + btnH * 0.5f;
-        const float cr = static_cast<float>(4.2 * dpi);
-        g.DrawLine(&closePen, cx - cr, cy - cr, cx + cr, cy + cr);
-        g.DrawLine(&closePen, cx + cr, cy - cr, cx - cr, cy + cr);
+        Gdiplus::Pen closePen(PalCol(hovClose ? pal.textPrimary : pal.textSecondary), static_cast<float>(1.45 * dpi));
+        const float ccx = closeX + closeW * 0.5f;
+        const float ccy = btnY + btnH * 0.5f;
+        const float ccr = static_cast<float>(4.2 * dpi);
+        g.DrawLine(&closePen, ccx - ccr, ccy - ccr, ccx + ccr, ccy + ccr);
+        g.DrawLine(&closePen, ccx + ccr, ccy - ccr, ccx - ccr, ccy + ccr);
         PushHit(MakeRect(closeX, btnY, closeW, btnH), HitKind::BtnClose);
 
-        // 轨道标识槽（左侧 3px 原生轨色条 + 中性暗槽，拒绝色块）
-        const float trW = static_cast<float>(112.0 * dpi);
-        Gdiplus::SolidBrush trBg(PalCol(pal.wellBg));
-        g.FillRectangle(&trBg, tx, btnY, trW, btnH);
-        Gdiplus::Pen trEdge(PalCol(pal.borderSubtle), 1.0f);
-        g.DrawRectangle(&trEdge, tx, btnY, trW, btnH);
-        Gdiplus::SolidBrush trDot(RgbCol(g_st.trackRgb));
-        g.FillRectangle(&trDot, tx + 1, btnY + 1, static_cast<float>(3.0 * dpi), btnH - 2);
-        Gdiplus::SolidBrush trTxt(PalCol(pal.textPrimary));
-        DrawTextUtf8(g, g_st.trackName.empty() ? "未选轨道" : g_st.trackName, smallFont,
-                     Gdiplus::RectF(tx + static_cast<float>(7 * dpi), btnY, trW - static_cast<float>(10 * dpi), btnH), trTxt);
-        tx += trW + static_cast<float>(8.0 * dpi);
+        // 紧凑轨道徽标（右侧紧邻 ×，不抢左端 FX 操作区焦点）
+        std::string trBadge = g_st.trackName.empty() ? "Track" : g_st.trackName;
+        if (g_st.trackNumber > 0) {
+            trBadge = std::to_string(g_st.trackNumber) + " · " + trBadge;
+        }
+        const float trW = (std::min)(static_cast<float>(116.0 * dpi), innerW * 0.24f);
+        const float trX = closeX - static_cast<float>(6.0 * dpi) - trW;
+        if (trX > innerLeft + static_cast<float>(180.0 * dpi)) {
+            Gdiplus::SolidBrush trBg(PalCol(pal.wellBg));
+            FillRoundRect(g, trX, btnY, trW, btnH, static_cast<float>(2.5 * dpi), trBg);
+            Gdiplus::Pen trEdge(PalCol(pal.borderSubtle), 1.0f);
+            DrawRoundRect(g, trX, btnY, trW, btnH, static_cast<float>(2.5 * dpi), trEdge);
+            Gdiplus::SolidBrush trPip(PalCol(frameCol));
+            g.FillRectangle(&trPip, trX + 1.5f, btnY + 2.0f, static_cast<float>(3.0 * dpi), btnH - 4.0f);
+            Gdiplus::SolidBrush trTxt(PalCol(pal.textPrimary));
+            DrawTextUtf8(g, trBadge, tinyFont,
+                         Gdiplus::RectF(trX + static_cast<float>(7.0 * dpi), btnY, trW - static_cast<float>(10.0 * dpi), btnH), trTxt);
+        }
+        const float rightLimitX = (trX > innerLeft + static_cast<float>(180.0 * dpi))
+                                      ? (trX - static_cast<float>(8.0 * dpi))
+                                      : (closeX - static_cast<float>(8.0 * dpi));
 
-        // 原生扁平 2px 工具栏按钮（激活态仅底部 2px 主题细亮条）
+        // 左端：⏻ 整轨 FX 总开关按钮
+        const bool trackFxOn = (!g_st.track || !GetMediaTrackInfo_Value) ? true : (GetMediaTrackInfo_Value(g_st.track, "I_FXEN") != 0.0);
+        const float pwrBtnW = static_cast<float>(24.0 * dpi);
+        {
+            Gdiplus::SolidBrush pBg(PalCol(trackFxOn ? pal.btnBg : pal.wellBg));
+            FillRoundRect(g, tx, btnY, pwrBtnW, btnH, static_cast<float>(2.5 * dpi), pBg);
+            Gdiplus::Pen pEd(PalCol(pal.border), 1.0f);
+            DrawRoundRect(g, tx, btnY, pwrBtnW, btnH, static_cast<float>(2.5 * dpi), pEd);
+            DrawPowerIcon(g, tx + pwrBtnW * 0.5f, btnY + btnH * 0.5f, static_cast<float>(5.0 * dpi),
+                          PalCol(trackFxOn ? pal.accent : pal.textMuted), static_cast<float>(1.45 * dpi));
+            PushHit(MakeRect(tx, btnY, pwrBtnW, btnH), HitKind::BtnTrackFxBypass);
+            tx += pwrBtnW + static_cast<float>(4.0 * dpi);
+        }
+
+        // 原生扁平工具栏按钮（激活态 2px 底部主题细条）
         auto drawTopBtn = [&](const char* label, float bw, bool active, HitKind hk, int a = 0) {
-            if (tx + bw > closeX - static_cast<float>(6 * dpi)) return;
-            Gdiplus::SolidBrush br(PalCol(active ? pal.btnActiveBg : pal.btnBg));
-            FillRoundRect(g, tx, btnY, bw, btnH, static_cast<float>(2.0 * dpi), br);
+            if (tx + bw > rightLimitX) return;
+            const bool hov = (g_st.hoverKind == hk);
+            Gdiplus::SolidBrush br(PalCol(active ? pal.btnActiveBg : (hov ? rmf::theme::AdjustLuma(pal.btnBg, pal.isDark ? 8 : -6) : pal.btnBg)));
+            FillRoundRect(g, tx, btnY, bw, btnH, static_cast<float>(2.5 * dpi), br);
             Gdiplus::Pen ed(PalCol(active ? pal.borderFocus : pal.border), 1.0f);
-            DrawRoundRect(g, tx, btnY, bw, btnH, static_cast<float>(2.0 * dpi), ed);
+            DrawRoundRect(g, tx, btnY, bw, btnH, static_cast<float>(2.5 * dpi), ed);
             if (active) {
                 Gdiplus::SolidBrush bar(PalCol(pal.accent));
-                g.FillRectangle(&bar, tx + 1, btnY + btnH - static_cast<float>(2 * dpi), bw - 2, static_cast<float>(2 * dpi));
+                g.FillRectangle(&bar, tx + 2.0f, btnY + btnH - static_cast<float>(2.0 * dpi), bw - 4.0f, static_cast<float>(2.0 * dpi));
             }
             Gdiplus::SolidBrush tbr(PalCol(active ? pal.textPrimary : pal.textSecondary));
             DrawTextUtf8(g, label, smallFont, Gdiplus::RectF(tx, btnY, bw, btnH), tbr,
@@ -1757,53 +2119,85 @@ void PaintStripWindow(HWND hwnd) {
             PushHit(MakeRect(tx, btnY, bw, btnH), hk, a);
             tx += bw + static_cast<float>(4.0 * dpi);
         };
-        drawTopBtn("效果链", static_cast<float>(58 * dpi), g_st.tab == ViewTab::MiniChain, HitKind::TabMini);
-        drawTopBtn("拆分路由", static_cast<float>(66 * dpi), g_st.tab == ViewTab::Routing, HitKind::TabRouting);
-        tx += static_cast<float>(5.0 * dpi);
-        drawTopBtn("+ 插入", static_cast<float>(56 * dpi), false, HitKind::BtnAddFx);
-        drawTopBtn("+ 发送", static_cast<float>(56 * dpi), false, HitKind::BtnAddSend);
-        drawTopBtn("+ 拆分器", static_cast<float>(68 * dpi), false, HitKind::BtnAddSplitter);
+        drawTopBtn("插入 ▾", static_cast<float>(54 * dpi), false, HitKind::BtnAddFx);
+        drawTopBtn("拆分路由", static_cast<float>(62 * dpi), g_st.tab == ViewTab::Routing, HitKind::TabRouting);
+        drawTopBtn("发送", static_cast<float>(44 * dpi), g_st.showSendsCol && g_st.tab == ViewTab::MiniChain, HitKind::BtnToggleSends);
 
-        // 当前轨 FX 插槽条（REAPER MCP FX 槽风格：2px 扁平框 + 左侧 2px 状态竖条）
+        // 中部：Studio One 同款 FX 链胶囊导航条（点击即刻滚到对应效果器卡并聚焦）
         if (g_st.track && TrackFX_GetCount) {
             const int fxCount = TrackFX_GetCount(g_st.track);
-            tx += static_cast<float>(6.0 * dpi);
-            for (int fx = 0; fx < fxCount && tx + static_cast<float>(46 * dpi) < closeX - static_cast<float>(8 * dpi); ++fx) {
+            if (fxCount > 0) {
+                tx += static_cast<float>(5.0 * dpi);
+                Gdiplus::Pen sepPen(PalCol(pal.borderSubtle), 1.0f);
+                g.DrawLine(&sepPen, tx - static_cast<float>(3.0 * dpi), btnY + 2.0f,
+                           tx - static_cast<float>(3.0 * dpi), btnY + btnH - 2.0f);
+            }
+            for (int fx = 0; fx < fxCount && tx + static_cast<float>(46 * dpi) < rightLimitX; ++fx) {
                 const auto& prof = AnalyzeTrackFxCached(g_st.track, fx);
                 const bool en = TrackFX_GetEnabled ? TrackFX_GetEnabled(g_st.track, fx) : true;
-                const float maxRem = (std::max)(24.0f, closeX - static_cast<float>(8 * dpi) - tx);
+                const bool isFoc = (g_st.focusedFxIdx == fx);
+                const bool hovChip = (g_st.hoverKind == HitKind::TopChip && g_st.hoverA == fx);
+                const float maxRem = (std::max)(24.0f, rightLimitX - tx);
                 const float chipW = (std::min)(maxRem,
-                                               (std::min)(static_cast<float>(98.0 * dpi),
+                                               (std::min)(static_cast<float>(104.0 * dpi),
                                                           static_cast<float>(24.0 * dpi + prof.shortTitle.size() * 6.0 * dpi)));
-                Gdiplus::SolidBrush cBr(PalCol(en ? pal.btnBg : pal.wellBg));
-                g.FillRectangle(&cBr, tx, btnY, chipW, btnH);
-                Gdiplus::Pen cEd(PalCol(pal.borderSubtle), 1.0f);
-                g.DrawRectangle(&cEd, tx, btnY, chipW, btnH);
-                Gdiplus::SolidBrush cLed(PalCol(en ? pal.accent : pal.textMuted));
-                g.FillRectangle(&cLed, tx + 1, btnY + 2, static_cast<float>(2.5 * dpi), btnH - 4);
+                Gdiplus::SolidBrush cBr(PalCol(isFoc ? pal.btnActiveBg : (hovChip ? pal.btnBg : (en ? pal.wellBg : pal.panelBg))));
+                FillRoundRect(g, tx, btnY, chipW, btnH, static_cast<float>(3.0 * dpi), cBr);
+                Gdiplus::Pen cEd(PalCol(isFoc ? pal.borderFocus : pal.borderSubtle), 1.0f);
+                DrawRoundRect(g, tx, btnY, chipW, btnH, static_cast<float>(3.0 * dpi), cEd);
+                const auto pipCol = en ? rmf::theme::MixRgb(rmf::theme::FromRgb24(CategoryAccentRgb(prof.category)), pal.accent, 0.55f)
+                                       : pal.textMuted;
+                Gdiplus::SolidBrush cLed(PalCol(pipCol));
+                g.FillRectangle(&cLed, tx + 2.0f, btnY + 3.0f, static_cast<float>(2.5 * dpi), btnH - 6.0f);
                 Gdiplus::SolidBrush ctBr(PalCol(en ? pal.textPrimary : pal.textMuted));
-                DrawTextUtf8(g, prof.shortTitle, tinyFont, Gdiplus::RectF(tx + static_cast<float>(6 * dpi), btnY, chipW - static_cast<float>(8 * dpi), btnH),
+                DrawTextUtf8(g, prof.shortTitle, tinyFont,
+                             Gdiplus::RectF(tx + static_cast<float>(7.0 * dpi), btnY, chipW - static_cast<float>(10.0 * dpi), btnH),
                              ctBr, Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentCenter);
                 PushHit(MakeRect(tx, btnY, chipW, btnH), HitKind::TopChip, fx);
-                tx += chipW + static_cast<float>(3.0 * dpi);
+                tx += chipW + static_cast<float>(4.0 * dpi);
             }
         }
 
-        // 主体区域（避开左侧 5px 拖拽分隔条）
-        const Gdiplus::RectF bodyRc(gripW, topH, (std::max)(10.0f, static_cast<float>(w) - gripW), (std::max)(10.0f, static_cast<float>(h) - topH));
+        // 主体区域（保留底部 2px 轨色外框空间）
+        const float bodyY = topY + topH;
+        const float bodyH = (std::max)(10.0f, static_cast<float>(h) - bodyY - borderW);
+        const Gdiplus::RectF bodyRc(innerLeft, bodyY, innerW, bodyH);
         if (g_st.tab == ViewTab::MiniChain) {
-            const float stripW = static_cast<float>(96.0 * dpi);
-            const float sendsW = static_cast<float>(128.0 * dpi);
-            DrawLeftChannelStrip(g, Gdiplus::RectF(bodyRc.X, bodyRc.Y, stripW, bodyRc.Height),
-                                 g_st.track, titleFont, smallFont, dpi);
-            DrawLeftSendsStrip(g, Gdiplus::RectF(bodyRc.X + stripW, bodyRc.Y, sendsW, bodyRc.Height),
-                               g_st.track, titleFont, smallFont, tinyFont, dpi);
-            const float leftTotal = stripW + sendsW;
-            DrawMiniFxChainView(g, Gdiplus::RectF(bodyRc.X + leftTotal, bodyRc.Y, (std::max)(10.0f, bodyRc.Width - leftTotal), bodyRc.Height),
+            float leftUsed = 0.0f;
+            if (g_st.showSendsCol && bodyRc.Width >= static_cast<float>(260.0 * dpi)) {
+                const float sendsW = static_cast<float>(124.0 * dpi);
+                DrawLeftSendsStrip(g, Gdiplus::RectF(bodyRc.X, bodyRc.Y, sendsW, bodyRc.Height),
+                                   g_st.track, titleFont, smallFont, tinyFont, dpi);
+                leftUsed = sendsW;
+            }
+            DrawMiniFxChainView(g, Gdiplus::RectF(bodyRc.X + leftUsed, bodyRc.Y, (std::max)(10.0f, bodyRc.Width - leftUsed), bodyRc.Height),
                                 g_st.track, titleFont, smallFont, tinyFont, dpi);
         } else {
             DrawRoutingSplitterView(g, bodyRc, g_st.track, titleFont, smallFont, tinyFont, dpi);
         }
+
+        // 外侧可拖拽调宽抓手（向右展开时位于最右缘，向左翻转时位于最左缘）
+        const float gripX = g_st.expandRight ? (static_cast<float>(w) - gripW) : 0.0f;
+        Gdiplus::SolidBrush gripBg(PalCol(pal.toolbarBg));
+        g.FillRectangle(&gripBg, gripX, borderW, gripW, static_cast<float>(h) - borderW * 2.0f);
+        Gdiplus::Pen gripLine(PalCol(pal.borderSubtle), 1.0f);
+        const float sepLineX = g_st.expandRight ? gripX : (gripW - 1.0f);
+        g.DrawLine(&gripLine, sepLineX, borderW, sepLineX, static_cast<float>(h) - borderW);
+        Gdiplus::SolidBrush dotBr(PalCol(pal.textMuted, 200));
+        const float dotSz = static_cast<float>(2.0 * dpi);
+        const float midY = static_cast<float>(h) * 0.5f;
+        for (int di = -1; di <= 1; ++di) {
+            g.FillEllipse(&dotBr, gripX + (gripW - dotSz) * 0.5f,
+                          midY + di * static_cast<float>(6.0 * dpi) - dotSz * 0.5f, dotSz, dotSz);
+        }
+
+        // 抽屉外框：Studio One 风格轨色细框（克制 1.6px，与左侧原生轨条浑然一体）+ 贴轨侧 3px 轨色连接带
+        const float connX = g_st.expandRight ? 0.0f : (static_cast<float>(w) - static_cast<float>(3.0 * dpi));
+        Gdiplus::SolidBrush connBr(PalCol(frameCol));
+        g.FillRectangle(&connBr, connX, 0.0f, static_cast<float>(3.0 * dpi), static_cast<float>(h));
+
+        Gdiplus::Pen framePen(PalCol(frameCol, 225), static_cast<float>(1.6 * dpi));
+        g.DrawRectangle(&framePen, 0.8f, 0.8f, static_cast<float>(w) - 1.6f, static_cast<float>(h) - 1.6f);
     }
 
     BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
@@ -1982,6 +2376,61 @@ void ShowSendSlotMenu(HWND hwnd, MediaTrack* track, int sendIdx, int sx, int sy)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+void ShowQuickInsertFxMenu(HWND hwnd, MediaTrack* track, int sx, int sy) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    static constexpr const char* kQuickFx[] = {
+        "ReaEQ", "ReaComp", "ReaLimit", "ReaGate", "ReaDelay", "ReaVerbate"
+    };
+    for (int i = 0; i < 6; ++i) {
+        AppendMenuW(menu, MF_STRING, 100 + i, ReaperBridge::Utf8ToWide(kQuickFx[i]).c_str());
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 200, L"插入原生拆分器 (2 路并行)");
+    AppendMenuW(menu, MF_STRING, 201, L"插入原生分频拆分器 (3 段频率)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 300, L"打开 FX 浏览器…");
+
+    NativeUi::PreparePopup(hwnd, menu);
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, hwnd, nullptr);
+    DestroyMenu(menu);
+
+    if (cmd >= 100 && cmd < 106 && track && TrackFX_AddByName) {
+        ScopedUndoBlock undo("RMF：插入效果器");
+        const int idx = TrackFX_AddByName(track, kQuickFx[cmd - 100], false, -1);
+        if (idx >= 0) {
+            g_st.tab = ViewTab::MiniChain;
+            g_st.focusedFxIdx = idx;
+            InvalidateProfileCache();
+            ProjectContext::RefreshNow();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    } else if ((cmd == 200 || cmd == 201) && track) {
+        const SplitterMode mode = (cmd == 201) ? SplitterMode::FrequencyBands : SplitterMode::NormalParallel;
+        const int cnt = (cmd == 201) ? 3 : 2;
+        const int cIdx = InsertSplitterOnTrack(track, mode, cnt);
+        if (cIdx >= 0) {
+            g_st.selectedSplitterFx = cIdx;
+            g_st.focusedFxIdx = cIdx;
+            g_st.tab = ViewTab::MiniChain;
+            InvalidateProfileCache();
+            ProjectContext::RefreshNow();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+    } else if (cmd == 300 && Main_OnCommandEx) {
+        Main_OnCommandEx(40271, 0, nullptr);
+    }
+}
+
+bool IsPointOnOuterResizeGrip(HWND hwnd, int mx) noexcept {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    const int w = rc.right - rc.left;
+    const int gripPx = static_cast<int>(std::lround(7.0 * GetDpiScale(hwnd)));
+    return g_st.expandRight ? (mx >= w - gripPx && mx <= w) : (mx >= 0 && mx < gripPx);
+}
+
 LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_ERASEBKGND:
@@ -1992,13 +2441,23 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case WM_SIZE:
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        case WM_TIMER:
+            if (wParam == kAnimTimerId) {
+                if (!g_st.drawerOpen || !g_st.animating) {
+                    KillTimer(hwnd, kAnimTimerId);
+                    g_st.animating = false;
+                } else {
+                    LayoutMixerDrawer();
+                }
+                return 0;
+            }
+            break;
         case WM_SETCURSOR: {
             if (LOWORD(lParam) == HTCLIENT) {
                 POINT pt{};
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
-                const int gripPx = static_cast<int>(std::lround(6.0 * GetDpiScale(hwnd)));
-                if (g_st.resizingSplitter || (pt.x >= 0 && pt.x < gripPx)) {
+                if (g_st.resizingSplitter || IsPointOnOuterResizeGrip(hwnd, pt.x)) {
                     SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                     return TRUE;
                 }
@@ -2055,11 +2514,13 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             SetFocus(hwnd);
             const int mx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
             const int my = static_cast<int>(static_cast<short>(HIWORD(lParam)));
-            const int gripPx = static_cast<int>(std::lround(6.0 * GetDpiScale(hwnd)));
-            if (mx >= 0 && mx < gripPx) {
+            if (IsPointOnOuterResizeGrip(hwnd, mx)) {
+                g_st.animating = false;
+                KillTimer(hwnd, kAnimTimerId);
                 g_st.resizingSplitter = true;
-                POINT sp{};
-                GetCursorPos(&sp);
+                g_st.customWidth = true;
+                POINT sp{mx, my};
+                ClientToScreen(hwnd, &sp);
                 g_st.splitStartScreenX = sp.x;
                 RECT cur{};
                 GetClientRect(hwnd, &cur);
@@ -2075,19 +2536,40 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 case HitKind::BtnClose:
                     CloseDrawer(true);
                     return 0;
+                case HitKind::BtnTrackFxBypass:
+                    if (tr && GetMediaTrackInfo_Value && SetMediaTrackInfo_Value) {
+                        ScopedUndoBlock undo("RMF：切换整轨 FX 旁通");
+                        const bool curOn = GetMediaTrackInfo_Value(tr, "I_FXEN") != 0.0;
+                        SetMediaTrackInfo_Value(tr, "I_FXEN", curOn ? 0.0 : 1.0);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                    return 0;
+                case HitKind::BtnToggleSends:
+                    if (g_st.tab != ViewTab::MiniChain) {
+                        g_st.tab = ViewTab::MiniChain;
+                        g_st.showSendsCol = true;
+                    } else {
+                        g_st.showSendsCol = !g_st.showSendsCol;
+                    }
+                    StateStore::SetBool("fxstrip_show_sends", g_st.showSendsCol, true);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
                 case HitKind::TabMini:
                     g_st.tab = ViewTab::MiniChain;
                     StateStore::SetInt("fxstrip_tab", 0, true);
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 case HitKind::TabRouting:
-                    g_st.tab = ViewTab::Routing;
-                    StateStore::SetInt("fxstrip_tab", 1, true);
+                    g_st.tab = (g_st.tab == ViewTab::Routing) ? ViewTab::MiniChain : ViewTab::Routing;
+                    StateStore::SetInt("fxstrip_tab", g_st.tab == ViewTab::Routing ? 1 : 0, true);
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
-                case HitKind::BtnAddFx:
-                    if (Main_OnCommandEx) Main_OnCommandEx(40271, 0, nullptr); // View: Show FX browser window
+                case HitKind::BtnAddFx: {
+                    POINT sp{hz->rc.left, hz->rc.bottom};
+                    ClientToScreen(hwnd, &sp);
+                    ShowQuickInsertFxMenu(hwnd, tr, sp.x, sp.y);
                     return 0;
+                }
                 case HitKind::BtnAddSend: {
                     POINT sp{mx, my};
                     ClientToScreen(hwnd, &sp);
@@ -2102,46 +2584,43 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                         const int cIdx = InsertSplitterOnTrack(tr, SplitterMode::NormalParallel, 2);
                         if (cIdx >= 0) {
                             g_st.selectedSplitterFx = cIdx;
+                            g_st.focusedFxIdx = cIdx;
                             g_st.tab = ViewTab::Routing;
                             InvalidateProfileCache();
                             InvalidateRect(hwnd, nullptr, FALSE);
                         }
                     }
                     return 0;
-                case HitKind::TopChip:
-                    if (g_st.tab == ViewTab::MiniChain) {
-                        g_st.scrollX = std::clamp(hz->a * 240, 0, g_st.maxScrollX);
-                    } else if (tr) {
+                case HitKind::TopChip: {
+                    g_st.focusedFxIdx = hz->a;
+                    if (tr) {
                         SplitterInfo sp{};
-                        if (InspectSplitterContainer(tr, hz->a, sp)) g_st.selectedSplitterFx = hz->a;
+                        if (g_st.tab == ViewTab::Routing && InspectSplitterContainer(tr, hz->a, sp)) {
+                            g_st.selectedSplitterFx = hz->a;
+                        } else {
+                            g_st.tab = ViewTab::MiniChain;
+                            if (hz->a >= 0 && hz->a < static_cast<int>(g_st.cardXOffsets.size())) {
+                                const int target = static_cast<int>(std::lround(g_st.cardXOffsets[static_cast<size_t>(hz->a)] - 8.0f * GetDpiScale(hwnd)));
+                                g_st.scrollX = std::clamp(target, 0, g_st.maxScrollX);
+                            } else {
+                                g_st.scrollX = std::clamp(hz->a * 260, 0, g_st.maxScrollX);
+                            }
+                        }
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
-                case HitKind::StripMute:
-                    if (tr && GetMediaTrackInfo_Value && SetMediaTrackInfo_Value) {
-                        ScopedUndoBlock undo("RMF：切换轨道静音");
-                        SetMediaTrackInfo_Value(tr, "B_MUTE", GetMediaTrackInfo_Value(tr, "B_MUTE") > 0.5 ? 0.0 : 1.0);
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                    }
-                    return 0;
-                case HitKind::StripSolo:
-                    if (tr && GetMediaTrackInfo_Value && SetMediaTrackInfo_Value) {
-                        ScopedUndoBlock undo("RMF：切换轨道独奏");
-                        SetMediaTrackInfo_Value(tr, "I_SOLO", GetMediaTrackInfo_Value(tr, "I_SOLO") > 0.5 ? 0.0 : 2.0);
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                    }
-                    return 0;
-                case HitKind::StripRec:
-                    if (tr && GetMediaTrackInfo_Value && SetMediaTrackInfo_Value) {
-                        ScopedUndoBlock undo("RMF：切换轨道录音预备");
-                        SetMediaTrackInfo_Value(tr, "I_RECARM", GetMediaTrackInfo_Value(tr, "I_RECARM") > 0.5 ? 0.0 : 1.0);
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                    }
-                    return 0;
+                }
                 case HitKind::CardBypass:
                     if (tr && TrackFX_GetEnabled && TrackFX_SetEnabled) {
                         ScopedUndoBlock undo("RMF：切换效果器旁通");
                         TrackFX_SetEnabled(tr, hz->a, !TrackFX_GetEnabled(tr, hz->a));
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                    return 0;
+                case HitKind::CardParamToggle:
+                    if (tr && TrackFX_SetParamNormalized) {
+                        ScopedUndoBlock undo("RMF：切换效果器开关参数");
+                        TrackFX_SetParamNormalized(tr, hz->a, hz->b, hz->aux >= 0.5 ? 0.0 : 1.0);
                         InvalidateRect(hwnd, nullptr, FALSE);
                     }
                     return 0;
@@ -2162,6 +2641,7 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     return 0;
                 case HitKind::CardOpenSplitter:
                     g_st.selectedSplitterFx = hz->a;
+                    g_st.focusedFxIdx = hz->a;
                     g_st.tab = ViewTab::Routing;
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
@@ -2253,8 +2733,6 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 case HitKind::CardEqNode:
                 case HitKind::CardDynKnee:
                 case HitKind::CardSpaceGraph:
-                case HitKind::StripVol:
-                case HitKind::StripPan:
                 case HitKind::SendSlot:
                 case HitKind::SplitBranchGain:
                 case HitKind::GraphBranchMiniGain:
@@ -2292,19 +2770,22 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             const int mx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
             const int my = static_cast<int>(static_cast<short>(HIWORD(lParam)));
             if (g_st.resizingSplitter) {
-                POINT sp{};
-                GetCursorPos(&sp);
+                POINT sp{mx, my};
+                ClientToScreen(hwnd, &sp);
                 const double dpi = GetDpiScale(hwnd);
-                const int nextPx = g_st.splitStartWidthPx + (g_st.splitStartScreenX - sp.x);
-                g_st.drawerWidthDip = std::clamp(static_cast<int>(std::lround(nextPx / dpi)), 320, 2200);
+                const int deltaX = g_st.expandRight ? (sp.x - g_st.splitStartScreenX) : (g_st.splitStartScreenX - sp.x);
+                const int nextPx = g_st.splitStartWidthPx + deltaX;
+                g_st.drawerWidthDip = std::clamp(static_cast<int>(std::lround(nextPx / dpi)), 320, 2600);
                 LayoutMixerDrawer();
                 return 0;
             }
             if (!g_st.dragging) {
                 const HitZone* hz = FindHitAt(mx, my);
-                const bool hc = (hz && hz->kind == HitKind::BtnClose);
-                if (hc != g_st.hoverClose) {
-                    g_st.hoverClose = hc;
+                const HitKind nextKind = hz ? hz->kind : HitKind::None;
+                const int nextA = hz ? hz->a : -1;
+                if (nextKind != g_st.hoverKind || nextA != g_st.hoverA) {
+                    g_st.hoverKind = nextKind;
+                    g_st.hoverA = nextA;
                     TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
                     TrackMouseEvent(&tme);
                     InvalidateRect(hwnd, nullptr, FALSE);
@@ -2376,18 +2857,6 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     }
                     break;
                 }
-                case HitKind::StripVol: {
-                    const RECT& r = g_st.dragHit.rc;
-                    const double norm = 1.0 - std::clamp(static_cast<double>(my - r.top) / (std::max)(1.0, static_cast<double>(r.bottom - r.top)), 0.0, 1.0);
-                    if (SetMediaTrackInfo_Value) SetMediaTrackInfo_Value(tr, "D_VOL", FaderNormToVol(norm));
-                    break;
-                }
-                case HitKind::StripPan: {
-                    const RECT& r = g_st.dragHit.rc;
-                    const double t = std::clamp(static_cast<double>(mx - r.left) / (std::max)(1.0, static_cast<double>(r.right - r.left)), 0.0, 1.0);
-                    if (SetMediaTrackInfo_Value) SetMediaTrackInfo_Value(tr, "D_PAN", t * 2.0 - 1.0);
-                    break;
-                }
                 case HitKind::SendSlot: {
                     // Pro Tools 风格：向上拖增大发送电平，向下拖减小（按住 Shift 精调）
                     const double dy = static_cast<double>(g_st.dragStartPt.y - my) / (125.0 * dpi) * scale;
@@ -2433,8 +2902,9 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
         }
         case WM_MOUSELEAVE:
-            if (g_st.hoverClose) {
-                g_st.hoverClose = false;
+            if (g_st.hoverKind != HitKind::None) {
+                g_st.hoverKind = HitKind::None;
+                g_st.hoverA = -1;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -2442,7 +2912,7 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (g_st.resizingSplitter) {
                 g_st.resizingSplitter = false;
                 if (GetCapture() == hwnd) ReleaseCapture();
-                StateStore::SetInt("fxstrip_drawer_w_dip", g_st.drawerWidthDip, true);
+                StateStore::SetInt("fxstrip_drawer_w_dip", g_st.customWidth ? g_st.drawerWidthDip : 0, true);
                 return 0;
             }
             if (g_st.dragging) {
@@ -2468,7 +2938,7 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case WM_CAPTURECHANGED:
             if (g_st.resizingSplitter) {
                 g_st.resizingSplitter = false;
-                StateStore::SetInt("fxstrip_drawer_w_dip", g_st.drawerWidthDip, true);
+                StateStore::SetInt("fxstrip_drawer_w_dip", g_st.customWidth ? g_st.drawerWidthDip : 0, true);
                 return 0;
             }
             if (g_st.dragging) {
@@ -2488,17 +2958,17 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case WM_LBUTTONDBLCLK: {
             const int mx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
             const int my = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+            // 双击外侧调宽抓手：一键恢复自动铺满剩余宽度
+            if (IsPointOnOuterResizeGrip(hwnd, mx)) {
+                g_st.customWidth = false;
+                g_st.drawerWidthDip = 0;
+                StateStore::SetInt("fxstrip_drawer_w_dip", 0, true);
+                LayoutMixerDrawer();
+                return 0;
+            }
             const HitZone* hz = FindHitAt(mx, my);
             if (!hz || !g_st.track) return 0;
-            if (hz->kind == HitKind::StripVol && SetMediaTrackInfo_Value) {
-                ScopedUndoBlock undo("RMF：轨道音量归零");
-                SetMediaTrackInfo_Value(g_st.track, "D_VOL", 1.0);
-                InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (hz->kind == HitKind::StripPan && SetMediaTrackInfo_Value) {
-                ScopedUndoBlock undo("RMF：轨道声像居中");
-                SetMediaTrackInfo_Value(g_st.track, "D_PAN", 0.0);
-                InvalidateRect(hwnd, nullptr, FALSE);
-            } else if (hz->kind == HitKind::SendSlot) {
+            if (hz->kind == HitKind::SendSlot) {
                 if ((GetKeyState(VK_MENU) & 0x8000) != 0) {
                     ScopedUndoBlock undo("RMF：发送电平归零");
                     ProjectContext::SetTrackSendVolume(g_st.track, hz->a, 1.0);
@@ -2671,78 +3141,193 @@ bool IsMcpTriggerRegion(const char* info) noexcept {
            _stricmp(info, "mcp.trackidx") == 0;
 }
 
-int ComputeDrawerWidthPx(HWND mixerDlg, int mixerW) noexcept {
-    const double dpi = GetDpiScale(mixerDlg);
-    const int minW = (std::min)(static_cast<int>(std::lround(320.0 * dpi)), (std::max)(120, mixerW / 2));
-    const int maxW = (std::max)(minW, mixerW - static_cast<int>(std::lround(180.0 * dpi)));
-    const int want = static_cast<int>(std::lround(g_st.drawerWidthDip * dpi));
-    return std::clamp(want, minW, maxW);
+struct TrackAnchorRect {
+    int workLeft = 0;
+    int workRight = 0;
+    int drawerTop = 0;
+    int drawerBottom = 0;
+    int trLeft = 0;
+    int trRight = 0;
+    bool valid = false;
+};
+
+TrackAnchorRect ComputeTrackAnchorInMixer(MediaTrack* tr) noexcept {
+    TrackAnchorRect out{};
+    if (!g_st.mixerDlgHwnd || !IsWindow(g_st.mixerDlgHwnd) ||
+        !g_st.tracksDisplay || !IsWindow(g_st.tracksDisplay)) {
+        return out;
+    }
+
+    RECT tcr{};
+    if (!GetClientRect(g_st.tracksDisplay, &tcr)) return out;
+    POINT tTl{tcr.left, tcr.top}, tBr{tcr.right, tcr.bottom};
+    ClientToScreen(g_st.tracksDisplay, &tTl);
+    ClientToScreen(g_st.tracksDisplay, &tBr);
+    ScreenToClient(g_st.mixerDlgHwnd, &tTl);
+    ScreenToClient(g_st.mixerDlgHwnd, &tBr);
+
+    const int workW = tBr.x - tTl.x;
+    const int workH = tBr.y - tTl.y;
+    if (workW < 220 || workH < 120) return out;
+
+    // 后续轨道会被真实推挤到抽屉右侧全高呈现，抽屉与左右轨道齐高（自动避开 tracksDisplay 底部 WS_HSCROLL）
+    out.workLeft = static_cast<int>(tTl.x);
+    out.workRight = static_cast<int>(tBr.x);
+    out.drawerTop = static_cast<int>(tTl.y);
+    out.drawerBottom = static_cast<int>(tBr.y);
+    out.trLeft = out.workLeft;
+    out.trRight = out.workLeft;
+    out.valid = true;
+
+    if (!tr) return out;
+
+    const bool isMaster = (GetMasterTrack && tr == GetMasterTrack(0));
+    if (isMaster && g_st.masterDisplay && IsWindow(g_st.masterDisplay) && IsWindowVisible(g_st.masterDisplay)) {
+        RECT mr{};
+        GetWindowRect(g_st.masterDisplay, &mr);
+        POINT mTl{mr.left, mr.top}, mBr{mr.right, mr.bottom};
+        ScreenToClient(g_st.mixerDlgHwnd, &mTl);
+        ScreenToClient(g_st.mixerDlgHwnd, &mBr);
+        out.trLeft = static_cast<int>(mTl.x);
+        out.trRight = static_cast<int>(mBr.x);
+        return out;
+    }
+
+    if (GetMediaTrackInfo_Value) {
+        const int mcpW = static_cast<int>(std::lround(GetMediaTrackInfo_Value(tr, "I_MCPW")));
+        if (mcpW > 8) {
+            const int mcpScreenX = static_cast<int>(std::lround(GetMediaTrackInfo_Value(tr, "I_MCPSCREENX")));
+            const int mcpX = static_cast<int>(std::lround(GetMediaTrackInfo_Value(tr, "I_MCPX")));
+            int trLeft = out.workLeft + mcpX;
+            if (mcpScreenX != 0 || mcpX == 0) {
+                POINT sp{mcpScreenX, 0};
+                ScreenToClient(g_st.mixerDlgHwnd, &sp);
+                trLeft = static_cast<int>(sp.x);
+            }
+            const int trRight = trLeft + mcpW;
+            out.trLeft = std::clamp(trLeft, out.workLeft, out.workRight);
+            out.trRight = std::clamp(trRight, out.workLeft, out.workRight);
+        }
+    }
+    return out;
 }
 
-bool IsMasterDockedOnRight(HWND mixerDlg, int mixerW, int& outMasterW) noexcept {
-    outMasterW = 0;
-    if (!g_st.masterDisplay || !IsWindow(g_st.masterDisplay) || !IsWindowVisible(g_st.masterDisplay)) {
-        return false;
+int EstimateRightSideTracksWidthPx(MediaTrack* targetTrack) noexcept {
+    if (!CountTracks || !GetTrack || !GetMediaTrackInfo_Value) return 0;
+    const int n = CountTracks(0);
+    const bool isMaster = (GetMasterTrack && targetTrack == GetMasterTrack(0));
+    int startIdx = 0;
+    if (!isMaster && targetTrack) {
+        const int tn = static_cast<int>(std::lround(GetMediaTrackInfo_Value(targetTrack, "IP_TRACKNUMBER")));
+        if (tn >= 1) startIdx = tn; // 1-based track number == 0-based index of next track
     }
-    RECT mr{};
-    GetWindowRect(g_st.masterDisplay, &mr);
-    POINT tl{mr.left, mr.top}, br{mr.right, mr.bottom};
-    ScreenToClient(mixerDlg, &tl);
-    ScreenToClient(mixerDlg, &br);
-    outMasterW = (std::max)(0, static_cast<int>(br.x - tl.x));
-    if (outMasterW <= 0) return false;
-    if (g_st.tracksDisplay && IsWindow(g_st.tracksDisplay)) {
-        RECT tr{};
-        GetWindowRect(g_st.tracksDisplay, &tr);
-        POINT ttl{tr.left, tr.top};
-        ScreenToClient(mixerDlg, &ttl);
-        return tl.x > ttl.x;
+    int sum = 0;
+    for (int i = startIdx; i < n; ++i) {
+        MediaTrack* t = GetTrack(0, i);
+        if (!t) continue;
+        if (GetMediaTrackInfo_Value(t, "B_SHOWINMIXER") < 0.5) continue;
+        const int w = static_cast<int>(std::lround(GetMediaTrackInfo_Value(t, "I_MCPW")));
+        if (w > 8) sum += w;
     }
-    return tl.x > mixerW / 2;
+    return sum;
 }
 
 void LayoutMixerDrawer() {
     if (!g_st.mixerDlgHwnd || !IsWindow(g_st.mixerDlgHwnd)) return;
     if (!g_st.drawerOpen) {
-        if (g_st.hwnd && IsWindow(g_st.hwnd)) ShowWindow(g_st.hwnd, SW_HIDE);
+        const bool wasPushing = g_st.pushShiftActive;
+        g_st.pushShiftActive = false;
+        g_st.pushDrawerW = 0;
+        g_st.mcpPushCapture = false;
+        if (g_st.hwnd && IsWindow(g_st.hwnd)) {
+            KillTimer(g_st.hwnd, kAnimTimerId);
+            ShowWindow(g_st.hwnd, SW_HIDE);
+        }
+        g_st.animating = false;
+        if (wasPushing && g_st.tracksDisplay && IsWindow(g_st.tracksDisplay)) {
+            InvalidateRect(g_st.tracksDisplay, nullptr, FALSE);
+        }
         return;
     }
     if (!IsWindowVisible(g_st.mixerDlgHwnd)) return;
 
-    RECT mrc{};
-    GetClientRect(g_st.mixerDlgHwnd, &mrc);
-    const int mw = mrc.right - mrc.left;
-    const int mh = mrc.bottom - mrc.top;
-    if (mw < 400 || mh < 120) {
+    const TrackAnchorRect anc = ComputeTrackAnchorInMixer(g_st.track);
+    if (!anc.valid) {
+        g_st.pushShiftActive = false;
+        g_st.pushDrawerW = 0;
         if (g_st.hwnd && IsWindow(g_st.hwnd)) ShowWindow(g_st.hwnd, SW_HIDE);
         return;
     }
 
-    const int drawerW = ComputeDrawerWidthPx(g_st.mixerDlgHwnd, mw);
-    int masterW = 0;
-    const bool masterRight = IsMasterDockedOnRight(g_st.mixerDlgHwnd, mw, masterW);
+    const double dpi = GetDpiScale(g_st.mixerDlgHwnd);
+    const int workW = anc.workRight - anc.workLeft;
+    const int minW = (std::min)(S(340.0, dpi), (std::max)(180, workW));
+    const int rightAvail = anc.workRight - anc.trRight;
+    const int leftAvail = anc.trLeft - anc.workLeft;
 
-    g_st.inRelayout = true;
-    if (g_st.tracksDisplay && IsWindow(g_st.tracksDisplay)) {
-        if (masterRight) {
-            const int tracksW = (std::max)(80, mw - drawerW - masterW);
-            SetWindowPos(g_st.tracksDisplay, nullptr, 0, 0, tracksW, mh, SWP_NOZORDER | SWP_NOACTIVATE);
-            if (g_st.masterDisplay && IsWindow(g_st.masterDisplay)) {
-                SetWindowPos(g_st.masterDisplay, nullptr, tracksW, 0, masterW, mh, SWP_NOZORDER | SWP_NOACTIVATE);
-            }
+    // 优先紧贴目标轨右边缘向右推开后续轨；若该轨靠近调音台最右端空间不足则贴左缘翻转展开
+    const bool expandRight = (rightAvail >= minW) || (rightAvail >= leftAvail);
+    g_st.expandRight = expandRight;
+
+    const int avail = expandRight ? (anc.workRight - anc.trRight) : (anc.trLeft - anc.workLeft);
+    const int rightTracksW = expandRight ? EstimateRightSideTracksWidthPx(g_st.track) : 0;
+    // 默认宽度智能为右侧被推挤轨道留出清晰展示空间（可拖外缘抓手自由拉宽/拉窄，双击抓手恢复智能默认宽）
+    const int smartReserve = (rightTracksW > 0)
+                                 ? (std::min)(static_cast<int>(workW * 0.38), (std::max)(S(220.0, dpi), rightTracksW + S(48.0, dpi)))
+                                 : 0;
+    const int defaultAutoW = (rightTracksW > 0)
+                                 ? std::clamp((std::min)(avail - smartReserve, S(1080.0, dpi)), minW, (std::max)(minW, avail))
+                                 : (std::max)(minW, avail);
+    const int maxW = (std::max)(minW, avail);
+    const int targetW = (g_st.customWidth && g_st.drawerWidthDip > 0)
+                            ? std::clamp(S(g_st.drawerWidthDip, dpi), minW, maxW)
+                            : defaultAutoW;
+
+    int curW = targetW;
+    if (g_st.animating) {
+        const ULONGLONG elapsed = GetTickCount64() - g_st.animStartMs;
+        if (elapsed >= kAnimDurationMs) {
+            g_st.animating = false;
+            if (g_st.hwnd && IsWindow(g_st.hwnd)) KillTimer(g_st.hwnd, kAnimTimerId);
         } else {
-            const int tracksLeft = (g_st.masterDisplay && IsWindow(g_st.masterDisplay) && IsWindowVisible(g_st.masterDisplay))
-                                       ? masterW
-                                       : 0;
-            const int tracksW = (std::max)(80, mw - drawerW - tracksLeft);
-            SetWindowPos(g_st.tracksDisplay, nullptr, tracksLeft, 0, tracksW, mh, SWP_NOZORDER | SWP_NOACTIVATE);
+            const double p = static_cast<double>(elapsed) / static_cast<double>(kAnimDurationMs);
+            const double eased = 1.0 - std::pow(1.0 - std::clamp(p, 0.0, 1.0), 3.0);
+            curW = (std::max)(S(36.0, dpi), static_cast<int>(std::lround(targetW * eased)));
         }
     }
+
+    int drawerX = expandRight ? anc.trRight : (anc.trLeft - curW);
+    if (drawerX < anc.workLeft) {
+        drawerX = anc.workLeft;
+        curW = (std::min)(curW, anc.workRight - drawerX);
+    }
+    if (drawerX + curW > anc.workRight) {
+        curW = (std::max)(40, anc.workRight - drawerX);
+    }
+    const int drawerH = (std::max)(80, anc.drawerBottom - anc.drawerTop);
+
+    // 同步更新 REAPERMCPDisplay 右侧分屏推挤参数（仅当向右展开且抽屉右侧尚有显示空间时激活推挤）
+    const int nextSplitX = std::clamp(drawerX - anc.workLeft, 0, workW);
+    const bool nextPushActive = expandRight && (nextSplitX + curW < workW);
+    const bool pushChanged = (nextPushActive != g_st.pushShiftActive) ||
+                             (nextSplitX != g_st.pushSplitX) ||
+                             (curW != g_st.pushDrawerW);
+    g_st.pushShiftActive = nextPushActive;
+    g_st.pushSplitX = nextSplitX;
+    g_st.pushDrawerW = nextPushActive ? curW : 0;
+
+    g_st.lastAnchorX = expandRight ? anc.trRight : anc.trLeft;
+    g_st.lastAnchorTop = anc.drawerTop;
+    g_st.lastAnchorH = drawerH;
+
     if (g_st.hwnd && IsWindow(g_st.hwnd)) {
-        SetWindowPos(g_st.hwnd, HWND_TOP, mw - drawerW, 0, drawerW, mh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(g_st.hwnd, HWND_TOP, drawerX, anc.drawerTop, curW, drawerH,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
         InvalidateRect(g_st.hwnd, nullptr, FALSE);
     }
-    g_st.inRelayout = false;
+    if (pushChanged && g_st.tracksDisplay && IsWindow(g_st.tracksDisplay)) {
+        InvalidateRect(g_st.tracksDisplay, nullptr, FALSE);
+    }
 }
 
 bool HandleMcpDoubleClick(HWND dispHwnd, int mx, int my) {
@@ -2750,7 +3335,13 @@ bool HandleMcpDoubleClick(HWND dispHwnd, int mx, int my) {
     if ((GetKeyState(VK_MENU) & 0x8000) != 0) return false; // Alt+双击保留给原生重命名
     if (!GetThingFromPoint) return false;
 
-    POINT sp{mx, my};
+    int lookupX = mx;
+    if (IsPushShiftActive() && dispHwnd == g_st.tracksDisplay &&
+        mx >= g_st.pushSplitX + g_st.pushDrawerW) {
+        lookupX = mx - g_st.pushDrawerW;
+    }
+
+    POINT sp{lookupX, my};
     ClientToScreen(dispHwnd, &sp);
     char info[128]{};
     MediaTrack* tr = GetThingFromPoint(sp.x, sp.y, info, sizeof(info));
@@ -2772,6 +3363,10 @@ LRESULT CALLBACK McpDisplaySubclassProc(
         if (g_st.tracksDisplay == hwnd) {
             g_st.tracksDisplay = nullptr;
             g_st.tracksSubclassed = false;
+            g_st.pushShiftActive = false;
+            g_st.pushDrawerW = 0;
+            g_st.mcpPushCapture = false;
+            ReleaseMcpBackBuffer();
         }
         if (g_st.masterDisplay == hwnd) {
             g_st.masterDisplay = nullptr;
@@ -2780,7 +3375,35 @@ LRESULT CALLBACK McpDisplaySubclassProc(
         return DefSubclassProc(hwnd, msg, wParam, lParam);
     }
 
-    // 手势 B：双击 MCP 轨道名称区或轨道空白区展开/收起右侧抽屉
+    const bool shiftThis = (!isMaster && hwnd == g_st.tracksDisplay && IsPushShiftActive());
+
+    // 1. 分屏移位绘制：把 splitX 右侧所有轨道推挤到 [splitX + drawerW, clientW) 全高展示
+    if (shiftThis && msg == WM_ERASEBKGND) {
+        return 1;
+    }
+    if (shiftThis && msg == WM_PAINT && !t_mcpPaint.active) {
+        RECT crc{};
+        GetClientRect(hwnd, &crc);
+        const int cw = static_cast<int>(crc.right - crc.left);
+        const int ch = static_cast<int>(crc.bottom - crc.top);
+        if (cw > 0 && ch > 0 && EnsureMcpBackBuffer(hwnd, cw, ch)) {
+            const auto& pal = rmf::theme::CurrentPalette();
+            HBRUSH bgBr = CreateSolidBrush(RGB(pal.panelBg.r, pal.panelBg.g, pal.panelBg.b));
+            RECT full{0, 0, cw, ch};
+            FillRect(g_st.mcpBackDc, &full, bgBr);
+            DeleteObject(bgBr);
+
+            t_mcpPaint = {true, false, hwnd, nullptr, g_st.pushSplitX, g_st.pushDrawerW, cw, ch};
+            const LRESULT pr = DefSubclassProc(hwnd, msg, wParam, lParam);
+            t_mcpPaint.active = false;
+            t_mcpPaint.hookedBegin = false;
+            t_mcpPaint.targetHwnd = nullptr;
+            t_mcpPaint.realScreenDc = nullptr;
+            return pr;
+        }
+    }
+
+    // 2. 手势 B：双击 MCP 轨道名称区或轨道空白区紧贴该轨滑出/收起抽屉（兼容被推挤的右侧轨道）
     if (msg == WM_LBUTTONDBLCLK) {
         if (HandleMcpDoubleClick(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
             return 0;
@@ -2805,50 +3428,70 @@ LRESULT CALLBACK McpDisplaySubclassProc(
                 g_st.lastMcpClickHwnd = hwnd;
             }
         }
-    } else if (msg == WM_WINDOWPOSCHANGING && lParam != 0 &&
-               g_st.drawerOpen && !g_st.inRelayout &&
-               g_st.mixerDlgHwnd && IsWindow(g_st.mixerDlgHwnd)) {
-        auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
-        const bool hasMoveOrSize = ((wp->flags & SWP_NOMOVE) == 0) || ((wp->flags & SWP_NOSIZE) == 0);
-        if (!(wp->flags & SWP_HIDEWINDOW) && hasMoveOrSize) {
-            RECT mrc{};
-            GetClientRect(g_st.mixerDlgHwnd, &mrc);
-            const int mw = mrc.right - mrc.left;
-            if (mw >= 400) {
-                RECT cur{};
-                GetWindowRect(hwnd, &cur);
-                POINT tl{cur.left, cur.top}, br{cur.right, cur.bottom};
-                ScreenToClient(g_st.mixerDlgHwnd, &tl);
-                ScreenToClient(g_st.mixerDlgHwnd, &br);
+    }
 
-                const int rawX = (wp->flags & SWP_NOMOVE) ? static_cast<int>(tl.x) : wp->x;
-                const int rawY = (wp->flags & SWP_NOMOVE) ? static_cast<int>(tl.y) : wp->y;
-                const int rawW = (wp->flags & SWP_NOSIZE) ? static_cast<int>(br.x - tl.x) : wp->cx;
-                const int rawH = (wp->flags & SWP_NOSIZE) ? static_cast<int>(br.y - tl.y) : wp->cy;
-                if (rawW > 0 && rawH > 0) {
-                    const int drawerW = ComputeDrawerWidthPx(g_st.mixerDlgHwnd, mw);
-                    int masterW = 0;
-                    const bool masterRight = IsMasterDockedOnRight(g_st.mixerDlgHwnd, mw, masterW);
-                    if (!isMaster) {
-                        const int allowedRight = masterRight ? (mw - drawerW - masterW) : (mw - drawerW);
-                        wp->x = rawX;
-                        wp->y = rawY;
-                        wp->cx = (std::max)(80, allowedRight - rawX);
-                        wp->cy = rawH;
-                        wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
-                    } else if (masterRight) {
-                        wp->x = (std::max)(80, mw - drawerW - rawW);
-                        wp->y = rawY;
-                        wp->cx = rawW;
-                        wp->cy = rawH;
-                        wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
-                    }
+    // 3. 右侧推挤轨道鼠标与光标坐标透明重映射（推子/声像/静音/独奏/FX 槽/右键菜单 100% 原生交互）
+    if (shiftThis) {
+        if (msg == WM_CAPTURECHANGED) {
+            g_st.mcpPushCapture = false;
+        } else if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+                   msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ||
+                   msg == WM_RBUTTONDBLCLK || msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP ||
+                   msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) {
+            const int mx = GET_X_LPARAM(lParam);
+            const int my = GET_Y_LPARAM(lParam);
+            const bool isBtnDown = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
+                                    msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN ||
+                                    msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDBLCLK);
+            const bool isBtnUp = (msg == WM_LBUTTONUP || msg == WM_RBUTTONUP ||
+                                  msg == WM_MBUTTONUP || msg == WM_XBUTTONUP);
+            const int pushedStart = g_st.pushSplitX + g_st.pushDrawerW;
+            if (isBtnDown) {
+                g_st.mcpPushCapture = (mx >= pushedStart);
+            }
+            const bool inPushed = g_st.mcpPushCapture || (mx >= pushedStart);
+            if (isBtnUp) {
+                g_st.mcpPushCapture = false;
+            }
+            if (inPushed) {
+                const LPARAM shiftedLp = MAKELPARAM(mx - g_st.pushDrawerW, my);
+                // 右键抬起可能触发 TrackPopupMenu，保留真实光标位置避免菜单偏移，其余鼠标消息同步偏移 GetCursorPos
+                const int cursorShift = (msg == WM_RBUTTONUP) ? 0 : -g_st.pushDrawerW;
+                ScopedCursorShiftX cs(cursorShift);
+                const LRESULT mr = DefSubclassProc(hwnd, msg, wParam, shiftedLp);
+                if (isBtnDown || isBtnUp) {
+                    InvalidateRect(hwnd, nullptr, FALSE);
                 }
+                return mr;
+            }
+        } else if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            POINT cl = pt;
+            ScreenToClient(hwnd, &cl);
+            if (cl.x >= g_st.pushSplitX + g_st.pushDrawerW) {
+                const LPARAM shiftedLp = MAKELPARAM(pt.x - g_st.pushDrawerW, pt.y);
+                ScopedCursorShiftX cs(-g_st.pushDrawerW);
+                const LRESULT wr = DefSubclassProc(hwnd, msg, wParam, shiftedLp);
+                LayoutMixerDrawer();
+                return wr;
+            }
+        } else if (msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            if (pt.x >= g_st.pushSplitX + g_st.pushDrawerW) {
+                ScopedCursorShiftX cs(-g_st.pushDrawerW);
+                return DefSubclassProc(hwnd, msg, wParam, lParam);
             }
         }
     }
 
-    return DefSubclassProc(hwnd, msg, wParam, lParam);
+    const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
+    // 调音台横向滚动或尺寸变更后立即重新对齐目标轨道右缘与推挤视口
+    if (g_st.drawerOpen && (msg == WM_HSCROLL || msg == WM_MOUSEWHEEL || msg == WM_SIZE)) {
+        LayoutMixerDrawer();
+    }
+    return res;
 }
 
 LRESULT CALLBACK MixerDlgSubclassProc(
@@ -2893,7 +3536,11 @@ void DetachMixerSubclasses(bool restoreMixer) {
     g_st.masterSubclassed = false;
     g_st.mixerDlgSubclassed = false;
     g_st.drawerOpen = false;
+    g_st.pushShiftActive = false;
+    g_st.pushDrawerW = 0;
+    g_st.mcpPushCapture = false;
     g_st.resizingSplitter = false;
+    ReleaseMcpBackBuffer();
 
     if (restoreMixer && dlg && IsWindow(dlg)) {
         RECT r{};
@@ -2919,6 +3566,11 @@ bool EnsureMixerAttached() {
             RemoveWindowSubclass(g_st.tracksDisplay, McpDisplaySubclassProc, kMcpDisplaySubclassId);
         }
         g_st.tracksDisplay = mh.tracksDisp;
+        // 启用 WS_CLIPSIBLINGS，防止 REAPERMCPDisplay 30Hz VU 刷新覆绘在顶层抽屉之上
+        const LONG_PTR st = GetWindowLongPtrW(mh.tracksDisp, GWL_STYLE);
+        if ((st & WS_CLIPSIBLINGS) == 0) {
+            SetWindowLongPtrW(mh.tracksDisp, GWL_STYLE, st | WS_CLIPSIBLINGS);
+        }
         g_st.tracksSubclassed = SetWindowSubclass(mh.tracksDisp, McpDisplaySubclassProc, kMcpDisplaySubclassId, 0) != FALSE;
     }
     if (mh.masterDisp && g_st.masterDisplay != mh.masterDisp) {
@@ -2926,6 +3578,10 @@ bool EnsureMixerAttached() {
             RemoveWindowSubclass(g_st.masterDisplay, McpDisplaySubclassProc, kMcpDisplaySubclassId);
         }
         g_st.masterDisplay = mh.masterDisp;
+        const LONG_PTR st = GetWindowLongPtrW(mh.masterDisp, GWL_STYLE);
+        if ((st & WS_CLIPSIBLINGS) == 0) {
+            SetWindowLongPtrW(mh.masterDisp, GWL_STYLE, st | WS_CLIPSIBLINGS);
+        }
         g_st.masterSubclassed = SetWindowSubclass(mh.masterDisp, McpDisplaySubclassProc, kMcpDisplaySubclassId, 1) != FALSE;
     }
 
@@ -2964,6 +3620,7 @@ void OpenDrawer(MediaTrack* targetTrack, int forceTab) {
     g_st.pendingOpenTrack = nullptr;
     g_st.pendingOpenTab = -1;
 
+    const bool wasClosed = !g_st.drawerOpen;
     MediaTrack* tr = targetTrack ? targetTrack : ResolveActiveTrack();
     if (tr) {
         g_st.track = tr;
@@ -2971,23 +3628,34 @@ void OpenDrawer(MediaTrack* targetTrack, int forceTab) {
     }
     g_st.lastObservedSelectedTrack = ResolveActiveTrack();
     g_st.drawerOpen = true;
+
+    if (wasClosed && g_st.hwnd && IsWindow(g_st.hwnd)) {
+        g_st.animating = true;
+        g_st.animStartMs = GetTickCount64();
+        SetTimer(g_st.hwnd, kAnimTimerId, 16, nullptr);
+    } else {
+        g_st.animating = false;
+    }
     LayoutMixerDrawer();
 }
 
 void CloseDrawer(bool restoreMixer) {
     g_st.pendingOpen = false;
     g_st.drawerOpen = false;
+    g_st.animating = false;
+    g_st.pushShiftActive = false;
+    g_st.pushDrawerW = 0;
+    g_st.mcpPushCapture = false;
     g_st.resizingSplitter = false;
     g_st.dragging = false;
+    g_st.hoverKind = HitKind::None;
+    g_st.hoverA = -1;
     if (g_st.hwnd && IsWindow(g_st.hwnd)) {
+        KillTimer(g_st.hwnd, kAnimTimerId);
         ShowWindow(g_st.hwnd, SW_HIDE);
     }
-    if (restoreMixer && g_st.mixerDlgHwnd && IsWindow(g_st.mixerDlgHwnd)) {
-        RECT mrc{};
-        if (GetClientRect(g_st.mixerDlgHwnd, &mrc) && (mrc.right - mrc.left) > 40) {
-            SendMessageW(g_st.mixerDlgHwnd, WM_SIZE, SIZE_RESTORED,
-                         MAKELPARAM(mrc.right - mrc.left, mrc.bottom - mrc.top));
-        }
+    if (restoreMixer && g_st.tracksDisplay && IsWindow(g_st.tracksDisplay)) {
+        InvalidateRect(g_st.tracksDisplay, nullptr, FALSE);
     }
 }
 
@@ -3032,13 +3700,16 @@ void OnTimerTick() {
         return; // 抽屉收起或 F3 调音台隐藏时完全休眠（0% CPU）
     }
 
-    // 抽屉展开期间：在调音台或编排区切换选中轨道时自动跟随（保留双击 Master 后的主轨焦点直到切换选中轨）
+    // 抽屉展开期间：在调音台底部轨号条或编排区切换选中轨道时自动平滑重新贴靠新轨道右缘
     MediaTrack* selTr = ResolveActiveTrack();
+    bool trackSwitched = false;
     if (selTr && selTr != g_st.lastObservedSelectedTrack) {
         g_st.lastObservedSelectedTrack = selTr;
         g_st.track = selTr;
+        trackSwitched = true;
     } else if (!g_st.track && selTr) {
         g_st.track = selTr;
+        trackSwitched = true;
     }
 
     MediaTrack* tr = g_st.track;
@@ -3049,32 +3720,56 @@ void OnTimerTick() {
         g_st.scrollX = 0;
         g_st.scrollY = 0;
         g_st.sendScrollOffset = 0;
+        g_st.focusedFxIdx = -1;
         g_st.smoothedGrDb.clear();
         needRepaint = true;
+        trackSwitched = true;
+    }
+
+    // 实时同步目标轨锚点（横向滚动/增删轨道/切换选中轨时零延迟紧贴目标轨右缘）
+    if (!g_st.resizingSplitter && !g_st.animating) {
+        const TrackAnchorRect anc = ComputeTrackAnchorInMixer(tr);
+        if (anc.valid) {
+            const int curAnchorX = g_st.expandRight ? anc.trRight : anc.trLeft;
+            const int curAnchorH = anc.drawerBottom - anc.drawerTop;
+            if (trackSwitched || curAnchorX != g_st.lastAnchorX ||
+                anc.drawerTop != g_st.lastAnchorTop || curAnchorH != g_st.lastAnchorH) {
+                LayoutMixerDrawer();
+                needRepaint = true;
+            }
+        }
     }
 
     if (tr) {
         char nameBuf[128]{};
+        int tNum = 0;
         if (GetMasterTrack && tr == GetMasterTrack(0)) {
             std::snprintf(nameBuf, sizeof(nameBuf), "Master");
-        } else if (GetTrackName) {
-            GetTrackName(tr, nameBuf, sizeof(nameBuf));
+            tNum = -1;
+        } else {
+            if (GetMediaTrackInfo_Value) {
+                tNum = static_cast<int>(std::lround(GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER")));
+            }
+            if (GetTrackName) GetTrackName(tr, nameBuf, sizeof(nameBuf));
         }
-        const std::string nm = nameBuf[0] ? std::string(nameBuf) : "Track";
-        if (nm != g_st.trackName) {
+        const std::string nm = nameBuf[0] ? std::string(nameBuf) : ("Track " + std::to_string((std::max)(1, tNum)));
+        if (nm != g_st.trackName || tNum != g_st.trackNumber) {
             g_st.trackName = nm;
+            g_st.trackNumber = tNum;
             needRepaint = true;
         }
         const int colNative = GetTrackColor ? GetTrackColor(tr) : 0;
+        const bool hasCol = (colNative != 0);
         uint32_t rgb = 0x5A88C8;
-        if (colNative != 0) {
+        if (hasCol) {
             const COLORREF cr = static_cast<COLORREF>(colNative & 0x00FFFFFF);
             rgb = (static_cast<uint32_t>(GetRValue(cr)) << 16) |
                   (static_cast<uint32_t>(GetGValue(cr)) << 8) |
                   static_cast<uint32_t>(GetBValue(cr));
         }
-        if (rgb != g_st.trackRgb) {
+        if (rgb != g_st.trackRgb || hasCol != g_st.hasCustomTrackColor) {
             g_st.trackRgb = rgb;
+            g_st.hasCustomTrackColor = hasCol;
             needRepaint = true;
         }
 
@@ -3082,19 +3777,6 @@ void OnTimerTick() {
         if (fxCount != g_st.lastFxCount) {
             g_st.lastFxCount = fxCount;
             needRepaint = true;
-        }
-
-        // 实时电平与动态插件 GR 采样（带衰减平滑，静默时不触发重绘）
-        if (Track_GetPeakInfo) {
-            const double pL = Track_GetPeakInfo(tr, 0);
-            const double pR = Track_GetPeakInfo(tr, 1);
-            const double nextL = (pL > g_st.meterL) ? pL : (g_st.meterL * 0.86);
-            const double nextR = (pR > g_st.meterR) ? pR : (g_st.meterR * 0.86);
-            if (std::fabs(nextL - g_st.meterL) > 0.002 || std::fabs(nextR - g_st.meterR) > 0.002) {
-                g_st.meterL = nextL < 0.0005 ? 0.0 : nextL;
-                g_st.meterR = nextR < 0.0005 ? 0.0 : nextR;
-                needRepaint = true;
-            }
         }
 
         if (g_st.tab == ViewTab::MiniChain) {
@@ -3137,7 +3819,10 @@ public:
 
         // 预先确保无界面高性能 JSFX 分频/汇合脚本就绪
         EnsureSplitterJsfxInstalled();
-        g_st.drawerWidthDip = StateStore::GetInt("fxstrip_drawer_w_dip", 320, 2200, 920);
+        const int savedW = StateStore::GetInt("fxstrip_drawer_w_dip", 0, 2600, 0);
+        g_st.customWidth = (savedW >= 320);
+        g_st.drawerWidthDip = g_st.customWidth ? savedW : 0;
+        g_st.showSendsCol = StateStore::GetBool("fxstrip_show_sends", true);
 
         if (CommandRegistry::Register(
                 Domain(),
@@ -3210,10 +3895,34 @@ public:
             "展开抽屉",
         });
 
+        // 注册稳定 OS Win32 API 链式 Hook，用于在抽屉滑出时将右侧后续轨道物理推挤展示并透明转发原生鼠标交互
+        int hooks = 0;
+        if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+            if (void* fn = reinterpret_cast<void*>(GetProcAddress(u32, "BeginPaint"))) {
+                if (HookRegistry::RegisterHook(Id(), "user32!BeginPaint", fn, reinterpret_cast<void*>(&HookedBeginPaint),
+                                               g_hookBeginPaint, HookPolicy::Chainable, false)) ++hooks;
+            }
+            if (void* fn = reinterpret_cast<void*>(GetProcAddress(u32, "EndPaint"))) {
+                if (HookRegistry::RegisterHook(Id(), "user32!EndPaint", fn, reinterpret_cast<void*>(&HookedEndPaint),
+                                               g_hookEndPaint, HookPolicy::Chainable, false)) ++hooks;
+            }
+            if (void* fn = reinterpret_cast<void*>(GetProcAddress(u32, "InvalidateRect"))) {
+                if (HookRegistry::RegisterHook(Id(), "user32!InvalidateRect", fn, reinterpret_cast<void*>(&HookedInvalidateRect),
+                                               g_hookInvalidateRect, HookPolicy::Chainable, false)) ++hooks;
+            }
+            if (void* fn = reinterpret_cast<void*>(GetProcAddress(u32, "GetCursorPos"))) {
+                if (HookRegistry::RegisterHook(Id(), "user32!GetCursorPos", fn, reinterpret_cast<void*>(&HookedGetCursorPos),
+                                               g_hookGetCursorPos, HookPolicy::Chainable, false)) ++hooks;
+            }
+            if (hooks > 0) {
+                HookRegistry::EnableModHooksBatched(Id());
+            }
+        }
+
         res.status = ModHealthStatus::Active;
-        res.installedHooks = 0;
+        res.installedHooks = hooks;
         res.registeredActions = actions;
-        res.detail = "Mixer right-drawer Channel FX strip + double-click MCP trigger + Splitter engine active";
+        res.detail = "Mixer track-attached push-drawer Channel FX strip + double-click MCP trigger + Splitter engine active";
         return res;
     }
 
@@ -3221,8 +3930,11 @@ public:
         const bool next = IsEnabledInState(state);
         const bool prev = g_modEnabled.exchange(next, std::memory_order_acq_rel);
         g_st.tab = static_cast<ViewTab>(state.GetInt("fxstrip_tab", 0, 1, 0));
-        if (prev != next && !next) {
-            DetachMixerSubclasses(true);
+        if (prev != next) {
+            HookRegistry::SetModHooksEnabled(Id(), next);
+            if (!next) {
+                DetachMixerSubclasses(true);
+            }
         }
     }
 
@@ -3234,7 +3946,11 @@ public:
             ReaperBridge::RemoveTimerCallback(timerToken_);
             timerToken_ = 0;
         }
+        g_st.pushShiftActive = false;
+        g_st.pushDrawerW = 0;
+        HookRegistry::DisableModHooks(Id(), false);
         DetachMixerSubclasses(!isProcessTerminating);
+        ReleaseMcpBackBuffer();
         InvalidateProfileCache();
         if (!isProcessTerminating) {
             g_gdip.Shutdown();

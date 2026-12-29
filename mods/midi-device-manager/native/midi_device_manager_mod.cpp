@@ -494,12 +494,12 @@ void PaintManagerPanel(HWND hwnd) {
         g.FillRectangle(&rootBg, 0, 0, w, h);
 
         Gdiplus::FontFamily fam(L"Microsoft YaHei UI");
-        Gdiplus::Font hdrFont(&fam, static_cast<Gdiplus::REAL>(10.5 * dpi), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font bodyFont(&fam, static_cast<Gdiplus::REAL>(10.8 * dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-        Gdiplus::Font smallFont(&fam, static_cast<Gdiplus::REAL>(9.8 * dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font hdrFont(&fam, static_cast<Gdiplus::REAL>(12.2 * dpi), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font bodyFont(&fam, static_cast<Gdiplus::REAL>(12.0 * dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font smallFont(&fam, static_cast<Gdiplus::REAL>(11.0 * dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
-        // REAPER 原生 Project Bay / Track Manager 风格顶栏（紧凑 26px，原生勾选方框 + 扁平 2px 按钮）
-        const float topH = static_cast<float>(26.0 * dpi);
+        // REAPER 原生 Project Bay / Track Manager 风格顶栏（标准 9pt 高 DPI 适配）
+        const float topH = static_cast<float>(30.0 * dpi);
         Gdiplus::SolidBrush topBg(PalCol(pal.toolbarBg));
         g.FillRectangle(&topBg, 0.0f, 0.0f, static_cast<float>(w), topH);
         Gdiplus::Pen divPen(PalCol(pal.border), 1.0f);
@@ -539,10 +539,10 @@ void PaintManagerPanel(HWND hwnd) {
             tx += bw + static_cast<float>(5.0 * dpi);
         };
 
-        drawCheck("自动热插拔", static_cast<float>(76 * dpi), g_mm.autoHotplug, HitKind::ToggleAutoHotplug);
-        drawCheck("播放时延后", static_cast<float>(76 * dpi), g_mm.deferWhilePlaying, HitKind::ToggleDeferWhilePlay);
-        drawFlatBtn("重置 MIDI", static_cast<float>(66 * dpi), HitKind::BtnResetAllMidi);
-        drawFlatBtn("原生设置", static_cast<float>(64 * dpi), HitKind::BtnOpenReaperPrefs);
+        drawCheck("自动热插拔", static_cast<float>(88 * dpi), g_mm.autoHotplug, HitKind::ToggleAutoHotplug);
+        drawCheck("播放时延后", static_cast<float>(88 * dpi), g_mm.deferWhilePlaying, HitKind::ToggleDeferWhilePlay);
+        drawFlatBtn("重置 MIDI", static_cast<float>(76 * dpi), HitKind::BtnResetAllMidi);
+        drawFlatBtn("原生设置", static_cast<float>(74 * dpi), HitKind::BtnOpenReaperPrefs);
 
         // 右侧原生凹槽状态读数框（零药丸胶囊）
         const std::string rightTag = (!g_mm.lastStatusBadge.empty() && now - g_mm.lastStatusTick < 4000)
@@ -564,7 +564,7 @@ void PaintManagerPanel(HWND hwnd) {
 
         const float pad = static_cast<float>(8.0 * dpi);
         const float sbReserve = static_cast<float>(12.0 * dpi);
-        const float rowH = static_cast<float>(22.0 * dpi);
+        const float rowH = static_cast<float>(25.0 * dpi);
         float y = body.Y + pad - static_cast<float>(g_mm.scrollY);
         const float tableW = (std::max)(240.0f, body.Width - pad * 2.0f - sbReserve);
         Gdiplus::Pen gridPen(PalCol(pal.borderSubtle), 1.0f);
@@ -575,15 +575,15 @@ void PaintManagerPanel(HWND hwnd) {
             int onlineCnt = 0;
             for (const auto& r : rows) if (r.online) ++onlineCnt;
             std::snprintf(secTitle, sizeof(secTitle), "%s (%d/%zu)", title, onlineCnt, rows.size());
-            DrawTextUtf8(g, secTitle, hdrFont, Gdiplus::RectF(pad, y, tableW, static_cast<float>(18 * dpi)), secTxt);
-            y += static_cast<float>(20 * dpi);
+            DrawTextUtf8(g, secTitle, hdrFont, Gdiplus::RectF(pad, y, tableW, static_cast<float>(21 * dpi)), secTxt);
+            y += static_cast<float>(23 * dpi);
 
-            const float colLed = static_cast<float>(22 * dpi);
-            const float colState = static_cast<float>(64 * dpi);
-            const float colRight = static_cast<float>(118 * dpi);
+            const float colLed = static_cast<float>(24 * dpi);
+            const float colState = static_cast<float>(70 * dpi);
+            const float colRight = static_cast<float>(126 * dpi);
             const float colAlias = (std::max)(static_cast<float>(100 * dpi), (tableW - colLed - colState - colRight) * 0.34f);
             const float colName = (std::max)(static_cast<float>(120 * dpi), tableW - colLed - colState - colRight - colAlias);
-            const float hdrH = static_cast<float>(20 * dpi);
+            const float hdrH = static_cast<float>(23 * dpi);
 
             Gdiplus::SolidBrush thBg(PalCol(pal.toolbarBg));
             g.FillRectangle(&thBg, pad, y, tableW, hdrH);

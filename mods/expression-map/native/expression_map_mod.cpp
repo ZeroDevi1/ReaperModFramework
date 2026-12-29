@@ -2182,9 +2182,12 @@ LRESULT CALLBACK PianoCtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
 
         const int baseNote = std::clamp(g_ui.pianoBaseOctave * 12, 0, 104);
+        const double dpi = NativeUi::GetDpiScale(hwnd);
+        const int keyFontPx = (std::max)(11, static_cast<int>(std::lround(11.0 * dpi)));
+        const int keyLabelH = static_cast<int>(std::lround(17.0 * dpi));
         const double whiteW = static_cast<double>(W) / 14.0;
         SetBkMode(dc, TRANSPARENT);
-        HFONT fSmall = CreateFontW(-11, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        HFONT fSmall = CreateFontW(-keyFontPx, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
         HGDIOBJ of = SelectObject(dc, fSmall);
@@ -2200,7 +2203,7 @@ LRESULT CALLBACK PianoCtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             DeleteObject(br);
             if (wi % 7 == 0 && note <= 127) {
                 SetTextColor(dc, act ? RGB(255, 255, 255) : RGB(52, 56, 62));
-                RECT lb{kr.left, H - 17, kr.right, H - 2};
+                RECT lb{kr.left, H - keyLabelH, kr.right, H - 2};
                 const std::wstring wC = Utf8ToWide(MidiNoteToCubaseName(note));
                 DrawTextW(dc, wC.c_str(), -1, &lb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }

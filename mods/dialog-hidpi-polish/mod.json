@@ -1,10 +1,10 @@
 {
   "id": "dialog-hidpi-polish",
-  "displayName": "原生弹窗高 DPI 清晰缩放 (Dialog HiDPI Polish)",
-  "version": "1.0.0",
+  "displayName": "旧式弹窗兼容缩放 (Legacy Dialog HiDPI Scale)",
+  "version": "1.1.0",
   "priority": 42,
   "enabled": true,
-  "description": "对 REAPER 偏好设置、高级 UI 设置等经典 Win32 #32770 弹窗及其动态嵌套子页执行防重入等比高 DPI 放大与 ClearType 字体优化，同时扩大树列表行高并限制在当前显示器工作区内。",
+  "description": "默认关闭以保留 REAPER 7.x 原生 Per-Monitor V2 零闪烁高 DPI 排版；仅在低 DPI/旧环境按需手动开启时，于 WM_SHOWWINDOW 首帧前同步对经典 #32770 弹窗执行无闪烁等比放大。",
   "native": {
     "sources": [
       "native/dialog_hidpi_polish_mod.cpp"

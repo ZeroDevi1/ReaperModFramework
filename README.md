@@ -40,7 +40,7 @@ python .\build.py --release-zip v0.1.0
 | [smart-editing](mods/smart-editing/) | 在智能编辑菜单切换 Studio One 或 Cubase 风格的鼠标操作，恢复原分配。 |
 | [item-edge-smart-loop](mods/item-edge-smart-loop/) | 在编排视图片段右边缘区分上下半区：上半区拖拽循环，下半区拖拽延长留白，避让原生淡出角手柄。 |
 | [aux-send-workflow](mods/aux-send-workflow/) | 在原生 FX Browser `Alt+拖拽` 插件到轨道，或从轨道/通道菜单一步新建 Aux 效果轨、自动 100% Wet 并建立发送。 |
-| [channel-fx-strip](mods/channel-fx-strip/) | 嵌入 F3 调音台右侧的可折叠抽屉式通道效果链、原生拆分器拓扑与 Pro Tools 风格纵向 Sends 槽（不占额外 Docker 标签，在调音台双击轨道名称/空白区展开，随 F3 同步收起）。 |
+| [channel-fx-strip](mods/channel-fx-strip/) | 在 F3 调音台内双击轨道名称/空白区，紧贴该轨右缘滑出原生主题硬件微视图抽屉并将后续轨道真实推挤至抽屉右侧交互（顶栏 FX 胶囊导航、EQ/压缩器微视图、拆分器拓扑与可折叠 Pro Tools 纵向 Sends 槽，随 F3 同步收起）。 |
 | [phrase-editing](mods/phrase-editing/) | 从 Item 菜单复制、重复、拆分、拉伸和移调 MIDI 乐句，单独复制表情。 |
 | [piano-roll-envelope](mods/piano-roll-envelope/) | 从原生 CC 下拉菜单绑定轨道或 FX 包络，支持画笔、直线、抛物线、周期曲线、擦除与 CC 转稀疏包络。 |
 | [expression-map](mods/expression-map/) | 在 Bank/Program 通道编辑演奏法，支持紧凑单行色块切段/拖移边界与泳道矩阵，兼容 `.expressionmap` 与 `.reabank`。 |
