@@ -38,16 +38,20 @@ python .\build.py --release-zip v0.1.0
 | 模块 | 入口与用途 |
 | --- | --- |
 | [smart-editing](mods/smart-editing/) | 在智能编辑菜单切换 Studio One 或 Cubase 风格的鼠标操作，恢复原分配。 |
+| [item-edge-smart-loop](mods/item-edge-smart-loop/) | 在编排视图片段右边缘区分上下半区：上半区拖拽循环，下半区拖拽延长留白，避让原生淡出角手柄。 |
+| [aux-send-workflow](mods/aux-send-workflow/) | 在原生 FX Browser `Alt+拖拽` 插件到轨道，或从轨道/通道菜单一步新建 Aux 效果轨、自动 100% Wet 并建立发送。 |
+| [channel-fx-strip](mods/channel-fx-strip/) | 底部原生停靠通道效果链、原生拆分器拓扑与 Pro Tools 风格纵向 Sends 槽（支持竖拖调电平、`Shift+单击` 静音）。 |
 | [phrase-editing](mods/phrase-editing/) | 从 Item 菜单复制、重复、拆分、拉伸和移调 MIDI 乐句，单独复制表情。 |
 | [piano-roll-envelope](mods/piano-roll-envelope/) | 从原生 CC 下拉菜单绑定轨道或 FX 包络，支持画笔、直线、抛物线、周期曲线、擦除与 CC 转稀疏包络。 |
-| [expression-map](mods/expression-map/) | 在 Bank/Program 通道编辑演奏法，导入 Cubase `.expressionmap` 和 Reaticulate `.reabank`，用 JSFX 转译控制事件。 |
+| [expression-map](mods/expression-map/) | 在 Bank/Program 通道编辑演奏法，支持紧凑单行色块切段/拖移边界与泳道矩阵，兼容 `.expressionmap` 与 `.reabank`。 |
 | [chord-track](mods/chord-track/) | 在和弦工作台创建受管轨道，以原生 Item 编排和弦，识别选中音符、生成 MIDI、设置转位和 Drop-2。 |
 | [chord-follow](mods/chord-follow/) | 按和弦时间线离线改写音符，支持平行移调、和弦音匹配、声部连接、低音和旋律跟随。 |
 | [scale-assistant](mods/scale-assistant/) | 在钢琴卷帘显示主音、调内音和音级，跟随和弦轨，吸附选中音符或选择调外音。 |
 | [global-tracks](mods/global-tracks/) | 在 MIDI 标尺显示和弦与标记、区域，或切换为速度、拍号与调性变化。 |
 | [track-inspector](mods/track-inspector/) | 从轨道面板或混音器菜单设置播放偏移、整轨移调，访问 FX 链、输入、发送与输出。 |
 | [arranger-track](mods/arranger-track/) | 以原生 Region 为乐段，循环试听、追加副本、交换相邻乐段或指定编曲顺序。 |
-| [midi-visibility-panel](mods/midi-visibility-panel/) | 将原生 MIDI Track List 停靠到左侧，保留分隔条和可见性操作，提供网格菜单。 |
+| [midi-inspector](mods/midi-inspector/) | 在原生 MIDI 编辑器左侧停靠可折叠/可滚动检查器，提供时值量化（强度/摇摆）、和弦轨联动音阶吸附、Cubase 16 风格 MIDI 扫弦（起音/尾音强度、斜率、对齐、固定尾音、交替扫弦与力度斜率）、实时力度、连奏与移调及一键幽灵音符。 |
+| [midi-visibility-panel](mods/midi-visibility-panel/) | 将原生 MIDI Track List 停靠到左侧并与检查器协同布局，提供一键只读幽灵音符开关与网格精度菜单。 |
 | [piano-roll-default-zoom](mods/piano-roll-default-zoom/) | 首次打开空白 MIDI Item 时按 DPI 调整音符行高。 |
 | [score-sync](mods/score-sync/) | 在原生乐谱视图内显示多轨垂直总谱，支持 MuseScore 和 MusicXML 导入。 |
 | [audio-tempo-sync](mods/audio-tempo-sync/) | 为音频对象设置节拍时间基准与变速拉伸，使音频随工程速度变化。 |
@@ -144,9 +148,9 @@ REAPER 的音符主体没有独立的上下半区修饰键，因此力度使用 
 
 - [build.py](build.py) 发现 MSVC x64 工具链。[mod_builder.py](tools/mod_builder.py) 读取各目录的 `mod.json`，检查重复 ID 和源文件路径，收集框架与 Mod 源码。
 - [mod_api.h](framework/native/include/rmf/mod_api.h) 定义 `IMod` 和 `RMF_REGISTER_MOD`。在 `mods/<id>/native/` 实现独立模块，声明 `ModDomain`，在清单的 `native.sources` 中列出源文件。动作型模块可复用 [ActionMod](framework/native/include/rmf/action_mod.h)。
-- [共享上下文](framework/native/include/rmf/context_services.h) 集中采集工程、和弦、演奏法和编辑器状态。通过 `EventBus` 通知变化，由 `CommandRegistry` 注册动作。需要编辑 MIDI 乐句时，通过 [PhraseContext](framework/native/include/rmf/phrase_context.h) 查询绑定和键位开关。
+- [共享上下文](framework/native/include/rmf/context_services.h) 集中采集工程、活动轨道/发送路由（含 `CreateAuxSendTrack`）、和弦、演奏法、MIDI 选区与只读幽灵音符状态。通过 `EventBus` 通知变化，由 `CommandRegistry` 注册动作。需要编辑 MIDI 乐句时，通过 [PhraseContext](framework/native/include/rmf/phrase_context.h) 查询绑定和键位开关。
 - [NativeMidiLaneRegistry](framework/native/src/native_midi_lane_registry.cpp) 统一探测宿主 ABI，管理通道命名、原生菜单、LICE 绘制、坐标换算、命中检测及输入派发。探测失败时跳过该组挂钩。底层使用仓库随附的 [MinHook](framework/native/third_party/minhook/LICENSE.txt)。
-- [NativeEditorLayout](framework/native/src/native_editor_layout.cpp) 按 HWND 管理轨道列表与工具栏，在宿主处理尺寸和 DPI 变化后顺序应用调整。卸载布局项时请求宿主重新布局。
+- [NativeEditorLayout](framework/native/src/native_editor_layout.cpp) 按 HWND 协同管理左侧检查器（`Slot::Inspector`）、原生轨道列表（`Slot::TrackList`）与居中工具栏（`Slot::Toolbar`），维护左侧保留宽度与托管子窗口注册，在宿主处理尺寸和 DPI 变化后顺序应用调整。卸载布局项时请求宿主重新布局。
 - 修改工程数据使用 `ScopedUndoBlock`。绘制路径避免磁盘 I/O 和大型 Chunk 解析。新增 SDK 调用在 [reaper_api.h](framework/native/include/rmf/reaper_api.h) 按需声明。构建产物留在 `dist/`。
 
 更完整的贡献与验收约定见 [AGENTS.md](AGENTS.md)。

@@ -2,10 +2,12 @@
 
 #include "rmf/diagnostics.h"
 #include "rmf/music_theory.h"
+#include "rmf/native_theme.h"
 #include "rmf/state_store.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -37,6 +39,8 @@ constexpr UINT_PTR kDarkLvHeaderSubclassId = 0x524D4844u;
 std::mutex g_projMutex;
 ProjectSnapshot g_proj;
 std::vector<ProjectMarkerItem> g_projMarkers;
+std::vector<TrackSendInfo> g_activeTrackSends;
+HWND g_cachedTrackView = nullptr;
 
 std::mutex g_harmMutex;
 HarmonySnapshot g_harm;
@@ -54,6 +58,8 @@ MidiEditorSnapshot g_midi;
 std::vector<MediaItem_Take*> g_visibleTakes;
 std::vector<MediaItem_Take*> g_editableTakes;
 std::atomic<bool> g_activeItemOnlyFocus{true};
+std::atomic<bool> g_ghostNotesEnabled{false};
+std::atomic<int> g_ghostScope{0};
 std::atomic<bool> g_inMidiSync{false};
 std::atomic<bool> g_autoSwitchedToTrackColor{false};
 std::atomic<bool> g_userPinnedColorMode{false};
@@ -270,6 +276,7 @@ void RefreshProjectSnapshot() {
     std::string activeName;
     int activeColor = 0;
     int activeFxCnt = 0;
+    std::vector<TrackSendInfo> activeSends;
     if (activeTrk) {
         activeGuid = ProjectContext::TrackGuid(activeTrk);
         if (GetTrackName) {
@@ -279,6 +286,7 @@ void RefreshProjectSnapshot() {
         }
         if (GetTrackColor) activeColor = GetTrackColor(activeTrk);
         if (TrackFX_GetCount) activeFxCnt = TrackFX_GetCount(activeTrk);
+        activeSends = ProjectContext::QueryTrackSends(activeTrk);
     }
 
     bool stateChanged = false;
@@ -286,9 +294,28 @@ void RefreshProjectSnapshot() {
     bool transportChanged = false;
     bool activeTrackChanged = false;
     bool activeFxChanged = false;
+    bool sendsChanged = false;
     std::string projName;
     uint64_t newVersion = 0;
     uint64_t newSelVersion = 0;
+    uint64_t newSendsVersion = 0;
+
+    auto sendsEqual = [](const std::vector<TrackSendInfo>& a, const std::vector<TrackSendInfo>& b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (a[i].sendIndex != b[i].sendIndex ||
+                a[i].destTrack != b[i].destTrack ||
+                a[i].destTrackName != b[i].destTrackName ||
+                a[i].destTrackColorNative != b[i].destTrackColorNative ||
+                a[i].muted != b[i].muted ||
+                a[i].sendMode != b[i].sendMode ||
+                std::fabs(a[i].volume - b[i].volume) > 1e-4 ||
+                std::fabs(a[i].pan - b[i].pan) > 1e-4) {
+                return false;
+            }
+        }
+        return true;
+    };
 
     {
         std::lock_guard<std::mutex> lock(g_projMutex);
@@ -317,6 +344,11 @@ void RefreshProjectSnapshot() {
         if (activeTrk == g_proj.activeTrack && activeFxCnt != g_proj.activeTrackFxCount) {
             activeFxChanged = true;
         }
+        if (!sendsEqual(activeSends, g_activeTrackSends)) {
+            sendsChanged = true;
+            g_activeTrackSends = std::move(activeSends);
+            ++g_proj.sendsVersion;
+        }
         g_proj.project = proj;
         g_proj.stateChangeCount = scc;
         g_proj.playState = ps;
@@ -334,9 +366,11 @@ void RefreshProjectSnapshot() {
         g_proj.activeTrackName = activeName;
         g_proj.activeTrackColorNative = activeColor;
         g_proj.activeTrackFxCount = activeFxCnt;
+        g_proj.activeTrackSendCount = static_cast<int>(g_activeTrackSends.size());
         g_proj.selectedTrackCount = selTrkCnt;
         newVersion = g_proj.version;
         newSelVersion = g_proj.selectionVersion;
+        newSendsVersion = g_proj.sendsVersion;
     }
 
     if (stateChanged) {
@@ -393,6 +427,13 @@ void RefreshProjectSnapshot() {
         EventBus::Publish("project.track_fx_changed", {
             {"track_guid", activeGuid},
             {"fx_count", std::to_string(activeFxCnt)},
+        });
+    }
+    if (sendsChanged) {
+        EventBus::Publish("project.track_sends_changed", {
+            {"track_guid", activeGuid},
+            {"send_count", std::to_string(static_cast<int>(ProjectContext::Snapshot().activeTrackSendCount))},
+            {"version", std::to_string(newSendsVersion)},
         });
     }
 }
@@ -469,6 +510,8 @@ void RefreshMidiEditorSnapshot(bool fullTakeEnum) {
         g_midi.activeItem = activeItem;
         g_midi.activeTrack = activeTrack;
         g_midi.activeItemOnlyFocus = g_activeItemOnlyFocus.load(std::memory_order_acquire);
+        g_midi.ghostNotesEnabled = g_ghostNotesEnabled.load(std::memory_order_acquire);
+        g_midi.ghostScope = static_cast<GhostNoteScope>(std::clamp(g_ghostScope.load(std::memory_order_acquire), 0, 2));
         if (ed && doTakeEnum) {
             auto prevSorted = g_visibleTakes;
             auto nextSorted = visTakes;
@@ -508,7 +551,9 @@ void RefreshMidiEditorSnapshot(bool fullTakeEnum) {
     }
 
     if (ed && (editorChanged || activeTakeChanged)) {
-        if (g_activeItemOnlyFocus.load(std::memory_order_acquire)) {
+        if (g_ghostNotesEnabled.load(std::memory_order_acquire) && mode == MidiViewMode::PianoRoll) {
+            MidiEditorContext::ApplyGhostNotes(ed);
+        } else if (g_activeItemOnlyFocus.load(std::memory_order_acquire)) {
             EnforceActiveItemOnlyOnEditor(ed, mode, true);
         } else {
             // 即使关闭专注模式，也保持 40892 关闭以避免切轨丢失参考轨
@@ -563,10 +608,11 @@ LRESULT CALLBACK SharedDarkLvHeaderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             auto* cd = reinterpret_cast<NMCUSTOMDRAW*>(lp);
             if (cd->dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
             if (cd->dwDrawStage == CDDS_ITEMPREPAINT) {
-                HBRUSH bg = CreateSolidBrush(RGB(44, 46, 50));
+                const auto& pal = rmf::theme::CurrentPalette();
+                HBRUSH bg = CreateSolidBrush(pal.toolbarBg.ToColorRef());
                 FillRect(cd->hdc, &cd->rc, bg);
                 DeleteObject(bg);
-                HPEN sep = CreatePen(PS_SOLID, 1, RGB(64, 66, 72));
+                HPEN sep = CreatePen(PS_SOLID, 1, pal.border.ToColorRef());
                 HGDIOBJ oldP = SelectObject(cd->hdc, sep);
                 MoveToEx(cd->hdc, cd->rc.right - 1, cd->rc.top + 3, nullptr);
                 LineTo(cd->hdc, cd->rc.right - 1, cd->rc.bottom - 3);
@@ -585,7 +631,7 @@ LRESULT CALLBACK SharedDarkLvHeaderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
                 tr.left += 8;
                 tr.right -= 6;
                 SetBkMode(cd->hdc, TRANSPARENT);
-                SetTextColor(cd->hdc, RGB(212, 216, 224));
+                SetTextColor(cd->hdc, pal.textPrimary.ToColorRef());
                 DrawTextW(cd->hdc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 return CDRF_SKIPDEFAULT;
             }
@@ -623,6 +669,302 @@ std::vector<ProjectMarkerItem> ProjectContext::Markers() {
 
 void ProjectContext::RefreshNow() {
     RefreshProjectSnapshot();
+}
+
+HWND ProjectContext::ArrangeTrackViewHwnd() noexcept {
+    if (g_cachedTrackView && IsWindow(g_cachedTrackView)) {
+        return g_cachedTrackView;
+    }
+    g_cachedTrackView = nullptr;
+    HWND mainHwnd = ReaperBridge::MainHwnd();
+    if (!mainHwnd || !IsWindow(mainHwnd)) return nullptr;
+
+    if (HWND dlg = GetDlgItem(mainHwnd, 1000); dlg && IsWindow(dlg)) {
+        const std::wstring cls = ReaperBridge::GetWindowClassWStr(dlg);
+        const std::wstring txt = ReaperBridge::GetWindowTextWStr(dlg);
+        if (_wcsicmp(cls.c_str(), L"REAPERTrackListWindow") == 0 ||
+            _wcsicmp(txt.c_str(), L"trackview") == 0) {
+            g_cachedTrackView = dlg;
+            return g_cachedTrackView;
+        }
+    }
+
+    struct Search {
+        HWND parent = nullptr;
+        HWND found = nullptr;
+    } s{mainHwnd, nullptr};
+
+    EnumChildWindows(
+        mainHwnd,
+        [](HWND child, LPARAM lp) -> BOOL {
+            auto* st = reinterpret_cast<Search*>(lp);
+            if (!child || GetParent(child) != st->parent) return TRUE;
+            const std::wstring cls = ReaperBridge::GetWindowClassWStr(child);
+            const std::wstring txt = ReaperBridge::GetWindowTextWStr(child);
+            if (_wcsicmp(cls.c_str(), L"REAPERTrackListWindow") == 0 ||
+                _wcsicmp(txt.c_str(), L"trackview") == 0) {
+                st->found = child;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&s));
+    g_cachedTrackView = s.found;
+    return g_cachedTrackView;
+}
+
+std::vector<MediaTrack*> ProjectContext::SelectedTracks(ReaProject* proj) {
+    std::vector<MediaTrack*> out;
+    if (!CountSelectedTracks || !GetSelectedTrack) return out;
+    const int n = CountSelectedTracks(proj);
+    out.reserve(static_cast<size_t>((std::max)(0, n)));
+    for (int i = 0; i < n; ++i) {
+        if (MediaTrack* tr = GetSelectedTrack(proj, i)) {
+            out.push_back(tr);
+        }
+    }
+    return out;
+}
+
+MediaTrack* ProjectContext::ResolveActiveTrack(bool preferMidiEditor) noexcept {
+    if (preferMidiEditor) {
+        const MidiEditorSnapshot mSnap = MidiEditorContext::Snapshot();
+        if (mSnap.editorHwnd && mSnap.activeTrack) return mSnap.activeTrack;
+    }
+    const ProjectSnapshot pSnap = Snapshot();
+    if (pSnap.selectedTrackCount > 0 && pSnap.activeTrack) {
+        return pSnap.activeTrack;
+    }
+    if (!preferMidiEditor) {
+        const MidiEditorSnapshot mSnap = MidiEditorContext::Snapshot();
+        if (mSnap.editorHwnd && mSnap.activeTrack) return mSnap.activeTrack;
+    }
+    if (pSnap.activeTrack) return pSnap.activeTrack;
+    return GetLastTouchedTrack ? GetLastTouchedTrack() : nullptr;
+}
+
+std::vector<TrackSendInfo> ProjectContext::ActiveTrackSends() {
+    std::lock_guard<std::mutex> lock(g_projMutex);
+    return g_activeTrackSends;
+}
+
+std::vector<TrackSendInfo> ProjectContext::QueryTrackSends(MediaTrack* track) {
+    std::vector<TrackSendInfo> out;
+    if (!track || !GetTrackNumSends || !GetTrackSendInfo_Value) return out;
+    const int count = GetTrackNumSends(track, 0);
+    if (count <= 0) return out;
+    out.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        TrackSendInfo info;
+        info.sendIndex = i;
+        if (GetSetTrackSendInfo) {
+            info.destTrack = static_cast<MediaTrack*>(GetSetTrackSendInfo(track, 0, i, "P_DESTTRACK", nullptr));
+        }
+        if (info.destTrack) {
+            info.destTrackGuid = TrackGuid(info.destTrack);
+            if (GetTrackName) {
+                char buf[128]{};
+                GetTrackName(info.destTrack, buf, sizeof(buf));
+                info.destTrackName = buf;
+            }
+            if (GetTrackColor) {
+                info.destTrackColorNative = GetTrackColor(info.destTrack);
+            }
+        }
+        if (info.destTrackName.empty() && GetTrackSendName) {
+            char buf[128]{};
+            if (GetTrackSendName(track, i, buf, sizeof(buf)) && buf[0]) {
+                info.destTrackName = buf;
+            }
+        }
+        if (info.destTrackName.empty()) {
+            info.destTrackName = "Send " + std::to_string(i + 1);
+        }
+        info.volume = std::clamp(GetTrackSendInfo_Value(track, 0, i, "D_VOL"), 0.0, 4.0);
+        info.pan = std::clamp(GetTrackSendInfo_Value(track, 0, i, "D_PAN"), -1.0, 1.0);
+        info.muted = GetTrackSendInfo_Value(track, 0, i, "B_MUTE") > 0.5;
+        info.sendMode = static_cast<int>(std::lround(GetTrackSendInfo_Value(track, 0, i, "I_SENDMODE")));
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+
+bool ProjectContext::SetTrackSendVolume(MediaTrack* track, int sendIndex, double linearVol) {
+    if (!track || sendIndex < 0 || !SetTrackSendInfo_Value) return false;
+    const bool ok = SetTrackSendInfo_Value(track, 0, sendIndex, "D_VOL", std::clamp(linearVol, 0.0, 4.0));
+    if (ok) RefreshNow();
+    return ok;
+}
+
+bool ProjectContext::SetTrackSendMute(MediaTrack* track, int sendIndex, bool muted) {
+    if (!track || sendIndex < 0 || !SetTrackSendInfo_Value) return false;
+    ScopedUndoBlock undo("RMF：切换发送静音");
+    const bool ok = SetTrackSendInfo_Value(track, 0, sendIndex, "B_MUTE", muted ? 1.0 : 0.0);
+    if (ok) RefreshNow();
+    return ok;
+}
+
+bool ProjectContext::SetTrackSendMode(MediaTrack* track, int sendIndex, int sendMode) {
+    if (!track || sendIndex < 0 || !SetTrackSendInfo_Value) return false;
+    ScopedUndoBlock undo("RMF：切换发送模式");
+    const bool ok = SetTrackSendInfo_Value(track, 0, sendIndex, "I_SENDMODE", static_cast<double>(sendMode));
+    if (ok) RefreshNow();
+    return ok;
+}
+
+bool ProjectContext::RemoveTrackSendAt(MediaTrack* track, int sendIndex) {
+    if (!track || sendIndex < 0 || !RemoveTrackSend) return false;
+    ScopedUndoBlock undo("RMF：移除发送");
+    const bool ok = RemoveTrackSend(track, 0, sendIndex);
+    if (ok) {
+        if (UpdateArrange) UpdateArrange();
+        RefreshNow();
+    }
+    return ok;
+}
+
+AuxSendCreateResult ProjectContext::CreateAuxSendTrack(const std::vector<MediaTrack*>& sourceTracks,
+                                                       const std::string& fxQuery,
+                                                       double initialSendDb,
+                                                       bool autoFullWet) {
+    AuxSendCreateResult res{};
+    if (fxQuery.empty() || !InsertTrackAtIndex || !GetTrack || !CountTracks) return res;
+
+    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    MediaTrack* masterTr = GetMasterTrack ? GetMasterTrack(proj) : nullptr;
+
+    std::vector<MediaTrack*> validSources;
+    validSources.reserve(sourceTracks.size());
+    int insertIdx = CountTracks(proj);
+    int maxSourceIdx = -1;
+    for (MediaTrack* src : sourceTracks) {
+        if (!src || src == masterTr) continue;
+        if (std::find(validSources.begin(), validSources.end(), src) != validSources.end()) continue;
+        validSources.push_back(src);
+        if (GetMediaTrackInfo_Value) {
+            const int tn = static_cast<int>(std::lround(GetMediaTrackInfo_Value(src, "IP_TRACKNUMBER")));
+            if (tn > maxSourceIdx) maxSourceIdx = tn;
+        }
+    }
+    if (maxSourceIdx > 0 && maxSourceIdx <= insertIdx) {
+        insertIdx = maxSourceIdx;
+    }
+
+    auto cleanFxDisplayName = [](const std::string& raw) -> std::string {
+        std::string s = raw;
+        const size_t colon = s.find(": ");
+        if (colon != std::string::npos && colon < 12) {
+            s = s.substr(colon + 2);
+        }
+        const size_t paren = s.rfind(" (");
+        if (paren != std::string::npos && paren > 0 && s.back() == ')') {
+            s = s.substr(0, paren);
+        }
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+        return s.empty() ? raw : s;
+    };
+
+    auto configureAuxFullWet = [](MediaTrack* tr, int fxIdx) -> bool {
+        if (!tr || fxIdx < 0 || !TrackFX_GetNumParams || !TrackFX_GetParamName || !TrackFX_SetParamNormalized) {
+            return false;
+        }
+        const int numP = TrackFX_GetNumParams(tr, fxIdx);
+        // REAPER 末尾通常附加宿主级 Bypass / Wet / Delta 三个内置参数，优先匹配插件自身参数
+        const int pluginParamLimit = (numP >= 3) ? (numP - 3) : numP;
+        int separateDryIdx = -1;
+        int combinedMixIdx = -1;
+
+        for (int p = 0; p < pluginParamLimit; ++p) {
+            char nb[128]{};
+            if (!TrackFX_GetParamName(tr, fxIdx, p, nb, sizeof(nb))) continue;
+            std::string low = nb;
+            std::transform(low.begin(), low.end(), low.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (low == "dry" || low == "dry level" || low == "dry gain" || low == "dry out" ||
+                low == "dry signal" || low == "dry volume") {
+                separateDryIdx = p;
+            } else if (combinedMixIdx < 0 &&
+                       (low == "mix" || low == "dry/wet" || low == "dry-wet" || low == "dry / wet" ||
+                        low == "wet mix" || low == "fx mix" || low == "blend")) {
+                combinedMixIdx = p;
+            }
+        }
+        if (separateDryIdx >= 0) {
+            // 独立 Dry/Wet（如 ReaDelay / ReaVerbate / ReaVerb）：只将 Dry 置零，保留默认 0 dB Wet 避免增益暴冲
+            TrackFX_SetParamNormalized(tr, fxIdx, separateDryIdx, 0.0);
+            return true;
+        }
+        if (combinedMixIdx >= 0) {
+            TrackFX_SetParamNormalized(tr, fxIdx, combinedMixIdx, 1.0);
+            return true;
+        }
+        return false;
+    };
+
+    ScopedUndoBlock undo("RMF：一步新建 Aux 发送轨", proj);
+    if (PreventUIRefresh) PreventUIRefresh(1);
+
+    InsertTrackAtIndex(insertIdx, true);
+    MediaTrack* auxTr = GetTrack(proj, insertIdx);
+    if (!auxTr) {
+        if (PreventUIRefresh) PreventUIRefresh(-1);
+        return res;
+    }
+
+    int fxIdx = -1;
+    std::string resolvedFxName = fxQuery;
+    if (TrackFX_AddByName) {
+        fxIdx = TrackFX_AddByName(auxTr, fxQuery.c_str(), false, -1);
+        if (fxIdx >= 0 && TrackFX_GetFXName) {
+            char fnb[256]{};
+            if (TrackFX_GetFXName(auxTr, fxIdx, fnb, sizeof(fnb)) && fnb[0]) {
+                resolvedFxName = fnb;
+            }
+        }
+    }
+
+    res.trackName = "Aux · " + cleanFxDisplayName(resolvedFxName);
+    if (GetSetMediaTrackInfo_String) {
+        std::string mutableName = res.trackName;
+        GetSetMediaTrackInfo_String(auxTr, "P_NAME", mutableName.data(), true);
+    }
+    if (SetMediaTrackInfo_Value) {
+        SetMediaTrackInfo_Value(auxTr, "I_MAINSEND", 1.0);
+        if (ColorToNative) {
+            const int auxCol = ColorToNative(0x46, 0x82, 0xA8) | 0x01000000;
+            SetMediaTrackInfo_Value(auxTr, "I_CUSTOMCOLOR", static_cast<double>(auxCol));
+        }
+    }
+
+    if (autoFullWet && fxIdx >= 0) {
+        res.wetConfigured = configureAuxFullWet(auxTr, fxIdx);
+    }
+
+    const double sendLinear = (initialSendDb <= -119.5) ? 0.0 : std::clamp(std::pow(10.0, initialSendDb / 20.0), 0.0, 4.0);
+    if (CreateTrackSend) {
+        for (MediaTrack* src : validSources) {
+            if (src == auxTr) continue;
+            const int sIdx = CreateTrackSend(src, auxTr);
+            if (sIdx >= 0) {
+                ++res.createdSends;
+                if (SetTrackSendInfo_Value) {
+                    SetTrackSendInfo_Value(src, 0, sIdx, "D_VOL", sendLinear);
+                    SetTrackSendInfo_Value(src, 0, sIdx, "I_SENDMODE", 0.0); // Post-Fader
+                }
+            }
+        }
+    }
+
+    res.auxTrack = auxTr;
+    res.fxIndex = fxIdx;
+
+    if (TrackList_AdjustWindows) TrackList_AdjustWindows(false);
+    if (UpdateArrange) UpdateArrange();
+    if (PreventUIRefresh) PreventUIRefresh(-1);
+
+    RefreshNow();
+    return res;
 }
 
 int ProjectContext::LivePlayState(ReaProject* proj) noexcept {
@@ -827,6 +1169,20 @@ MidiEditorSnapshot MidiEditorContext::Snapshot() {
     return g_midi;
 }
 
+HWND MidiEditorContext::ActiveEditorHwnd() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(g_midiMutex);
+        if (g_midi.editorHwnd && IsWindow(g_midi.editorHwnd)) {
+            return g_midi.editorHwnd;
+        }
+    }
+    if (MIDIEditor_GetActive) {
+        HWND ed = MIDIEditor_GetActive();
+        if (ed && IsWindow(ed)) return ed;
+    }
+    return nullptr;
+}
+
 std::vector<MediaItem_Take*> MidiEditorContext::VisibleTakes() {
     std::lock_guard<std::mutex> lock(g_midiMutex);
     return g_visibleTakes;
@@ -865,6 +1221,224 @@ void MidiEditorContext::ApplyActiveItemOnlyFocus(HWND editorHwnd) {
         const MidiEditorSnapshot snap = Snapshot();
         EnforceActiveItemOnlyOnEditor(editorHwnd, snap.mode, true);
     }
+}
+
+namespace {
+
+bool IsManagedChordTrack(MediaTrack* tr) noexcept {
+    if (!tr || !GetSetMediaTrackInfo_String) return false;
+    char buf[64]{};
+    if (GetSetMediaTrackInfo_String(tr, "P_EXT:RMF_CHORD_TRACK", buf, false) && buf[0] == '1') {
+        return true;
+    }
+    if (GetTrackName) {
+        char nb[128]{};
+        GetTrackName(tr, nb, sizeof(nb));
+        if (std::string(nb) == "RMF Chord Track") return true;
+    }
+    return false;
+}
+
+MediaTrack* TopFolderParent(MediaTrack* tr) noexcept {
+    if (!tr || !GetParentTrack) return nullptr;
+    MediaTrack* cur = GetParentTrack(tr);
+    MediaTrack* top = cur;
+    for (int depth = 0; depth < 16 && cur; ++depth) {
+        top = cur;
+        cur = GetParentTrack(cur);
+    }
+    return top;
+}
+
+} // namespace
+
+bool MidiEditorContext::IsGhostNotesEnabled() noexcept {
+    return g_ghostNotesEnabled.load(std::memory_order_acquire);
+}
+
+GhostNoteScope MidiEditorContext::GetGhostNotesScope() noexcept {
+    return static_cast<GhostNoteScope>(std::clamp(g_ghostScope.load(std::memory_order_acquire), 0, 2));
+}
+
+void MidiEditorContext::SetGhostNotesEnabled(bool enabled, bool applyNow) {
+    const bool prev = g_ghostNotesEnabled.exchange(enabled, std::memory_order_acq_rel);
+    StateStore::SetBool("midi_ghost_notes_enabled", enabled, true);
+    {
+        std::lock_guard<std::mutex> lock(g_midiMutex);
+        g_midi.ghostNotesEnabled = enabled;
+        ++g_midi.version;
+    }
+    if (applyNow) {
+        ApplyGhostNotes(ActiveEditorHwnd());
+    }
+    if (prev != enabled) {
+        EventBus::Publish("midi_editor.ghost_changed", {
+            {"enabled", enabled ? "1" : "0"},
+            {"scope", std::to_string(g_ghostScope.load(std::memory_order_acquire))},
+        });
+    }
+}
+
+void MidiEditorContext::SetGhostNotesScope(GhostNoteScope scope, bool applyNow) {
+    const int sc = std::clamp(static_cast<int>(scope), 0, 2);
+    const int prev = g_ghostScope.exchange(sc, std::memory_order_acq_rel);
+    StateStore::SetInt("midi_ghost_notes_scope", sc, true);
+    {
+        std::lock_guard<std::mutex> lock(g_midiMutex);
+        g_midi.ghostScope = static_cast<GhostNoteScope>(sc);
+        ++g_midi.version;
+    }
+    if (applyNow && g_ghostNotesEnabled.load(std::memory_order_acquire)) {
+        ApplyGhostNotes(ActiveEditorHwnd());
+    }
+    if (prev != sc) {
+        EventBus::Publish("midi_editor.ghost_changed", {
+            {"enabled", g_ghostNotesEnabled.load(std::memory_order_acquire) ? "1" : "0"},
+            {"scope", std::to_string(sc)},
+        });
+    }
+}
+
+bool MidiEditorContext::ToggleGhostNotes() {
+    const bool next = !IsGhostNotesEnabled();
+    SetGhostNotesEnabled(next, true);
+    return next;
+}
+
+bool MidiEditorContext::ApplyGhostNotes(HWND editorHwnd) {
+    if (!editorHwnd) editorHwnd = ActiveEditorHwnd();
+    if (!editorHwnd || !IsWindow(editorHwnd) || !MIDIEditor_GetTake) return false;
+    if (!GetMediaItemTake_Item || !GetMediaItemTake_Track || !CountTracks || !GetTrack ||
+        !CountTrackMediaItems || !GetTrackMediaItem || !GetActiveTake || !TakeIsMIDI) {
+        return false;
+    }
+
+    MediaItem_Take* activeTake = MIDIEditor_GetTake(editorHwnd);
+    if (!activeTake) return false;
+    MediaItem* activeItem = GetMediaItemTake_Item(activeTake);
+    MediaTrack* activeTrack = GetMediaItemTake_Track(activeTake);
+    if (!activeItem || !activeTrack) return false;
+
+    if (!IsGhostNotesEnabled()) {
+        std::vector<MediaItem*> onlyActive{activeItem};
+        const bool ok = SyncVisibleItems(editorHwnd, onlyActive);
+        LockOtherTracksReadOnly(editorHwnd, true);
+        return ok;
+    }
+
+    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    const double actPos = GetMediaItemInfo_Value ? GetMediaItemInfo_Value(activeItem, "D_POSITION") : 0.0;
+    const double actLen = GetMediaItemInfo_Value ? GetMediaItemInfo_Value(activeItem, "D_LENGTH") : 0.0;
+    const double actEnd = actPos + (std::max)(0.01, actLen);
+    const GhostNoteScope scope = GetGhostNotesScope();
+    MediaTrack* activeFolderRoot = TopFolderParent(activeTrack);
+
+    std::vector<MediaItem*> desiredVisible;
+    desiredVisible.push_back(activeItem);
+
+    const int trackCnt = CountTracks(proj);
+    for (int t = 0; t < trackCnt; ++t) {
+        MediaTrack* tr = GetTrack(proj, t);
+        if (!tr || tr == activeTrack) continue;
+        if (IsManagedChordTrack(tr)) continue;
+        if (GetMediaTrackInfo_Value && GetMediaTrackInfo_Value(tr, "B_MUTE") > 0.5) continue;
+
+        if (scope == GhostNoteScope::SameFolder && activeFolderRoot) {
+            if (TopFolderParent(tr) != activeFolderRoot && tr != activeFolderRoot) continue;
+        }
+
+        const int itemCnt = CountTrackMediaItems(tr);
+        for (int i = 0; i < itemCnt; ++i) {
+            MediaItem* it = GetTrackMediaItem(tr, i);
+            if (!it) continue;
+            if (GetMediaItemInfo_Value && GetMediaItemInfo_Value(it, "B_MUTE") > 0.5) continue;
+            MediaItem_Take* tk = GetActiveTake(it);
+            if (!tk || !TakeIsMIDI(tk)) continue;
+
+            if (scope == GhostNoteScope::OverlappingTracks && GetMediaItemInfo_Value) {
+                const double pos = GetMediaItemInfo_Value(it, "D_POSITION");
+                const double len = GetMediaItemInfo_Value(it, "D_LENGTH");
+                const double end = pos + (std::max)(0.0, len);
+                if (end <= actPos + 1e-4 || pos >= actEnd - 1e-4) continue;
+            }
+            desiredVisible.push_back(it);
+            if (desiredVisible.size() >= 128) break;
+        }
+        if (desiredVisible.size() >= 128) break;
+    }
+
+    const bool ok = SyncVisibleItems(editorHwnd, desiredVisible);
+    // 强制锁定所有非活动轨道为只读幽灵参照，并屏蔽次要轨道 CC 干扰
+    LockOtherTracksReadOnly(editorHwnd, true);
+    SetMidiToggle(editorHwnd, kMidiCmdNoCCNonEditable, true);
+    SetMidiToggle(editorHwnd, kMidiCmdNoCCSecondary, true);
+    return ok;
+}
+
+MidiNoteSelectionSummary MidiEditorContext::QueryNoteSelection(MediaItem_Take* take) {
+    MidiNoteSelectionSummary sum{};
+    if (!take) {
+        const MidiEditorSnapshot ms = Snapshot();
+        take = ms.activeTake;
+    }
+    if (!take || !TakeIsMIDI || !TakeIsMIDI(take) || !MIDI_CountEvts || !MIDI_GetNote) {
+        return sum;
+    }
+
+    if (MIDI_GetGrid) {
+        double sw = 0.0;
+        const double g = MIDI_GetGrid(take, &sw, nullptr);
+        if (g > 1e-5 && g <= 16.0) sum.gridQN = g;
+        sum.swing = std::clamp(sw, -1.0, 1.0);
+    }
+
+    int noteCnt = 0, ccCnt = 0, textCnt = 0;
+    MIDI_CountEvts(take, &noteCnt, &ccCnt, &textCnt);
+    sum.totalNotes = (std::max)(0, noteCnt);
+    if (noteCnt <= 0) return sum;
+
+    int selCnt = 0;
+    int64_t velSum = 0;
+    int minV = 127;
+    int maxV = 1;
+    double lenQnSum = 0.0;
+    std::vector<int> selPitches;
+    selPitches.reserve(32);
+
+    for (int i = 0; i < noteCnt; ++i) {
+        bool sel = false, muted = false;
+        double startPpq = 0.0, endPpq = 0.0;
+        int chan = 0, pitch = 60, vel = 96;
+        if (!MIDI_GetNote(take, i, &sel, &muted, &startPpq, &endPpq, &chan, &pitch, &vel)) continue;
+        if (!sel) continue;
+        ++selCnt;
+        velSum += vel;
+        minV = (std::min)(minV, vel);
+        maxV = (std::max)(maxV, vel);
+        if (MIDI_GetProjQNFromPPQPos) {
+            const double q1 = MIDI_GetProjQNFromPPQPos(take, startPpq);
+            const double q2 = MIDI_GetProjQNFromPPQPos(take, endPpq);
+            if (q2 > q1) lenQnSum += (q2 - q1);
+        }
+        if (selPitches.size() < 24) {
+            selPitches.push_back(pitch);
+        }
+    }
+
+    sum.selectedNotes = selCnt;
+    if (selCnt > 0) {
+        sum.avgVelocity = std::clamp(static_cast<int>(std::lround(static_cast<double>(velSum) / selCnt)), 1, 127);
+        sum.minVelocity = std::clamp(minV, 1, 127);
+        sum.maxVelocity = std::clamp(maxV, 1, 127);
+        if (lenQnSum > 1e-4) sum.avgLengthQN = lenQnSum / selCnt;
+        if (selPitches.size() >= 2) {
+            theory::ChordSpec chord{};
+            if (theory::DetectChordFromPitches(selPitches, chord)) {
+                sum.detectedChord = chord.FormatLabel();
+            }
+        }
+    }
+    return sum;
 }
 
 bool MidiEditorContext::SyncVisibleItems(HWND editorHwnd, const std::vector<MediaItem*>& items) {
@@ -1242,11 +1816,12 @@ void NativeUi::ApplyDarkTheme(HWND h, const wchar_t* themeName) noexcept {
 
 void NativeUi::ApplyDarkTitleBar(HWND hwnd) noexcept {
     if (!hwnd) return;
-    const BOOL dark = TRUE;
+    const auto& pal = rmf::theme::CurrentPalette();
+    const BOOL dark = pal.isDark ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
-    COLORREF cap = RGB(34, 34, 36);
-    COLORREF txt = RGB(230, 232, 236);
-    COLORREF border = RGB(66, 68, 74);
+    COLORREF cap = pal.toolbarBg.ToColorRef();
+    COLORREF txt = pal.textPrimary.ToColorRef();
+    COLORREF border = pal.border.ToColorRef();
     DwmSetWindowAttribute(hwnd, 35, &cap, sizeof(cap));
     DwmSetWindowAttribute(hwnd, 36, &txt, sizeof(txt));
     DwmSetWindowAttribute(hwnd, 34, &border, sizeof(border));
@@ -1302,6 +1877,8 @@ void NativeUi::ApplyDarkListViewHeader(HWND listView) noexcept {
 void ContextServices::Initialize() {
     if (g_servicesActive.exchange(true, std::memory_order_acq_rel)) return;
     g_activeItemOnlyFocus.store(StateStore::GetBool("midi_active_item_only_focus", true), std::memory_order_release);
+    g_ghostNotesEnabled.store(StateStore::GetBool("midi_ghost_notes_enabled", false), std::memory_order_release);
+    g_ghostScope.store(StateStore::GetInt("midi_ghost_notes_scope", 0, 2, 0), std::memory_order_release);
     RefreshProjectSnapshot();
     RefreshMidiEditorSnapshot(true);
     g_timerToken = ReaperBridge::AddTimerCallback(OnContextTick);
@@ -1313,10 +1890,12 @@ void ContextServices::Shutdown() {
         ReaperBridge::RemoveTimerCallback(g_timerToken);
         g_timerToken = 0;
     }
+    g_cachedTrackView = nullptr;
     CommandRegistry::Clear();
     {
         std::lock_guard<std::mutex> lock(g_projMutex);
         g_projMarkers.clear();
+        g_activeTrackSends.clear();
     }
     {
         std::lock_guard<std::mutex> lock(g_harmMutex);

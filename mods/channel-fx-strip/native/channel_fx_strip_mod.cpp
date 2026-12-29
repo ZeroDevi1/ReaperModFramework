@@ -36,12 +36,14 @@ enum class HitKind : uint8_t {
     TabRouting,
     BtnAddFx,
     BtnAddSplitter,
+    BtnAddSend,
     TopChip,
     StripMute,
     StripSolo,
     StripRec,
     StripPan,
     StripVol,
+    SendSlot,
     CardBypass,
     CardTitle,
     CardPrevPreset,
@@ -124,16 +126,8 @@ void ApplyDarkChrome(HWND hwnd) noexcept {
 }
 
 MediaTrack* ResolveActiveTrack() noexcept {
-    // 统一消费框架共享 ProjectContext 与 MidiEditorContext，不再孤立轮询
-    const ProjectSnapshot pSnap = ProjectContext::Snapshot();
-    if (pSnap.selectedTrackCount > 0 && pSnap.activeTrack) {
-        return pSnap.activeTrack;
-    }
-    const MidiEditorSnapshot mSnap = MidiEditorContext::Snapshot();
-    if (mSnap.editorHwnd && mSnap.activeTrack) {
-        return mSnap.activeTrack;
-    }
-    return pSnap.activeTrack;
+    // 统一消费框架共享 ProjectContext 解析活动轨道
+    return ProjectContext::ResolveActiveTrack(false);
 }
 
 double VolLinearToDb(double lin) noexcept {
@@ -229,11 +223,16 @@ struct StripState {
     POINT dragStartPt{};
     double dragStartNorm = 0.0;
     double dragStartNorm2 = 0.0;
+    bool dragMoved = false;
+    bool dragShiftAtDown = false;
+    double activeSendDragDb = 0.0;
 
     // 脏标记/节流
     int lastProjectState = -1;
+    uint64_t lastSendsVersion = 0;
     MediaTrack* lastTrackPtr = nullptr;
     int lastFxCount = -1;
+    int sendScrollOffset = 0;
 };
 
 StripState g_st;
@@ -853,6 +852,145 @@ void DrawLeftChannelStrip(Gdiplus::Graphics& g,
     else std::snprintf(dbText, sizeof(dbText), "%+.1f dB", dbVal);
     Gdiplus::SolidBrush dbBr(PalCol(pal.textPrimary));
     DrawTextUtf8(g, dbText, titleFont, dbBox, dbBr, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+}
+
+// Pro Tools 风格 REAPER 原生纵向发送槽（支持竖拖实时调电平、Shift+单击静音、双击开目标 FX）
+void DrawLeftSendsStrip(Gdiplus::Graphics& g,
+                        const Gdiplus::RectF& rc,
+                        MediaTrack* track,
+                        const Gdiplus::Font& titleFont,
+                        const Gdiplus::Font& smallFont,
+                        const Gdiplus::Font& tinyFont,
+                        double dpi) {
+    const auto& pal = rmf::theme::CurrentPalette();
+    Gdiplus::SolidBrush bgBr(PalCol(pal.panelBg));
+    g.FillRectangle(&bgBr, rc);
+    Gdiplus::Pen divPen(PalCol(pal.border), 1.0f);
+    g.DrawLine(&divPen, rc.X + rc.Width - 1, rc.Y, rc.X + rc.Width - 1, rc.Y + rc.Height);
+
+    const float pad = static_cast<float>(5.0 * dpi);
+    const float hdrH = static_cast<float>(18.0 * dpi);
+    float y = rc.Y + pad;
+
+    // 顶栏：SENDS 标题 + 紧凑 `+` 新建 Aux 发送按钮
+    Gdiplus::SolidBrush hdrBr(PalCol(pal.textSecondary));
+    DrawTextUtf8(g, "SENDS", tinyFont, Gdiplus::RectF(rc.X + pad, y, rc.Width - pad * 2 - static_cast<float>(20 * dpi), hdrH),
+                 hdrBr, Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentCenter);
+
+    const float addSz = static_cast<float>(16.0 * dpi);
+    const float addX = rc.X + rc.Width - pad - addSz;
+    const float addY = y + (hdrH - addSz) * 0.5f;
+    Gdiplus::SolidBrush addBg(PalCol(pal.btnBg));
+    FillRoundRect(g, addX, addY, addSz, addSz, static_cast<float>(2.0 * dpi), addBg);
+    Gdiplus::Pen addEdge(PalCol(pal.border), 1.0f);
+    DrawRoundRect(g, addX, addY, addSz, addSz, static_cast<float>(2.0 * dpi), addEdge);
+    Gdiplus::SolidBrush addTxt(PalCol(pal.textPrimary));
+    DrawTextUtf8(g, "+", smallFont, Gdiplus::RectF(addX, addY - 0.5f, addSz, addSz), addTxt,
+                 Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+    PushHit(MakeRect(addX, addY, addSz, addSz), HitKind::BtnAddSend);
+
+    y += hdrH + static_cast<float>(4.0 * dpi);
+    if (!track) return;
+
+    const std::vector<TrackSendInfo> sends = ProjectContext::QueryTrackSends(track);
+    const float slotH = static_cast<float>(21.0 * dpi);
+    const float slotGap = static_cast<float>(3.0 * dpi);
+    const float availH = (std::max)(slotH, rc.Y + rc.Height - y - pad);
+    const int visibleRows = (std::max)(5, static_cast<int>(std::floor((availH + slotGap) / (slotH + slotGap))));
+    const int totalRows = (std::max)(visibleRows, static_cast<int>(sends.size()));
+    const int maxScroll = (std::max)(0, totalRows - visibleRows);
+    g_st.sendScrollOffset = std::clamp(g_st.sendScrollOffset, 0, maxScroll);
+
+    const float slotW = rc.Width - pad * 2;
+    const bool isDraggingSend = g_st.dragging && g_st.dragHit.kind == HitKind::SendSlot;
+    Gdiplus::RectF activeDragRc{};
+    bool hasActiveDragRc = false;
+
+    for (int row = 0; row < visibleRows; ++row) {
+        const float sy = y + row * (slotH + slotGap);
+        if (sy + slotH > rc.Y + rc.Height - pad + 1.0f) break;
+        const int idx = g_st.sendScrollOffset + row;
+
+        if (idx < static_cast<int>(sends.size())) {
+            const TrackSendInfo& s = sends[static_cast<size_t>(idx)];
+            const bool draggingThis = isDraggingSend && g_st.dragHit.a == s.sendIndex;
+            const double norm = VolToFaderNorm(s.volume);
+            const double db = VolLinearToDb(s.volume);
+            const rmf::theme::ColorRgb destCol = rmf::theme::FromNativeReaperColor(s.destTrackColorNative, pal.accent);
+
+            Gdiplus::SolidBrush sBg(PalCol(draggingThis ? pal.btnActiveBg : (s.muted ? pal.panelBg : pal.wellBg)));
+            g.FillRectangle(&sBg, rc.X + pad, sy, slotW, slotH);
+            Gdiplus::Pen sEdge(PalCol(draggingThis ? pal.borderFocus : pal.borderSubtle), 1.0f);
+            g.DrawRectangle(&sEdge, rc.X + pad, sy, slotW, slotH);
+
+            // 左侧状态指示竖条
+            Gdiplus::SolidBrush ledBr(PalCol(s.muted ? pal.textMuted : destCol));
+            g.FillRectangle(&ledBr, rc.X + pad + 1.0f, sy + 2.0f, static_cast<float>(2.5 * dpi), slotH - 4.0f);
+
+            // 底部电平比例细条
+            if (!s.muted && norm > 0.005) {
+                Gdiplus::SolidBrush barBr(PalCol(draggingThis ? pal.accent : destCol, draggingThis ? 230 : 170));
+                g.FillRectangle(&barBr, rc.X + pad + static_cast<float>(4.5 * dpi),
+                                sy + slotH - static_cast<float>(2.5 * dpi),
+                                (slotW - static_cast<float>(5.5 * dpi)) * static_cast<float>(norm),
+                                static_cast<float>(2.0 * dpi));
+            }
+
+            // 文本与 dB 读数
+            const float dbW = static_cast<float>(34.0 * dpi);
+            const float nameX = rc.X + pad + static_cast<float>(6.0 * dpi);
+            const float nameW = (std::max)(16.0f, slotW - static_cast<float>(8.0 * dpi) - dbW);
+            const std::string label = "> " + s.destTrackName;
+            Gdiplus::SolidBrush nameBr(PalCol(s.muted ? pal.textMuted : pal.textPrimary));
+            DrawTextUtf8(g, label, tinyFont, Gdiplus::RectF(nameX, sy, nameW, slotH - 2.0f), nameBr,
+                         Gdiplus::StringAlignmentNear, Gdiplus::StringAlignmentCenter);
+
+            char dbBuf[24]{};
+            if (s.muted) std::snprintf(dbBuf, sizeof(dbBuf), "M");
+            else if (db <= -59.5) std::snprintf(dbBuf, sizeof(dbBuf), "-inf");
+            else std::snprintf(dbBuf, sizeof(dbBuf), "%.1f", db);
+            Gdiplus::SolidBrush dbBr(PalCol(draggingThis ? pal.textPrimary : (s.muted ? pal.muteRed : pal.textSecondary)));
+            DrawTextUtf8(g, dbBuf, tinyFont, Gdiplus::RectF(rc.X + pad + slotW - dbW - 2.0f, sy, dbW, slotH - 2.0f),
+                         dbBr, Gdiplus::StringAlignmentFar, Gdiplus::StringAlignmentCenter);
+
+            PushHit(MakeRect(rc.X + pad, sy, slotW, slotH), HitKind::SendSlot, s.sendIndex, 0, 0, norm);
+            if (draggingThis) {
+                activeDragRc = Gdiplus::RectF(rc.X + pad, sy, slotW, slotH);
+                hasActiveDragRc = true;
+            }
+        } else {
+            // Pro Tools 风格空发送槽占位（点击直接新建 Aux 发送）
+            Gdiplus::SolidBrush eBg(PalCol(pal.wellBg, 150));
+            g.FillRectangle(&eBg, rc.X + pad, sy, slotW, slotH);
+            Gdiplus::Pen eEdge(PalCol(pal.borderSubtle, 160), 1.0f);
+            g.DrawRectangle(&eEdge, rc.X + pad, sy, slotW, slotH);
+            Gdiplus::SolidBrush dotBr(PalCol(pal.textMuted, 130));
+            g.FillEllipse(&dotBr, rc.X + pad + static_cast<float>(5.0 * dpi),
+                          sy + (slotH - static_cast<float>(3.0 * dpi)) * 0.5f,
+                          static_cast<float>(3.0 * dpi), static_cast<float>(3.0 * dpi));
+            PushHit(MakeRect(rc.X + pad, sy, slotW, slotH), HitKind::BtnAddSend);
+        }
+    }
+
+    // 竖向拖拽发送槽时在槽上方绘制紧凑原生 dB 读数徽章（对齐 Pro Tools 交互反馈）
+    if (hasActiveDragRc) {
+        char badgeTxt[32]{};
+        if (g_st.activeSendDragDb <= -59.5) std::snprintf(badgeTxt, sizeof(badgeTxt), "-inf dB");
+        else std::snprintf(badgeTxt, sizeof(badgeTxt), "%+.1f dB", g_st.activeSendDragDb);
+        const float bw = static_cast<float>(62.0 * dpi);
+        const float bh = static_cast<float>(18.0 * dpi);
+        const float bx = activeDragRc.X + (activeDragRc.Width - bw) * 0.5f;
+        const float by = (activeDragRc.Y - bh - 3.0f >= rc.Y + 2.0f)
+                             ? (activeDragRc.Y - bh - 3.0f)
+                             : (activeDragRc.Y + activeDragRc.Height + 3.0f);
+        Gdiplus::SolidBrush bBg(PalCol(pal.toolbarBg));
+        FillRoundRect(g, bx, by, bw, bh, static_cast<float>(2.0 * dpi), bBg);
+        Gdiplus::Pen bEd(PalCol(pal.accent), 1.0f);
+        DrawRoundRect(g, bx, by, bw, bh, static_cast<float>(2.0 * dpi), bEd);
+        Gdiplus::SolidBrush bTxt(PalCol(pal.textPrimary));
+        DrawTextUtf8(g, badgeTxt, titleFont, Gdiplus::RectF(bx, by, bw, bh), bTxt,
+                     Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+    }
 }
 
 void DrawMiniFxChainView(Gdiplus::Graphics& g,
@@ -1569,6 +1707,7 @@ void PaintStripWindow(HWND hwnd) {
         drawTopBtn("拆分路由", static_cast<float>(60 * dpi), g_st.tab == ViewTab::Routing, HitKind::TabRouting);
         tx += static_cast<float>(5.0 * dpi);
         drawTopBtn("+ 插入", static_cast<float>(50 * dpi), false, HitKind::BtnAddFx);
+        drawTopBtn("+ 发送", static_cast<float>(50 * dpi), false, HitKind::BtnAddSend);
         drawTopBtn("+ 拆分器", static_cast<float>(62 * dpi), false, HitKind::BtnAddSplitter);
 
         // 当前轨 FX 插槽条（REAPER MCP FX 槽风格：2px 扁平框 + 左侧 2px 状态竖条）
@@ -1598,9 +1737,13 @@ void PaintStripWindow(HWND hwnd) {
         const Gdiplus::RectF bodyRc(0.0f, topH, static_cast<float>(w), (std::max)(10.0f, static_cast<float>(h) - topH));
         if (g_st.tab == ViewTab::MiniChain) {
             const float stripW = static_cast<float>(96.0 * dpi);
+            const float sendsW = static_cast<float>(114.0 * dpi);
             DrawLeftChannelStrip(g, Gdiplus::RectF(bodyRc.X, bodyRc.Y, stripW, bodyRc.Height),
                                  g_st.track, titleFont, smallFont, dpi);
-            DrawMiniFxChainView(g, Gdiplus::RectF(bodyRc.X + stripW, bodyRc.Y, (std::max)(10.0f, bodyRc.Width - stripW), bodyRc.Height),
+            DrawLeftSendsStrip(g, Gdiplus::RectF(bodyRc.X + stripW, bodyRc.Y, sendsW, bodyRc.Height),
+                               g_st.track, titleFont, smallFont, tinyFont, dpi);
+            const float leftTotal = stripW + sendsW;
+            DrawMiniFxChainView(g, Gdiplus::RectF(bodyRc.X + leftTotal, bodyRc.Y, (std::max)(10.0f, bodyRc.Width - leftTotal), bodyRc.Height),
                                 g_st.track, titleFont, smallFont, tinyFont, dpi);
         } else {
             DrawRoutingSplitterView(g, bodyRc, g_st.track, titleFont, smallFont, tinyFont, dpi);
@@ -1723,6 +1866,66 @@ void ShowFxCardMenu(HWND hwnd, MediaTrack* track, int fxIdx, int sx, int sy) {
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+void ShowSendSlotMenu(HWND hwnd, MediaTrack* track, int sendIdx, int sx, int sy) {
+    if (!track || sendIdx < 0) return;
+    const auto sends = ProjectContext::QueryTrackSends(track);
+    const TrackSendInfo* target = nullptr;
+    for (const auto& s : sends) {
+        if (s.sendIndex == sendIdx) {
+            target = &s;
+            break;
+        }
+    }
+    if (!target) return;
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING | (target->muted ? MF_CHECKED : 0), 1, L"静音发送");
+    AppendMenuW(menu, MF_STRING, 2, L"电平归零 (0 dB)");
+    if (target->destTrack) {
+        AppendMenuW(menu, MF_STRING, 3, L"打开目标轨 FX");
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (target->sendMode == 0 ? MF_CHECKED : 0), 10, L"Post-Fader");
+    AppendMenuW(menu, MF_STRING | (target->sendMode == 3 ? MF_CHECKED : 0), 11, L"Pre-Fader (Post-FX)");
+    AppendMenuW(menu, MF_STRING | (target->sendMode == 1 ? MF_CHECKED : 0), 12, L"Pre-FX");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 20, L"移除发送");
+
+    NativeUi::PreparePopup(hwnd, menu);
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, hwnd, nullptr);
+    DestroyMenu(menu);
+
+    switch (cmd) {
+        case 1:
+            ProjectContext::SetTrackSendMute(track, sendIdx, !target->muted);
+            break;
+        case 2: {
+            ScopedUndoBlock undo("RMF：发送电平归零");
+            ProjectContext::SetTrackSendVolume(track, sendIdx, 1.0);
+            break;
+        }
+        case 3:
+            if (target->destTrack && TrackFX_Show) TrackFX_Show(target->destTrack, 0, 3);
+            break;
+        case 10:
+            ProjectContext::SetTrackSendMode(track, sendIdx, 0);
+            break;
+        case 11:
+            ProjectContext::SetTrackSendMode(track, sendIdx, 3);
+            break;
+        case 12:
+            ProjectContext::SetTrackSendMode(track, sendIdx, 1);
+            break;
+        case 20:
+            ProjectContext::RemoveTrackSendAt(track, sendIdx);
+            break;
+        default:
+            break;
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
 void CloseStripWindow() {
     HWND h = g_st.hwnd;
     if (!h) return;
@@ -1750,9 +1953,21 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
         case WM_MOUSEWHEEL: {
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            // 若指针停留在 EQ 节点上，滚轮直接微调该频段 Q 值
             POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
             ScreenToClient(hwnd, &pt);
+            // 若指针停留在 Send 槽上，滚轮直接微调 ±1 dB 发送电平
+            if (g_st.track) {
+                if (const HitZone* hz = FindHitAt(pt.x, pt.y); hz && hz->kind == HitKind::SendSlot) {
+                    const double curLin = GetTrackSendInfo_Value ? GetTrackSendInfo_Value(g_st.track, 0, hz->a, "D_VOL") : 1.0;
+                    const double curDb = std::clamp(VolLinearToDb(curLin), -60.0, 12.0);
+                    const double stepDb = (delta > 0) ? 1.0 : -1.0;
+                    const double nextDb = std::clamp(curDb + stepDb, -60.0, 12.0);
+                    ProjectContext::SetTrackSendVolume(g_st.track, hz->a, nextDb <= -59.6 ? 0.0 : DbToVolLinear(nextDb));
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            // 若指针停留在 EQ 节点上，滚轮直接微调该频段 Q 值
             if (g_st.track && TrackFX_GetParamNormalized && TrackFX_SetParamNormalized) {
                 if (const HitZone* hz = FindHitAt(pt.x, pt.y); hz && hz->kind == HitKind::CardEqNode) {
                     const auto& prof = AnalyzeTrackFxCached(g_st.track, hz->a);
@@ -1798,6 +2013,15 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 case HitKind::BtnAddFx:
                     if (Main_OnCommandEx) Main_OnCommandEx(40271, 0, nullptr); // View: Show FX browser window
                     return 0;
+                case HitKind::BtnAddSend: {
+                    POINT sp{mx, my};
+                    ClientToScreen(hwnd, &sp);
+                    EventBus::Publish("aux_send.show_quick_menu", {
+                        {"x", std::to_string(sp.x)},
+                        {"y", std::to_string(sp.y)},
+                    });
+                    return 0;
+                }
                 case HitKind::BtnAddSplitter:
                     if (tr) {
                         const int cIdx = InsertSplitterOnTrack(tr, SplitterMode::NormalParallel, 2);
@@ -1956,6 +2180,7 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 case HitKind::CardSpaceGraph:
                 case HitKind::StripVol:
                 case HitKind::StripPan:
+                case HitKind::SendSlot:
                 case HitKind::SplitBranchGain:
                 case HitKind::GraphBranchMiniGain:
                 case HitKind::SplitXoverSlider: {
@@ -1963,6 +2188,11 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     g_st.dragHit = *hz;
                     g_st.dragStartPt = {mx, my};
                     g_st.dragStartNorm = hz->aux;
+                    g_st.dragMoved = false;
+                    g_st.dragShiftAtDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    if (hz->kind == HitKind::SendSlot) {
+                        g_st.activeSendDragDb = -60.0 + std::clamp(hz->aux, 0.0, 1.0) * 72.0;
+                    }
                     if (hz->kind == HitKind::CardEqNode && tr && TrackFX_GetParamNormalized) {
                         const int freqP = hz->c;
                         const int gainP = static_cast<int>(hz->aux);
@@ -2004,6 +2234,9 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 return 0;
             }
             if (!g_st.track) return 0;
+            if (std::abs(mx - g_st.dragStartPt.x) > 3 || std::abs(my - g_st.dragStartPt.y) > 3) {
+                g_st.dragMoved = true;
+            }
             const bool fine = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const double scale = fine ? 0.2 : 1.0;
             const double dpi = GetDpiScale(hwnd);
@@ -2061,6 +2294,14 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     if (SetMediaTrackInfo_Value) SetMediaTrackInfo_Value(tr, "D_PAN", t * 2.0 - 1.0);
                     break;
                 }
+                case HitKind::SendSlot: {
+                    // Pro Tools 风格：向上拖增大发送电平，向下拖减小（按住 Shift 精调）
+                    const double dy = static_cast<double>(g_st.dragStartPt.y - my) / (125.0 * dpi) * scale;
+                    const double nextNorm = std::clamp(g_st.dragStartNorm + dy, 0.0, 1.0);
+                    g_st.activeSendDragDb = -60.0 + nextNorm * 72.0;
+                    ProjectContext::SetTrackSendVolume(tr, g_st.dragHit.a, FaderNormToVol(nextNorm));
+                    break;
+                }
                 case HitKind::SplitBranchGain: {
                     const RECT& r = g_st.dragHit.rc;
                     const double t = std::clamp(static_cast<double>(mx - r.left) / (std::max)(1.0, static_cast<double>(r.right - r.left)), 0.0, 1.0);
@@ -2099,8 +2340,22 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         case WM_LBUTTONUP:
             if (g_st.dragging) {
+                const bool wasShiftSendClick = (g_st.dragHit.kind == HitKind::SendSlot &&
+                                                g_st.dragShiftAtDown && !g_st.dragMoved && g_st.track);
+                const bool wasSendDrag = (g_st.dragHit.kind == HitKind::SendSlot && g_st.dragMoved && g_st.track);
+                const int sendIdx = g_st.dragHit.a;
+                const double finalDb = g_st.activeSendDragDb;
                 g_st.dragging = false;
+                g_st.dragMoved = false;
+                g_st.dragShiftAtDown = false;
                 ReleaseCapture();
+                if (wasShiftSendClick && GetTrackSendInfo_Value) {
+                    const bool curMute = GetTrackSendInfo_Value(g_st.track, 0, sendIdx, "B_MUTE") > 0.5;
+                    ProjectContext::SetTrackSendMute(g_st.track, sendIdx, !curMute);
+                } else if (wasSendDrag) {
+                    ScopedUndoBlock undo("RMF：调整发送电平");
+                    ProjectContext::SetTrackSendVolume(g_st.track, sendIdx, finalDb <= -59.6 ? 0.0 : DbToVolLinear(finalDb));
+                }
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -2117,6 +2372,20 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 ScopedUndoBlock undo("RMF：轨道声像居中");
                 SetMediaTrackInfo_Value(g_st.track, "D_PAN", 0.0);
                 InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (hz->kind == HitKind::SendSlot) {
+                if ((GetKeyState(VK_MENU) & 0x8000) != 0) {
+                    ScopedUndoBlock undo("RMF：发送电平归零");
+                    ProjectContext::SetTrackSendVolume(g_st.track, hz->a, 1.0);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                } else {
+                    const auto sends = ProjectContext::QueryTrackSends(g_st.track);
+                    for (const auto& s : sends) {
+                        if (s.sendIndex == hz->a && s.destTrack && TrackFX_Show) {
+                            TrackFX_Show(s.destTrack, 0, 3);
+                            break;
+                        }
+                    }
+                }
             } else if ((hz->kind == HitKind::SplitBranchGain || hz->kind == HitKind::GraphBranchMiniGain)) {
                 SplitterInfo sp{};
                 if (InspectSplitterContainer(g_st.track, hz->a, sp)) {
@@ -2134,6 +2403,10 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             ClientToScreen(hwnd, &sp);
             const HitZone* hz = FindHitAt(mx, my);
             if (hz && g_st.track) {
+                if (hz->kind == HitKind::SendSlot) {
+                    ShowSendSlotMenu(hwnd, g_st.track, hz->a, sp.x, sp.y);
+                    return 0;
+                }
                 if (hz->kind == HitKind::CardTitle || hz->kind == HitKind::CardBypass ||
                     hz->kind == HitKind::CardKnob || hz->kind == HitKind::TopChip) {
                     ShowFxCardMenu(hwnd, g_st.track, hz->a, sp.x, sp.y);
@@ -2245,6 +2518,7 @@ void OnTimerTick() {
         g_st.track = tr;
         g_st.scrollX = 0;
         g_st.scrollY = 0;
+        g_st.sendScrollOffset = 0;
         g_st.smoothedGrDb.clear();
         needRepaint = true;
     }
@@ -2305,8 +2579,9 @@ void OnTimerTick() {
     }
 
     const ProjectSnapshot snap = ProjectContext::Snapshot();
-    if (snap.stateChangeCount != g_st.lastProjectState) {
+    if (snap.stateChangeCount != g_st.lastProjectState || snap.sendsVersion != g_st.lastSendsVersion) {
         g_st.lastProjectState = snap.stateChangeCount;
+        g_st.lastSendsVersion = snap.sendsVersion;
         needRepaint = true;
     }
 

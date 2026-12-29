@@ -1,0 +1,13 @@
+{
+  "id": "item-edge-smart-loop",
+  "displayName": "片段右边缘循环/延长双区 (Item Edge Smart Loop)",
+  "version": "1.0.0",
+  "priority": 31,
+  "enabled": true,
+  "description": "在编排视图原生片段右边缘按上下半区区分操作：上半区拖拽循环重复内容，下半区拖拽延长片段并保留空白，避让原生淡出角手柄并提供原生图标光标反馈。",
+  "native": {
+    "sources": [
+      "native/item_edge_smart_loop_mod.cpp"
+    ]
+  }
+}

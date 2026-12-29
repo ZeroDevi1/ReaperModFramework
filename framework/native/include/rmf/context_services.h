@@ -34,6 +34,27 @@ struct ProjectMarkerItem {
     std::string name;
 };
 
+// 统一轨道发送上下文条目（供通道效果链 Sends 竖拖、轨道检查器与 Aux 发送工作流共享）
+struct TrackSendInfo {
+    int sendIndex = -1;
+    MediaTrack* destTrack = nullptr;
+    std::string destTrackGuid;
+    std::string destTrackName;
+    int destTrackColorNative = 0;
+    double volume = 1.0; // 线性增益（1.0 = 0 dB）
+    double pan = 0.0;    // -1.0 .. +1.0
+    bool muted = false;
+    int sendMode = 0;    // 0=Post-Fader, 1=Pre-FX, 3=Pre-Fader (Post-FX)
+};
+
+struct AuxSendCreateResult {
+    MediaTrack* auxTrack = nullptr;
+    int fxIndex = -1;
+    int createdSends = 0;
+    bool wetConfigured = false;
+    std::string trackName;
+};
+
 struct ProjectSnapshot {
     ReaProject* project = nullptr;
     int stateChangeCount = 0;
@@ -54,8 +75,10 @@ struct ProjectSnapshot {
     std::string activeTrackName;
     int activeTrackColorNative = 0;
     int activeTrackFxCount = 0;
+    int activeTrackSendCount = 0;
     int selectedTrackCount = 0;
     uint64_t selectionVersion = 0;
+    uint64_t sendsVersion = 0;
     uint64_t version = 0;
     uint64_t markersVersion = 0;
 };
@@ -65,6 +88,23 @@ public:
     static ProjectSnapshot Snapshot();
     static std::vector<ProjectMarkerItem> Markers();
     static void RefreshNow();
+
+    // 统一活动轨道与多选轨道解析（避免各 Mod 重复实现选中轨 / MIDI 编辑器轨 / 最后触碰轨兜底）
+    static HWND ArrangeTrackViewHwnd() noexcept;
+    static std::vector<MediaTrack*> SelectedTracks(ReaProject* proj = nullptr);
+    static MediaTrack* ResolveActiveTrack(bool preferMidiEditor = false) noexcept;
+
+    // 统一发送路由上下文与原子写操作（Pro Tools Sends 竖拖 + Studio One 一步建 Aux 发送轨共用）
+    static std::vector<TrackSendInfo> ActiveTrackSends();
+    static std::vector<TrackSendInfo> QueryTrackSends(MediaTrack* track);
+    static bool SetTrackSendVolume(MediaTrack* track, int sendIndex, double linearVol);
+    static bool SetTrackSendMute(MediaTrack* track, int sendIndex, bool muted);
+    static bool SetTrackSendMode(MediaTrack* track, int sendIndex, int sendMode);
+    static bool RemoveTrackSendAt(MediaTrack* track, int sendIndex);
+    static AuxSendCreateResult CreateAuxSendTrack(const std::vector<MediaTrack*>& sourceTracks,
+                                                  const std::string& fxQuery,
+                                                  double initialSendDb = -6.0,
+                                                  bool autoFullWet = true);
 
     // 绘制热路径直读听感对齐时钟（严格使用 GetPlayPositionEx，禁用超前缓冲 GetPlayPosition2Ex）
     static int LivePlayState(ReaProject* proj = nullptr) noexcept;
@@ -143,6 +183,24 @@ enum class MidiViewMode : int {
     Notation = 4,
 };
 
+enum class GhostNoteScope : int {
+    OverlappingTracks = 0, // 当前区间重叠的其他 MIDI 轨（默认）
+    SameFolder = 1,        // 同文件夹内的其他 MIDI 轨
+    AllProjectTracks = 2,  // 全工程其他 MIDI 轨
+};
+
+struct MidiNoteSelectionSummary {
+    int totalNotes = 0;
+    int selectedNotes = 0;
+    int avgVelocity = 96;
+    int minVelocity = 96;
+    int maxVelocity = 96;
+    double avgLengthQN = 0.5;
+    double gridQN = 0.25;
+    double swing = 0.0; // -1.0 .. +1.0
+    std::string detectedChord;
+};
+
 struct MidiEditorSnapshot {
     HWND editorHwnd = nullptr;
     HWND midiViewHwnd = nullptr;
@@ -155,6 +213,8 @@ struct MidiEditorSnapshot {
     int visibleTakeCount = 0;
     int editableTakeCount = 0;
     bool activeItemOnlyFocus = true;
+    bool ghostNotesEnabled = false;
+    GhostNoteScope ghostScope = GhostNoteScope::OverlappingTracks;
     uint64_t version = 0;
     uint64_t visibleTakesVersion = 0;
 };
@@ -162,12 +222,24 @@ struct MidiEditorSnapshot {
 class MidiEditorContext {
 public:
     static MidiEditorSnapshot Snapshot();
+    static HWND ActiveEditorHwnd() noexcept;
     static std::vector<MediaItem_Take*> VisibleTakes();
     static std::vector<MediaItem_Take*> EditableTakes();
 
     static bool IsActiveItemOnlyFocus() noexcept;
     static void SetActiveItemOnlyFocus(bool enabled, bool applyNow = true);
     static void ApplyActiveItemOnlyFocus(HWND editorHwnd);
+
+    // 共享只读幽灵音符（Ghost Notes）：显示参照轨暗色音符并强制锁定他轨不可编辑
+    static bool IsGhostNotesEnabled() noexcept;
+    static GhostNoteScope GetGhostNotesScope() noexcept;
+    static void SetGhostNotesEnabled(bool enabled, bool applyNow = true);
+    static void SetGhostNotesScope(GhostNoteScope scope, bool applyNow = true);
+    static bool ToggleGhostNotes();
+    static bool ApplyGhostNotes(HWND editorHwnd = nullptr);
+
+    // 共享当前活动 Take 选中音符统计与实时和弦识别（供左侧 MIDI 检查器 / 和弦轨 / 音阶助理共享）
+    static MidiNoteSelectionSummary QueryNoteSelection(MediaItem_Take* take = nullptr);
 
     // 共享多轨可见性 / 可编辑性 / 活动轨同步（基于官方 Action ID，零 AOB 脆性）
     static bool SyncVisibleItems(HWND editorHwnd, const std::vector<MediaItem*>& items);

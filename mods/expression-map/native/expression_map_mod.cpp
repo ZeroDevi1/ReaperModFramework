@@ -1,5 +1,6 @@
 #include "rmf/phrase_context.h"
 #include "rmf/native_midi_lane_registry.h"
+#include "rmf/native_theme.h"
 #include "rmf/mod_api.h"
 
 #include <algorithm>
@@ -40,6 +41,15 @@ constexpr uint32_t LiceRgb(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) noe
            (static_cast<uint32_t>(r) << 16) |
            (static_cast<uint32_t>(g) << 8) |
            static_cast<uint32_t>(b);
+}
+
+inline uint32_t ThemeToLice(rmf::theme::ColorRgb c, uint8_t a = 255) noexcept {
+    return LiceRgb(c.r, c.g, c.b, a);
+}
+
+inline uint32_t ContrastTextOnRgb(uint32_t rgb) noexcept {
+    const int luma = rmf::theme::PerceivedLuma(rmf::theme::FromRgb24(rgb));
+    return (luma > 136) ? LiceRgb(18, 22, 28) : LiceRgb(248, 250, 252);
 }
 
 // 动态加载 uxtheme!SetWindowTheme 实现 Windows 11 原生深色控件（列表/表头/下拉框/按钮/滚动条）
@@ -143,9 +153,20 @@ struct ExprEditorRecord {
     int scrollRow = 0;
     int rowHeight = 0; // 0 = 首次按 REAPER DPI 自动初始化（100%=28px, 150%=42px），支持 22..72px 自由缩放
     int hoverSlotIdx = -1;
+    int hoverCompactIdx = -1;
+    bool hoverCompactEdge = false;
     uint32_t collapsedGroupMask = 0; // bit (group-1) = 1 表示折叠该分组
+    RECT mapPillRc{};
+    RECT modeToggleRc{};
     RECT zoomOutRc{};
     RECT zoomInRc{};
+
+    // 紧凑色块边界拖拽状态（Cubase 风格直接拖移演奏法切换时间）
+    bool draggingEdge = false;
+    ActiveArticulationEvent dragOrigEvt{};
+    double dragPreviewSec = 0.0;
+    MediaItem_Take* dragTake = nullptr;
+    MediaTrack* dragTrack = nullptr;
 };
 
 struct LaneRowLayout {
@@ -178,6 +199,7 @@ struct MenuCmdAction {
 // ============================================================================
 
 bool g_modEnabled = true;
+bool g_compactStripMode = false;
 int g_detectedBankProgLaneType = kDefaultBankProgLaneType;
 
 std::vector<ExpressionMapDef> g_maps;
@@ -427,20 +449,7 @@ std::string GetTrackDisplayName(MediaTrack* tr) {
 }
 
 MediaTrack* GetActiveTargetTrack() noexcept {
-    const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
-    if (ms.activeTrack) return ms.activeTrack;
-    if (MIDIEditor_GetActive && MIDIEditor_GetTake && GetMediaItemTake_Track) {
-        if (HWND ed = MIDIEditor_GetActive()) {
-            if (MediaItem_Take* tk = MIDIEditor_GetTake(ed)) {
-                if (MediaTrack* tr = GetMediaItemTake_Track(tk)) return tr;
-            }
-        }
-    }
-    if (GetSelectedTrack) {
-        if (MediaTrack* tr = GetSelectedTrack(nullptr, 0)) return tr;
-    }
-    if (GetLastTouchedTrack) return GetLastTouchedTrack();
-    return nullptr;
+    return ProjectContext::ResolveActiveTrack(true);
 }
 
 HICON ResolveReaperAppIcon(bool smallIcon) noexcept {
@@ -1382,6 +1391,54 @@ void InsertArticulationAtTime(MediaItem_Take* take, const ExpressionMapDef& map,
     if (UpdateArrange) UpdateArrange();
 }
 
+void MoveArticulationEventToTime(MediaItem_Take* take, const ExpressionMapDef& map,
+                                 const ActiveArticulationEvent& origEvt, double newProjTime) {
+    if (!take || !MIDI_InsertCC || !MIDI_GetPPQPosFromProjTime) return;
+    if (origEvt.slotIdx < 0 || origEvt.slotIdx >= static_cast<int>(map.slots.size())) return;
+
+    const auto& slot = map.slots[static_cast<size_t>(origEvt.slotIdx)];
+    const double rawPpq = MIDI_GetPPQPosFromProjTime(take, (std::max)(0.0, newProjTime));
+    const double newPpq = (std::max)(0.0, rawPpq - 3.0);
+
+    ScopedUndoBlock undo("RMF：移动演奏法切换位置");
+    // 先按当前实际索引重新定位并删除旧事件以及新位置附近同组冲突事件
+    const auto curEvts = ReadTakeArticulations(take, map);
+    for (auto it = curEvts.rbegin(); it != curEvts.rend(); ++it) {
+        const bool isOrig = (it->slotIdx == origEvt.slotIdx && std::abs(it->ppq - origEvt.ppq) <= 4.0);
+        const bool nearTarget = (it->group == slot.group && std::abs(it->ppq - newPpq) <= 18.0);
+        if (isOrig || nearTarget) {
+            DeleteArticulationEvent(take, *it);
+        }
+    }
+    MIDI_InsertCC(take, false, false, newPpq, 0xB0, 0, 0, map.bankMsb);
+    MIDI_InsertCC(take, false, false, newPpq, 0xB0, 0, 32, map.bankLsb);
+    MIDI_InsertCC(take, false, false, newPpq, 0xC0, 0, slot.program, 0);
+    if (MIDI_Sort) MIDI_Sort(take);
+    if (UpdateArrange) UpdateArrange();
+}
+
+bool IsCompactModeEffective(int bodyH, double dpi) noexcept {
+    return g_compactStripMode || bodyH < static_cast<int>(std::lround(64.0 * dpi));
+}
+
+double VisualArticulationProjTime(MediaItem_Take* take, const ActiveArticulationEvent& ev) noexcept {
+    if (take && MIDI_GetProjTimeFromPPQPos) {
+        const double snappedPpq = std::round(ev.ppq / 120.0) * 120.0;
+        if (snappedPpq > ev.ppq && (snappedPpq - ev.ppq) <= 5.0) {
+            return MIDI_GetProjTimeFromPPQPos(take, snappedPpq);
+        }
+    }
+    return ev.projTime;
+}
+
+std::vector<ActiveArticulationEvent> FilterPrimaryArticulations(const std::vector<ActiveArticulationEvent>& events) {
+    std::vector<ActiveArticulationEvent> primary;
+    for (const auto& ev : events) {
+        if (ev.group == 1) primary.push_back(ev);
+    }
+    return primary.empty() ? events : primary;
+}
+
 // ============================================================================
 // MIDI 编辑器几何与上下文辅助
 // ============================================================================
@@ -1519,18 +1576,25 @@ void RenderExpressionMapLane(
     const double dpi = GetEditorDpiScale(editor);
     const int divH = GetLaneDividerHeight(editor);
     const int rowH = ResolveEditorRowHeight(editor, rec);
-    const int sumH = std::clamp(static_cast<int>(std::lround(26.0 * dpi)), 24, 42);
-    const int fontPx = std::clamp((rowH * 14) / 28, 13, 24);
-    EnsureLiceFont(fontPx);
+    const auto& pal = rmf::theme::CurrentPalette();
 
     // 1. 保留顶部 divH（~9*dpi px）给 REAPER 原生分隔条拖拽调高，绝不覆盖！
     const int bodyTop = laneTopY + divH;
     const int bodyH = laneH - divH;
-    if (bodyH < 20) return;
+    if (bodyH < 16) return;
 
-    g_lice.fillRect(liceBmp, 0, bodyTop, viewW, bodyH, LiceRgb(228, 229, 232), 1.0f, 0);
+    const bool compact = IsCompactModeEffective(bodyH, dpi);
+    const int sumH = compact
+                         ? bodyH
+                         : std::clamp(static_cast<int>(std::lround(26.0 * dpi)), 24, 42);
+    const int fontPx = compact
+                           ? std::clamp(static_cast<int>(std::lround(12.5 * dpi)), 12, 20)
+                           : std::clamp((rowH * 14) / 28, 13, 24);
+    EnsureLiceFont(fontPx);
 
-    // 垂直小节/拍网格线
+    g_lice.fillRect(liceBmp, 0, bodyTop, viewW, bodyH, ThemeToLice(pal.midiBg), 1.0f, 0);
+
+    // 垂直小节/拍网格线（跟随 REAPER 主题网格色）
     if (TimeMap2_timeToBeats && TimeMap2_beatsToTime) {
         const double tLeft = (std::max)(0.0, EditorXToProjTime(editor, 0.0));
         const double tRight = EditorXToProjTime(editor, static_cast<double>(viewW));
@@ -1542,35 +1606,36 @@ void RenderExpressionMapLane(
             const double tm = TimeMap2_beatsToTime(nullptr, 0.0, &m);
             const int mx = static_cast<int>(std::lround(EditorProjTimeToX(editor, tm)));
             if (mx >= 0 && mx < viewW) {
-                g_lice.fillRect(liceBmp, mx, bodyTop, 1, bodyH, LiceRgb(182, 185, 190), 1.0f, 0);
+                g_lice.fillRect(liceBmp, mx, bodyTop, 1, bodyH, ThemeToLice(pal.midiGridMajor), 0.9f, 0);
             }
             for (int b = 1; b < 4; ++b) {
                 const double tb = TimeMap2_beatsToTime(nullptr, static_cast<double>(b), &m);
                 const int bx = static_cast<int>(std::lround(EditorProjTimeToX(editor, tb)));
                 if (bx >= 0 && bx < viewW) {
-                    g_lice.fillRect(liceBmp, bx, bodyTop, 1, bodyH, LiceRgb(208, 211, 216), 1.0f, 0);
+                    g_lice.fillRect(liceBmp, bx, bodyTop, 1, bodyH, ThemeToLice(pal.midiGridMinor), 0.7f, 0);
                 }
             }
         }
     }
 
     const int sumY = bodyTop;
-
     const ExpressionMapDef* map = GetTrackBoundMap(tr);
     if (!map) {
-        g_lice.fillRect(liceBmp, 0, sumY, viewW, sumH, LiceRgb(142, 146, 152), 1.0f, 0);
-        DrawLiceText(liceBmp, "声音插槽", 10, sumY, static_cast<int>(std::lround(120.0 * dpi)), sumH, LiceRgb(248, 249, 252));
-
-        const int bw = (std::min)(viewW - 32, static_cast<int>(std::lround(168.0 * dpi)));
-        const int bh = static_cast<int>(std::lround(30.0 * dpi));
+        g_lice.fillRect(liceBmp, 0, sumY, viewW, sumH, ThemeToLice(pal.midiHeaderBg), 0.92f, 0);
+        const int bw = (std::min)(viewW - 24, static_cast<int>(std::lround(156.0 * dpi)));
+        const int bh = (std::min)(bodyH - 4, static_cast<int>(std::lround(26.0 * dpi)));
         const int bx = (viewW - bw) / 2;
-        const int by = laneTopY + (std::max)(sumH + 12, (laneH - bh) / 2);
-        g_lice.fillRect(liceBmp, bx, by, bw, bh, LiceRgb(50, 54, 60), 0.94f, 0);
-        DrawLiceRectOutline(liceBmp, bx, by, bw, bh, LiceRgb(92, 158, 232), 0.95f);
-        DrawLiceText(liceBmp,
-                     "绑定表达映射...",
-                     bx + 10, by, bw - 20, bh, LiceRgb(242, 246, 252),
+        const int by = bodyTop + (bodyH - bh) / 2;
+        g_lice.fillRect(liceBmp, bx, by, bw, bh, ThemeToLice(pal.btnBg), 0.96f, 0);
+        DrawLiceRectOutline(liceBmp, bx, by, bw, bh, ThemeToLice(pal.accent), 0.95f);
+        DrawLiceText(liceBmp, "绑定表达映射...", bx + 8, by, bw - 16, bh, ThemeToLice(pal.textPrimary),
                      DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (rec) {
+            rec->mapPillRc = RECT{bx, by, bx + bw, by + bh};
+            rec->modeToggleRc = RECT{};
+            rec->zoomOutRc = RECT{};
+            rec->zoomInRc = RECT{};
+        }
         return;
     }
 
@@ -1582,81 +1647,125 @@ void RenderExpressionMapLane(
         if (len > 0.01) itemEndSec = pos + len;
     }
 
-    g_lice.fillRect(liceBmp, 0, sumY, viewW, sumH, LiceRgb(136, 140, 148), 1.0f, 0);
+    // 顶部摘要条 / 紧凑单行底板（紧凑模式下保留半透明网格透出，对齐 Cubase 单行视觉）
+    g_lice.fillRect(liceBmp, 0, sumY, viewW, sumH, ThemeToLice(pal.midiHeaderBg), compact ? 0.55f : 0.96f, 0);
+    g_lice.fillRect(liceBmp, 0, sumY + sumH - 1, viewW, 1, ThemeToLice(pal.border), 0.9f, 0);
+
+    // 左侧映射名称紧凑胶囊
     const std::string hdrLabel = map->name;
-    const int hdrPillW = std::clamp(EstimateUtf8DisplayWidthPx(hdrLabel, fontPx) + 28, 96, 280);
-    g_lice.fillRect(liceBmp, 6, sumY + 3, hdrPillW, sumH - 6, LiceRgb(66, 70, 78), 1.0f, 0);
-    DrawLiceText(liceBmp, hdrLabel, 14, sumY + 2, hdrPillW - 14, sumH - 4, LiceRgb(248, 250, 254));
+    const int maxPillW = compact ? static_cast<int>(std::lround(148.0 * dpi)) : static_cast<int>(std::lround(240.0 * dpi));
+    const int hdrPillW = std::clamp(EstimateUtf8DisplayWidthPx(hdrLabel, fontPx) + 22, 72, maxPillW);
+    const int pillPadY = compact ? (std::max)(2, (sumH - static_cast<int>(std::lround(24.0 * dpi))) / 2) : 3;
+    const int hdrPillH = (std::max)(16, sumH - pillPadY * 2);
+    g_lice.fillRect(liceBmp, 6, sumY + pillPadY, hdrPillW, hdrPillH, ThemeToLice(pal.btnBg), 0.96f, 0);
+    DrawLiceRectOutline(liceBmp, 6, sumY + pillPadY, hdrPillW, hdrPillH, ThemeToLice(pal.border), 0.9f);
+    DrawLiceText(liceBmp, hdrLabel, 12, sumY + pillPadY, hdrPillW - 12, hdrPillH, ThemeToLice(pal.textPrimary));
 
-    // 右上角直接可点的缩放按钮（− / +）
-    const int btnSize = (std::max)(18, sumH - 6);
+    // 右侧工具按钮：展开/紧凑单行切换按钮 (+ 展开模式下的 − / + 行高缩放按钮)
+    const int btnSize = std::clamp(sumH - 6, 16, static_cast<int>(std::lround(24.0 * dpi)));
     const int btnY = sumY + (sumH - btnSize) / 2;
-    const int zoomInX = viewW - btnSize - 10;
-    const int zoomOutX = zoomInX - btnSize - 6;
+    int rightBound = viewW - 8;
+
+    RECT zoomInRc{}, zoomOutRc{}, modeRc{};
+    if (!compact) {
+        const int zoomInX = rightBound - btnSize;
+        const int zoomOutX = zoomInX - btnSize - 4;
+        const int modeX = zoomOutX - btnSize - 4;
+        zoomInRc = RECT{zoomInX, btnY, zoomInX + btnSize, btnY + btnSize};
+        zoomOutRc = RECT{zoomOutX, btnY, zoomOutX + btnSize, btnY + btnSize};
+        modeRc = RECT{modeX, btnY, modeX + btnSize, btnY + btnSize};
+        rightBound = modeX - 8;
+    } else {
+        const int modeX = rightBound - btnSize;
+        modeRc = RECT{modeX, btnY, modeX + btnSize, btnY + btnSize};
+        rightBound = modeX - 8;
+    }
     if (rec) {
-        rec->zoomOutRc = RECT{zoomOutX, btnY, zoomOutX + btnSize, btnY + btnSize};
-        rec->zoomInRc = RECT{zoomInX, btnY, zoomInX + btnSize, btnY + btnSize};
+        rec->mapPillRc = RECT{6, sumY + pillPadY, 6 + hdrPillW, sumY + pillPadY + hdrPillH};
+        rec->modeToggleRc = modeRc;
+        rec->zoomOutRc = zoomOutRc;
+        rec->zoomInRc = zoomInRc;
     }
 
-    std::vector<ActiveArticulationEvent> primaryEvts;
-    for (const auto& ev : events) {
-        if (ev.group == 1) primaryEvts.push_back(ev);
-    }
-    if (primaryEvts.empty()) primaryEvts = events;
+    auto primaryEvts = FilterPrimaryArticulations(events);
+    const int blockMinX = 6 + hdrPillW + 8;
+    const int blockTopY = sumY + (compact ? 2 : 3);
+    const int blockH = (std::max)(14, sumH - (compact ? 4 : 6));
 
-    // 视觉上将 -3 ticks 微提前对齐回节拍线，保证与同拍音符齐平美观
-    auto visualProjTime = [&](const ActiveArticulationEvent& ev) -> double {
-        if (take && MIDI_GetProjTimeFromPPQPos) {
-            const double snappedPpq = std::round(ev.ppq / 120.0) * 120.0;
-            if (snappedPpq > ev.ppq && (snappedPpq - ev.ppq) <= 5.0) {
-                return MIDI_GetProjTimeFromPPQPos(take, snappedPpq);
-            }
-        }
-        return ev.projTime;
-    };
-
-    const int sumClipRight = zoomOutX - 8;
+    // 绘制连续延伸至下一次切换的 Cubase 风格彩色奏法区段块
     for (size_t i = 0; i < primaryEvts.size(); ++i) {
         const auto& ev = primaryEvts[i];
-        const double startT = visualProjTime(ev);
-        const double endT = (i + 1 < primaryEvts.size()) ? visualProjTime(primaryEvts[i + 1]) : itemEndSec;
+        const bool draggingThis = (rec && rec->draggingEdge &&
+                                   rec->dragOrigEvt.slotIdx == ev.slotIdx &&
+                                   std::abs(rec->dragOrigEvt.ppq - ev.ppq) <= 4.0);
+        const double startT = draggingThis ? rec->dragPreviewSec : VisualArticulationProjTime(take, ev);
+        double endT = itemEndSec;
+        if (i + 1 < primaryEvts.size()) {
+            const auto& nextEv = primaryEvts[i + 1];
+            const bool draggingNext = (rec && rec->draggingEdge &&
+                                       rec->dragOrigEvt.slotIdx == nextEv.slotIdx &&
+                                       std::abs(rec->dragOrigEvt.ppq - nextEv.ppq) <= 4.0);
+            endT = draggingNext ? rec->dragPreviewSec : VisualArticulationProjTime(take, nextEv);
+        }
+
         int x1 = static_cast<int>(std::lround(EditorProjTimeToX(editor, startT)));
         int x2 = static_cast<int>(std::lround(EditorProjTimeToX(editor, endT)));
-        x1 = std::clamp(x1, hdrPillW + 12, sumClipRight);
-        x2 = std::clamp(x2, x1 + 8, sumClipRight);
-        if (x2 <= hdrPillW + 12 || x1 >= sumClipRight) continue;
+        const bool edgeVisible = (x1 >= blockMinX && x1 < rightBound);
+        x1 = std::clamp(x1, blockMinX, rightBound);
+        x2 = std::clamp(x2, x1 + 6, rightBound);
+        if (x2 <= blockMinX || x1 >= rightBound) continue;
 
         const auto& slot = map->slots[static_cast<size_t>(ev.slotIdx)];
-        g_lice.fillRect(liceBmp, x1, sumY + 3, x2 - x1 - 1, sumH - 6, RgbToLice(slot.colorRgb), 0.96f, 0);
-        DrawLiceRectOutline(liceBmp, x1, sumY + 3, x2 - x1 - 1, sumH - 6, LiceRgb(32, 42, 52), 0.90f);
-        if (x2 - x1 > 24) {
-            DrawLiceText(liceBmp, slot.name, x1 + 6, sumY + 2, x2 - x1 - 12, sumH - 4, LiceRgb(20, 26, 32));
+        const bool hovered = (rec && rec->hoverCompactIdx == static_cast<int>(i));
+        const float fillAlpha = compact ? (hovered || draggingThis ? 0.96f : 0.86f) : 0.92f;
+
+        g_lice.fillRect(liceBmp, x1, blockTopY, x2 - x1 - 1, blockH, RgbToLice(slot.colorRgb), fillAlpha, 0);
+        // 左侧边界拖拽手柄强化条
+        if (edgeVisible) {
+            const bool hotEdge = draggingThis || (hovered && rec && rec->hoverCompactEdge);
+            g_lice.fillRect(liceBmp, x1, blockTopY, hotEdge ? 4 : 3, blockH,
+                            hotEdge ? ThemeToLice(pal.textPrimary) : RgbToLice(slot.colorRgb), 1.0f, 0);
+        }
+        DrawLiceRectOutline(liceBmp, x1, blockTopY, x2 - x1 - 1, blockH,
+                            draggingThis ? ThemeToLice(pal.accent) : ThemeToLice(pal.border), 0.95f);
+        if (x2 - x1 > 22) {
+            DrawLiceText(liceBmp, slot.name, x1 + 7, blockTopY, x2 - x1 - 11, blockH,
+                         ContrastTextOnRgb(slot.colorRgb));
         }
     }
 
-    // 绘制右上角 − / + 行高缩放按钮
-    g_lice.fillRect(liceBmp, zoomOutX, btnY, btnSize, btnSize, LiceRgb(66, 70, 78), 0.95f, 0);
-    DrawLiceRectOutline(liceBmp, zoomOutX, btnY, btnSize, btnSize, LiceRgb(186, 192, 200), 0.7f);
-    DrawLiceText(liceBmp, "-", zoomOutX, btnY - 1, btnSize, btnSize, LiceRgb(248, 250, 252), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    auto drawHeaderBtn = [&](const RECT& r, const char* sym, bool active = false) {
+        if (r.right <= r.left) return;
+        g_lice.fillRect(liceBmp, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                        ThemeToLice(active ? pal.btnActiveBg : pal.btnBg), 0.96f, 0);
+        DrawLiceRectOutline(liceBmp, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                            ThemeToLice(active ? pal.accent : pal.border), 0.9f);
+        DrawLiceText(liceBmp, sym, r.left, r.top - 1, r.right - r.left, r.bottom - r.top,
+                     ThemeToLice(pal.textPrimary), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    };
 
-    g_lice.fillRect(liceBmp, zoomInX, btnY, btnSize, btnSize, LiceRgb(66, 70, 78), 0.95f, 0);
-    DrawLiceRectOutline(liceBmp, zoomInX, btnY, btnSize, btnSize, LiceRgb(186, 192, 200), 0.7f);
-    DrawLiceText(liceBmp, "+", zoomInX, btnY - 1, btnSize, btnSize, LiceRgb(248, 250, 252), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    drawHeaderBtn(modeRc, compact ? "▼" : "▬", g_compactStripMode);
+    if (!compact) {
+        drawHeaderBtn(zoomOutRc, "-");
+        drawHeaderBtn(zoomInRc, "+");
+    }
 
-    // 3. 分组泳道（支持行高缩放与分组折叠）
+    // 紧凑单行模式到此完成绘制，不展开下方多行泳道矩阵
+    if (compact) return;
+
+    // 3. 分组泳道（支持行高缩放与分组折叠，全部配色跟随宿主主题）
     const int scrollRow = rec ? rec->scrollRow : 0;
     const int hoverSlot = rec ? rec->hoverSlotIdx : -1;
     const uint32_t collapsedMask = rec ? rec->collapsedGroupMask : 0;
     int totalLogicalRows = 0;
     const auto rows = BuildLaneRowLayouts(*map, laneTopY, laneH, divH, sumH, scrollRow, rowH, collapsedMask, &totalLogicalRows);
 
-    // 淡粉红活跃区间底衬
     if (!primaryEvts.empty()) {
-        const int actX1 = std::clamp(static_cast<int>(std::lround(EditorProjTimeToX(editor, visualProjTime(primaryEvts.front())))), 0, viewW - 8);
+        const int actX1 = std::clamp(static_cast<int>(std::lround(EditorProjTimeToX(editor, VisualArticulationProjTime(take, primaryEvts.front())))), 0, viewW - 8);
         const int actX2 = std::clamp(static_cast<int>(std::lround(EditorProjTimeToX(editor, itemEndSec))), actX1, viewW - 8);
         if (actX2 > actX1) {
             g_lice.fillRect(liceBmp, actX1, sumY + sumH, actX2 - actX1, laneTopY + laneH - (sumY + sumH),
-                            LiceRgb(210, 145, 152), 0.13f, 0);
+                            ThemeToLice(pal.accent), 0.06f, 0);
         }
     }
 
@@ -1666,20 +1775,20 @@ void RenderExpressionMapLane(
         if (rh <= 4) continue;
 
         if (row.isGroupHeader) {
-            g_lice.fillRect(liceBmp, 0, row.topY, viewW - 8, rh, LiceRgb(168, 172, 178), 1.0f, 0);
-            g_lice.fillRect(liceBmp, 0, row.topY + rh - 1, viewW - 8, 1, LiceRgb(132, 136, 142), 1.0f, 0);
+            g_lice.fillRect(liceBmp, 0, row.topY, viewW - 8, rh, ThemeToLice(pal.toolbarBg), 1.0f, 0);
+            g_lice.fillRect(liceBmp, 0, row.topY + rh - 1, viewW - 8, 1, ThemeToLice(pal.border), 1.0f, 0);
             char gbuf[48] = {};
             snprintf(gbuf, sizeof(gbuf), "%s 分组 %d", row.collapsed ? "▶" : "▼", row.group);
             const int gw = (std::max)(140, EstimateUtf8DisplayWidthPx(gbuf, fontPx) + 24);
-            DrawLiceText(liceBmp, gbuf, 10, row.topY, gw, rh, LiceRgb(32, 36, 42));
+            DrawLiceText(liceBmp, gbuf, 10, row.topY, gw, rh, ThemeToLice(pal.textSecondary));
             continue;
         }
 
         const auto& slot = map->slots[static_cast<size_t>(row.slotIdx)];
         if (row.slotIdx == hoverSlot) {
-            g_lice.fillRect(liceBmp, 0, row.topY, viewW - 8, rh, LiceRgb(82, 148, 224), 0.14f, 0);
+            g_lice.fillRect(liceBmp, 0, row.topY, viewW - 8, rh, ThemeToLice(pal.accent), 0.14f, 0);
         }
-        g_lice.fillRect(liceBmp, 0, row.topY + rh - 1, viewW - 8, 1, LiceRgb(202, 205, 210), 1.0f, 0);
+        g_lice.fillRect(liceBmp, 0, row.topY + rh - 1, viewW - 8, 1, ThemeToLice(pal.borderSubtle), 0.85f, 0);
 
         // 绘制持续演奏法块
         std::vector<ActiveArticulationEvent> grpEvts;
@@ -1688,19 +1797,19 @@ void RenderExpressionMapLane(
         }
         for (size_t i = 0; i < grpEvts.size(); ++i) {
             if (grpEvts[i].slotIdx != row.slotIdx) continue;
-            const double startT = visualProjTime(grpEvts[i]);
-            const double endT = (i + 1 < grpEvts.size()) ? visualProjTime(grpEvts[i + 1]) : itemEndSec;
+            const double startT = VisualArticulationProjTime(take, grpEvts[i]);
+            const double endT = (i + 1 < grpEvts.size()) ? VisualArticulationProjTime(take, grpEvts[i + 1]) : itemEndSec;
             int x1 = static_cast<int>(std::lround(EditorProjTimeToX(editor, startT)));
             int x2 = static_cast<int>(std::lround(EditorProjTimeToX(editor, endT)));
             x1 = std::clamp(x1, 0, viewW - 8);
             x2 = std::clamp(x2, x1 + 10, viewW - 8);
             if (x2 <= 0 || x1 >= viewW - 8) continue;
 
-            g_lice.fillRect(liceBmp, x1, row.topY + 2, x2 - x1 - 1, rh - 4, RgbToLice(slot.colorRgb), 0.76f, 0);
+            g_lice.fillRect(liceBmp, x1, row.topY + 2, x2 - x1 - 1, rh - 4, RgbToLice(slot.colorRgb), 0.82f, 0);
             g_lice.fillRect(liceBmp, x1, row.topY + 2, 4, rh - 4, RgbToLice(slot.colorRgb), 1.0f, 0);
-            DrawLiceRectOutline(liceBmp, x1, row.topY + 2, x2 - x1 - 1, rh - 4, LiceRgb(42, 52, 60), 0.92f);
+            DrawLiceRectOutline(liceBmp, x1, row.topY + 2, x2 - x1 - 1, rh - 4, ThemeToLice(pal.border), 0.9f);
             if (x2 - x1 > 26) {
-                DrawLiceText(liceBmp, slot.name, x1 + 8, row.topY + 2, x2 - x1 - 12, rh - 4, LiceRgb(20, 26, 32));
+                DrawLiceText(liceBmp, slot.name, x1 + 8, row.topY + 2, x2 - x1 - 12, rh - 4, ContrastTextOnRgb(slot.colorRgb));
             }
         }
 
@@ -1710,21 +1819,21 @@ void RenderExpressionMapLane(
         const int pillW = std::clamp(EstimateUtf8DisplayWidthPx(pillText, fontPx) + 26, 84, 300);
         const int pillH = (std::max)(18, rh - 6);
         const int pillY = row.topY + (rh - pillH) / 2;
-        g_lice.fillRect(liceBmp, 6, pillY, pillW, pillH, LiceRgb(60, 64, 72), 0.94f, 0);
+        g_lice.fillRect(liceBmp, 6, pillY, pillW, pillH, ThemeToLice(pal.surfaceBg), 0.95f, 0);
         g_lice.fillRect(liceBmp, 6, pillY, 4, pillH, RgbToLice(slot.colorRgb), 1.0f, 0);
-        DrawLiceRectOutline(liceBmp, 6, pillY, pillW, pillH, LiceRgb(40, 44, 50), 0.78f);
-        DrawLiceText(liceBmp, pillText, 14, pillY, pillW - 12, pillH, LiceRgb(248, 250, 254));
+        DrawLiceRectOutline(liceBmp, 6, pillY, pillW, pillH, ThemeToLice(pal.border), 0.85f);
+        DrawLiceText(liceBmp, pillText, 14, pillY, pillW - 12, pillH, ThemeToLice(pal.textPrimary));
     }
 
-    // 右侧细滚动条指示器（直观提示滚轮可翻页 + Ctrl+滚轮缩放）
+    // 右侧细滚动条指示器
     const int contentTop = sumY + sumH;
     const int contentH = (std::max)(1, laneTopY + laneH - contentTop);
     if (totalLogicalRows > static_cast<int>(rows.size()) && totalLogicalRows > 0) {
-        g_lice.fillRect(liceBmp, viewW - 7, contentTop, 7, contentH, LiceRgb(198, 200, 205), 0.9f, 0);
+        g_lice.fillRect(liceBmp, viewW - 7, contentTop, 7, contentH, ThemeToLice(pal.wellBg), 0.9f, 0);
         const int thumbH = (std::max)(18, (contentH * static_cast<int>(rows.size())) / totalLogicalRows);
         const int maxScroll = (std::max)(1, totalLogicalRows - static_cast<int>(rows.size()));
         const int thumbY = contentTop + ((contentH - thumbH) * std::clamp(scrollRow, 0, maxScroll)) / maxScroll;
-        g_lice.fillRect(liceBmp, viewW - 6, thumbY, 5, thumbH, LiceRgb(96, 102, 112), 0.95f, 0);
+        g_lice.fillRect(liceBmp, viewW - 6, thumbY, 5, thumbH, ThemeToLice(pal.border), 0.95f, 0);
     }
 
     // 4. 播放线完全交由 REAPER 原生在 DrawAllEvents 之后于离屏 LICE 统一绘制，避免错相双线
@@ -2989,8 +3098,40 @@ void TriggerBatchFolderImport() {
     }
 }
 
+// 紧凑单行模式：点击色块条弹出原生演奏法菜单一键插入/切换
+void ShowCompactArticulationPicker(HWND hwnd, POINT scrPt, MediaItem_Take* take,
+                                   const ExpressionMapDef& map, double projTime, int activeSlotIdx) {
+    HMENU m = CreatePopupMenu();
+    if (!m) return;
+
+    int prevGroup = -1;
+    for (size_t i = 0; i < map.slots.size(); ++i) {
+        const auto& sl = map.slots[i];
+        if (prevGroup != -1 && sl.group != prevGroup) {
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        }
+        prevGroup = sl.group;
+        const std::string hint = FormatSlotShortHint(sl);
+        const std::string lbl = hint.empty() ? sl.name : (sl.name + "\t" + hint);
+        const UINT flags = MF_STRING | (static_cast<int>(i) == activeSlotIdx ? MF_CHECKED : 0);
+        AppendMenuW(m, flags, 2000u + static_cast<UINT>(i), Utf8ToWide(lbl).c_str());
+    }
+
+    NativeUi::PreparePopup(hwnd, m);
+    const UINT cmd = static_cast<UINT>(TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                                                        scrPt.x, scrPt.y, hwnd, nullptr));
+    DestroyMenu(m);
+
+    if (cmd >= 2000u && cmd < 2000u + map.slots.size()) {
+        const int slotIdx = static_cast<int>(cmd - 2000u);
+        InsertArticulationAtTime(take, map, slotIdx, projTime);
+        AuditionArticulationSlot(map.slots[static_cast<size_t>(slotIdx)]);
+        InvalidateAllEditors();
+    }
+}
+
 // ============================================================================
-// midiview 鼠标交互（左键插入/折叠/缩放 + Ctrl+滚轮放大行高 + 滚轮翻页 + 右键菜单）
+// midiview 鼠标交互（紧凑单行直接切段/拖移边界 + 泳道插入/折叠/缩放 + 右键菜单）
 // ============================================================================
 std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, void* editor) {
     if (msg == WM_NCDESTROY) {
@@ -2998,6 +3139,7 @@ std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             if (rec.midiViewHwnd == hwnd) {
                 rec.subclassed = false;
                 rec.midiViewHwnd = nullptr;
+                rec.draggingEdge = false;
             }
         }
         return std::nullopt;
@@ -3018,31 +3160,106 @@ std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         return IsExpressionMapLane(outTr, outLaneType);
     };
 
+    auto hitCompactBlock = [&](ExprEditorRecord* rec, MediaItem_Take* tk, MediaItem* it,
+                               const ExpressionMapDef& map, int x, double dpi,
+                               int& outIdx, bool& outOnEdge, ActiveArticulationEvent& outEvt) -> bool {
+        outIdx = -1;
+        outOnEdge = false;
+        const auto primary = FilterPrimaryArticulations(ReadTakeArticulations(tk, map));
+        if (primary.empty()) return false;
+        double itemEndSec = EditorXToProjTime(editor, 20000.0);
+        if (it && GetMediaItemInfo_Value) {
+            const double pos = GetMediaItemInfo_Value(it, "D_POSITION");
+            const double len = GetMediaItemInfo_Value(it, "D_LENGTH");
+            if (len > 0.01) itemEndSec = pos + len;
+        }
+        const int minX = rec ? (rec->mapPillRc.right + 8) : 96;
+        const int maxX = (rec && rec->modeToggleRc.left > minX) ? (rec->modeToggleRc.left - 8) : 10000;
+        const int edgeTol = (std::max)(5, static_cast<int>(std::lround(6.0 * dpi)));
+
+        // 优先命中左边界拖动手柄
+        for (size_t i = 0; i < primary.size(); ++i) {
+            const int x1 = static_cast<int>(std::lround(EditorProjTimeToX(editor, VisualArticulationProjTime(tk, primary[i]))));
+            if (x1 >= minX && x1 < maxX && std::abs(x - x1) <= edgeTol) {
+                outIdx = static_cast<int>(i);
+                outOnEdge = true;
+                outEvt = primary[i];
+                return true;
+            }
+        }
+        // 再命中色块主体
+        for (size_t i = 0; i < primary.size(); ++i) {
+            const double st = VisualArticulationProjTime(tk, primary[i]);
+            const double et = (i + 1 < primary.size()) ? VisualArticulationProjTime(tk, primary[i + 1]) : itemEndSec;
+            const int x1 = std::clamp(static_cast<int>(std::lround(EditorProjTimeToX(editor, st))), minX, maxX);
+            const int x2 = std::clamp(static_cast<int>(std::lround(EditorProjTimeToX(editor, et))), x1 + 6, maxX);
+            if (x >= x1 && x <= x2) {
+                outIdx = static_cast<int>(i);
+                outOnEdge = false;
+                outEvt = primary[i];
+                return true;
+            }
+        }
+        return false;
+    };
+
     switch (msg) {
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT) {
+                ExprEditorRecord* rec = FindEditorRec(editor);
+                if (rec && (rec->draggingEdge || rec->hoverCompactEdge)) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                    return TRUE;
+                }
+            }
+            return std::nullopt;
+        }
+
         case WM_MOUSEMOVE: {
             POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+            ExprEditorRecord* rec = FindEditorRec(editor);
+            if (rec && rec->draggingEdge) {
+                const bool bypassSnap = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                rec->dragPreviewSec = SnapTimeToGrid(EditorXToProjTime(editor, static_cast<double>(pt.x)), bypassSnap);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+
             int li = -1, lt = -1, topY = 0, lh = 0;
             MediaItem_Take* tk = nullptr; MediaItem* it = nullptr; MediaTrack* tr = nullptr;
-            ExprEditorRecord* rec = FindEditorRec(editor);
-            int newHover = -1;
+            int newHoverSlot = -1;
+            int newHoverCompact = -1;
+            bool newHoverEdge = false;
             if (hitExprLane(pt.y, li, lt, topY, lh, tk, it, tr)) {
                 if (const ExpressionMapDef* map = GetTrackBoundMap(tr)) {
+                    const double dpi = GetEditorDpiScale(editor);
                     const int divH = GetLaneDividerHeight(editor);
-                    const int sumH = std::clamp(static_cast<int>(std::lround(26.0 * GetEditorDpiScale(editor))), 24, 42);
-                    const int rowH = ResolveEditorRowHeight(editor, rec);
-                    const auto rows = BuildLaneRowLayouts(*map, topY, lh, divH, sumH,
-                                                          rec ? rec->scrollRow : 0, rowH,
-                                                          rec ? rec->collapsedGroupMask : 0);
-                    for (const auto& r : rows) {
-                        if (!r.isGroupHeader && pt.y >= r.topY && pt.y < r.topY + r.height) {
-                            newHover = r.slotIdx;
-                            break;
+                    const int bodyH = lh - divH;
+                    const bool compact = IsCompactModeEffective(bodyH, dpi);
+                    const int sumH = compact ? bodyH : std::clamp(static_cast<int>(std::lround(26.0 * dpi)), 24, 42);
+                    if (pt.y >= topY + divH && pt.y <= topY + divH + sumH) {
+                        ActiveArticulationEvent tmp{};
+                        hitCompactBlock(rec, tk, it, *map, pt.x, dpi, newHoverCompact, newHoverEdge, tmp);
+                    } else if (!compact) {
+                        const int rowH = ResolveEditorRowHeight(editor, rec);
+                        const auto rows = BuildLaneRowLayouts(*map, topY, lh, divH, sumH,
+                                                              rec ? rec->scrollRow : 0, rowH,
+                                                              rec ? rec->collapsedGroupMask : 0);
+                        for (const auto& r : rows) {
+                            if (!r.isGroupHeader && pt.y >= r.topY && pt.y < r.topY + r.height) {
+                                newHoverSlot = r.slotIdx;
+                                break;
+                            }
                         }
                     }
                 }
             }
-            if (rec && rec->hoverSlotIdx != newHover) {
-                rec->hoverSlotIdx = newHover;
+            if (rec && (rec->hoverSlotIdx != newHoverSlot ||
+                        rec->hoverCompactIdx != newHoverCompact ||
+                        rec->hoverCompactEdge != newHoverEdge)) {
+                rec->hoverSlotIdx = newHoverSlot;
+                rec->hoverCompactIdx = newHoverCompact;
+                rec->hoverCompactEdge = newHoverEdge;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return std::nullopt;
@@ -3055,10 +3272,12 @@ std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             int li = -1, lt = -1, topY = 0, lh = 0;
             MediaItem_Take* tk = nullptr; MediaItem* it = nullptr; MediaTrack* tr = nullptr;
             if (hitExprLane(clPt.y, li, lt, topY, lh, tk, it, tr)) {
+                const double dpi = GetEditorDpiScale(editor);
+                const int divH = GetLaneDividerHeight(editor);
+                if (IsCompactModeEffective(lh - divH, dpi)) return std::nullopt;
                 if (ExprEditorRecord* rec = FindEditorRec(editor)) {
                     const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
                     if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
-                        // Ctrl + 滚轮：平滑放大/缩小泳道行高与字号（22..72px）
                         const int curH = ResolveEditorRowHeight(editor, rec);
                         rec->rowHeight = std::clamp(curH + (delta > 0 ? 6 : -6), 22, 72);
                     } else {
@@ -3086,47 +3305,102 @@ std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 return 0;
             }
 
-            // 点击右上角 − / + 行高缩放按钮
-            if (rec && PtInRect(&rec->zoomOutRc, pt)) {
+            // 切换紧凑单行 / 展开泳道矩阵按钮
+            if (rec && PtInRect(&rec->modeToggleRc, pt)) {
+                g_compactStripMode = !g_compactStripMode;
+                StateStore::SetBool("expr_map_compact_mode", g_compactStripMode, true);
+                InvalidateAllEditors();
+                return 0;
+            }
+            if (rec && PtInRect(&rec->mapPillRc, pt)) {
+                OpenSetupWindow();
+                return 0;
+            }
+            if (rec && rec->zoomOutRc.right > rec->zoomOutRc.left && PtInRect(&rec->zoomOutRc, pt)) {
                 rec->rowHeight = std::clamp(ResolveEditorRowHeight(editor, rec) - 6, 22, 72);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-            if (rec && PtInRect(&rec->zoomInRc, pt)) {
+            if (rec && rec->zoomInRc.right > rec->zoomInRc.left && PtInRect(&rec->zoomInRc, pt)) {
                 rec->rowHeight = std::clamp(ResolveEditorRowHeight(editor, rec) + 6, 22, 72);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
 
+            const double dpi = GetEditorDpiScale(editor);
             const int divH = GetLaneDividerHeight(editor);
-            const int sumH = std::clamp(static_cast<int>(std::lround(26.0 * GetEditorDpiScale(editor))), 24, 42);
-            const int rowH = ResolveEditorRowHeight(editor, rec);
-            const auto rows = BuildLaneRowLayouts(*map, topY, lh, divH, sumH,
-                                                  rec ? rec->scrollRow : 0, rowH,
-                                                  rec ? rec->collapsedGroupMask : 0);
+            const int bodyH = lh - divH;
+            const bool compact = IsCompactModeEffective(bodyH, dpi);
+            const int sumH = compact ? bodyH : std::clamp(static_cast<int>(std::lround(26.0 * dpi)), 24, 42);
             const bool bypassSnap = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const double projT = SnapTimeToGrid(EditorXToProjTime(editor, static_cast<double>(pt.x)), bypassSnap);
 
-            for (const auto& r : rows) {
-                if (pt.y >= r.topY && pt.y < r.topY + r.height) {
-                    if (r.isGroupHeader) {
-                        if (rec) {
-                            rec->collapsedGroupMask ^= (1u << (r.group - 1));
-                            InvalidateRect(hwnd, nullptr, FALSE);
-                        }
-                        return 0;
-                    }
-                    InsertArticulationAtTime(tk, *map, r.slotIdx, projT);
-                    AuditionArticulationSlot(map->slots[static_cast<size_t>(r.slotIdx)]);
-                    InvalidateAllEditors();
+            // 紧凑单行模式或顶部摘要条：拖移边界 或 单击直接弹出演奏法选择器切段
+            if (pt.y >= topY + divH && pt.y <= topY + divH + sumH) {
+                int hitIdx = -1;
+                bool onEdge = false;
+                ActiveArticulationEvent hitEvt{};
+                const bool hit = hitCompactBlock(rec, tk, it, *map, pt.x, dpi, hitIdx, onEdge, hitEvt);
+                if (hit && onEdge && rec) {
+                    rec->draggingEdge = true;
+                    rec->dragOrigEvt = hitEvt;
+                    rec->dragPreviewSec = VisualArticulationProjTime(tk, hitEvt);
+                    rec->dragTake = tk;
+                    rec->dragTrack = tr;
+                    SetCapture(hwnd);
                     return 0;
                 }
-            }
-            if (pt.y >= topY + divH && pt.y <= topY + divH + sumH) {
-                OpenSetupWindow();
+                POINT scr = pt;
+                ClientToScreen(hwnd, &scr);
+                ShowCompactArticulationPicker(hwnd, scr, tk, *map, projT, hit ? hitEvt.slotIdx : -1);
                 return 0;
             }
+
+            if (!compact) {
+                const int rowH = ResolveEditorRowHeight(editor, rec);
+                const auto rows = BuildLaneRowLayouts(*map, topY, lh, divH, sumH,
+                                                      rec ? rec->scrollRow : 0, rowH,
+                                                      rec ? rec->collapsedGroupMask : 0);
+                for (const auto& r : rows) {
+                    if (pt.y >= r.topY && pt.y < r.topY + r.height) {
+                        if (r.isGroupHeader) {
+                            if (rec) {
+                                rec->collapsedGroupMask ^= (1u << (r.group - 1));
+                                InvalidateRect(hwnd, nullptr, FALSE);
+                            }
+                            return 0;
+                        }
+                        InsertArticulationAtTime(tk, *map, r.slotIdx, projT);
+                        AuditionArticulationSlot(map->slots[static_cast<size_t>(r.slotIdx)]);
+                        InvalidateAllEditors();
+                        return 0;
+                    }
+                }
+            }
             return 0;
+        }
+
+        case WM_LBUTTONUP:
+        case WM_CAPTURECHANGED: {
+            ExprEditorRecord* rec = FindEditorRec(editor);
+            if (rec && rec->draggingEdge) {
+                const ActiveArticulationEvent origEvt = rec->dragOrigEvt;
+                const double nextSec = rec->dragPreviewSec;
+                MediaItem_Take* tk = rec->dragTake;
+                MediaTrack* tr = rec->dragTrack;
+                rec->draggingEdge = false;
+                rec->dragTake = nullptr;
+                rec->dragTrack = nullptr;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                if (msg == WM_LBUTTONUP && tk && tr) {
+                    if (const ExpressionMapDef* map = GetTrackBoundMap(tr)) {
+                        MoveArticulationEventToTime(tk, *map, origEvt, nextSec);
+                    }
+                }
+                InvalidateAllEditors();
+                return 0;
+            }
+            return std::nullopt;
         }
 
         case WM_RBUTTONDOWN: {
@@ -3140,24 +3414,30 @@ std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             HMENU menu = CreatePopupMenu();
             if (!menu) return 0;
 
+            const double dpi = GetEditorDpiScale(editor);
+            const int divH = GetLaneDividerHeight(editor);
+            const int bodyH = lh - divH;
+            const bool compact = IsCompactModeEffective(bodyH, dpi);
+            const int sumH = compact ? bodyH : std::clamp(static_cast<int>(std::lround(26.0 * dpi)), 24, 42);
             const ExpressionMapDef* map = GetTrackBoundMap(tr);
             const double clickT = EditorXToProjTime(editor, static_cast<double>(pt.x));
+            const double snapT = SnapTimeToGrid(clickT, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
             std::vector<ActiveArticulationEvent> evts;
             int hitEvtIdx = -1;
             ExprEditorRecord* rec = FindEditorRec(editor);
             if (map) {
                 evts = ReadTakeArticulations(tk, *map);
-                const int divH = GetLaneDividerHeight(editor);
-                const int sumH = std::clamp(static_cast<int>(std::lround(26.0 * GetEditorDpiScale(editor))), 24, 42);
-                const int rowH = ResolveEditorRowHeight(editor, rec);
-                const auto rows = BuildLaneRowLayouts(*map, topY, lh, divH, sumH,
-                                                      rec ? rec->scrollRow : 0, rowH,
-                                                      rec ? rec->collapsedGroupMask : 0);
                 int rowSlot = -1;
-                for (const auto& r : rows) {
-                    if (!r.isGroupHeader && pt.y >= r.topY && pt.y < r.topY + r.height) {
-                        rowSlot = r.slotIdx;
-                        break;
+                if (!compact && pt.y > topY + divH + sumH) {
+                    const int rowH = ResolveEditorRowHeight(editor, rec);
+                    const auto rows = BuildLaneRowLayouts(*map, topY, lh, divH, sumH,
+                                                          rec ? rec->scrollRow : 0, rowH,
+                                                          rec ? rec->collapsedGroupMask : 0);
+                    for (const auto& r : rows) {
+                        if (!r.isGroupHeader && pt.y >= r.topY && pt.y < r.topY + r.height) {
+                            rowSlot = r.slotIdx;
+                            break;
+                        }
                     }
                 }
                 for (int i = static_cast<int>(evts.size()) - 1; i >= 0; --i) {
@@ -3167,18 +3447,29 @@ std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                         break;
                     }
                 }
+
+                // 快捷插入/切换演奏法子菜单
+                HMENU subInsert = CreatePopupMenu();
+                for (size_t i = 0; i < map->slots.size(); ++i) {
+                    AppendMenuW(subInsert, MF_STRING, 2000u + static_cast<UINT>(i),
+                                Utf8ToWide(map->slots[i].name).c_str());
+                }
+                AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(subInsert), Utf8ToWide("🎵  切换演奏法").c_str());
             }
 
             if (hitEvtIdx >= 0 && map) {
                 const auto& slotName = map->slots[static_cast<size_t>(evts[static_cast<size_t>(hitEvtIdx)].slotIdx)].name;
                 AppendMenuW(menu, MF_STRING, 1001, Utf8ToWide("♻️  删除「" + slotName + "」").c_str());
-                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             }
 
-            AppendMenuW(menu, MF_STRING, 1002, Utf8ToWide("⚙️  表达映射管理器...").c_str());
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING, 1005, Utf8ToWide("🔍  放大行高").c_str());
-            AppendMenuW(menu, MF_STRING, 1006, Utf8ToWide("🔎  缩小行高").c_str());
+            AppendMenuW(menu, MF_STRING | (g_compactStripMode ? MF_CHECKED : 0), 1008, Utf8ToWide("▬  紧凑单行色块模式").c_str());
+            AppendMenuW(menu, MF_STRING, 1002, Utf8ToWide("⚙️  表达映射管理器...").c_str());
+            if (!compact) {
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, 1005, Utf8ToWide("🔍  放大行高").c_str());
+                AppendMenuW(menu, MF_STRING, 1006, Utf8ToWide("🔎  缩小行高").c_str());
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, 1003, Utf8ToWide("📂  导入 Cubase...").c_str());
             AppendMenuW(menu, MF_STRING, 1004, Utf8ToWide("📂  导入 Reabank...").c_str());
@@ -3190,10 +3481,19 @@ std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             const UINT cmd = static_cast<UINT>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, scr.x, scr.y, hwnd, nullptr));
             DestroyMenu(menu);
 
-            if (cmd == 1001 && hitEvtIdx >= 0) {
+            if (cmd >= 2000u && map && cmd < 2000u + map->slots.size()) {
+                const int slotIdx = static_cast<int>(cmd - 2000u);
+                InsertArticulationAtTime(tk, *map, slotIdx, snapT);
+                AuditionArticulationSlot(map->slots[static_cast<size_t>(slotIdx)]);
+                InvalidateAllEditors();
+            } else if (cmd == 1001 && hitEvtIdx >= 0) {
                 ScopedUndoBlock undo("RMF: 删除表达映射演奏法");
                 DeleteArticulationEvent(tk, evts[static_cast<size_t>(hitEvtIdx)]);
                 if (UpdateArrange) UpdateArrange();
+                InvalidateAllEditors();
+            } else if (cmd == 1008) {
+                g_compactStripMode = !g_compactStripMode;
+                StateStore::SetBool("expr_map_compact_mode", g_compactStripMode, true);
                 InvalidateAllEditors();
             } else if (cmd == 1002) {
                 OpenSetupWindow();
@@ -3547,6 +3847,7 @@ public:
     ModActivationResult Activate(const ModContext& /*ctx*/) override {
         ModActivationResult res;
         g_modEnabled = StateStore::GetBool("mod_expression_map_enabled", true);
+        g_compactStripMode = StateStore::GetBool("expr_map_compact_mode", false);
         PhraseContext::keyswitches = [](MediaTrack* track) {
             PhraseContext::Switches result;
             if (auto map = GetTrackBoundMap(track))
@@ -3608,6 +3909,34 @@ public:
                 "📁  导入文件夹...",
                 "🎭  表达映射",
                 0) > 0) {
+            ++actions;
+        }
+        if (CommandRegistry::Register(
+                ModDomain::Orchestration,
+                "RMF_EXPR_COMPACT_MODE",
+                "RMF：表达映射 - 紧凑单行色块模式",
+                []() {
+                    g_compactStripMode = !g_compactStripMode;
+                    StateStore::SetBool("expr_map_compact_mode", g_compactStripMode, true);
+                    InvalidateAllEditors();
+                },
+                "▬  紧凑单行色块模式",
+                "🎭  表达映射",
+                0,
+                []() -> int { return g_compactStripMode ? 1 : 0; }) > 0) {
+            ++actions;
+        }
+        if (CommandRegistry::Register(
+                ModDomain::Orchestration,
+                "RMF_EXPR_COMPACT_MODE_MIDI",
+                "RMF：表达映射 - 紧凑单行色块模式",
+                []() {
+                    g_compactStripMode = !g_compactStripMode;
+                    StateStore::SetBool("expr_map_compact_mode", g_compactStripMode, true);
+                    InvalidateAllEditors();
+                },
+                "", "", 32060,
+                []() -> int { return g_compactStripMode ? 1 : 0; }) > 0) {
             ++actions;
         }
         if (CommandRegistry::Register(

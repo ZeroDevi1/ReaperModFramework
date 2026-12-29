@@ -1,0 +1,13 @@
+{
+  "id": "aux-send-workflow",
+  "displayName": "一步建立 Aux 发送轨 (Aux Send Workflow)",
+  "version": "1.0.0",
+  "priority": 34,
+  "enabled": true,
+  "description": "支持在原生 FX Browser 按住 Alt 拖放插件到轨道，或在 TCP/MCP/通道条右键菜单中一步自动新建 Aux 效果轨、加载插件、自动配置 100% Wet 并为单轨或多选轨建立 Post-Fader 发送路由。",
+  "native": {
+    "sources": [
+      "native/aux_send_workflow_mod.cpp"
+    ]
+  }
+}

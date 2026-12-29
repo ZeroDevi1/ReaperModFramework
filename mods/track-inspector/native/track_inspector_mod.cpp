@@ -3,7 +3,8 @@
 namespace rmf::mods {
 namespace {
 MediaTrack* Selected() {
-    if (CountSelectedTracks(nullptr) == 1) return GetSelectedTrack(nullptr, 0);
+    const auto sel = ProjectContext::SelectedTracks();
+    if (sel.size() == 1) return sel.front();
     Report("请选择一条轨道");
     return nullptr;
 }

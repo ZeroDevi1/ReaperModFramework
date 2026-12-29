@@ -36,6 +36,7 @@ struct State {
     // 最近一次左置后的分隔条几何信息（用于镜像转发鼠标拖拽给 REAPER 原生分隔条）
     bool currentlyDockedLeft = false;
     int cachedTopY = 0;
+    int cachedLeftInset = 0;
     int cachedStripW = 0;
     int cachedEdW = 0;
     bool forwardingSplitDrag = false;
@@ -86,6 +87,8 @@ void ApplyNativeTrackListLeft(HWND ed) {
     const int edH = edRc.bottom - edRc.top;
     if (edW < 360 || edH < 180) return;
 
+    const int leftInset = NativeEditorLayout::GetReservedLeftWidth(ed);
+
     struct ScanCtx {
         HWND parent = nullptr;
         int topY = 0;
@@ -98,6 +101,7 @@ void ApplyNativeTrackListLeft(HWND ed) {
         [](HWND child, LPARAM lp) -> BOOL {
             auto* c = reinterpret_cast<ScanCtx*>(lp);
             if (!child || GetParent(child) != c->parent || !IsWindowVisible(child)) return TRUE;
+            if (NativeEditorLayout::IsManagedChild(c->parent, child)) return TRUE;
 
             RECT r{};
             GetWindowRect(child, &r);
@@ -150,15 +154,17 @@ void ApplyNativeTrackListLeft(HWND ed) {
             const int h = ch.rc.bottom - ch.rc.top;
             if (h >= static_cast<int>((edH - ctx.topY) * 0.65) &&
                 w >= 56 && w <= static_cast<int>(edW * 0.48) &&
-                ch.rc.left <= 6) {
+                ch.rc.left >= leftInset - 4 && ch.rc.left <= leftInset + 6) {
                 g_st.currentlyDockedLeft = true;
                 g_st.cachedTopY = ctx.topY;
+                g_st.cachedLeftInset = leftInset;
                 g_st.cachedEdW = edW;
-                g_st.cachedStripW = (std::max)(static_cast<int>(ch.rc.right) + 4, g_st.cachedStripW);
+                g_st.cachedStripW = (std::max)(static_cast<int>(ch.rc.right - leftInset) + 4, g_st.cachedStripW);
                 return;
             }
         }
         g_st.currentlyDockedLeft = false;
+        g_st.cachedLeftInset = leftInset;
         g_st.cachedStripW = 0;
         return;
     }
@@ -175,7 +181,7 @@ void ApplyNativeTrackListLeft(HWND ed) {
         mainRight = rightTrackListLeft;
     }
     const int stripW = edW - mainRight;
-    if (stripW < 56 || stripW > static_cast<int>(edW * 0.50)) return;
+    if (stripW < 56 || stripW > static_cast<int>((edW - leftInset) * 0.55)) return;
 
     g_st.inRelayout = true;
     HDWP hdwp = BeginDeferWindowPos(static_cast<int>(ctx.items.size()));
@@ -189,13 +195,13 @@ void ApplyNativeTrackListLeft(HWND ed) {
         int nw = w;
 
         if (x >= rightTrackListLeft - 2) {
-            // 右侧原生 Track List（含其自带垂直滚动条）整体平移到最左侧
-            nx = x - rightTrackListLeft;
-        } else if (x <= 6 && ch.rc.right >= edW - 6) {
+            // 右侧原生 Track List（含其自带垂直滚动条）整体平移到左侧保留槽紧邻位置
+            nx = leftInset + (x - rightTrackListLeft);
+        } else if (x <= leftInset + 6 && ch.rc.right >= edW - 6) {
             // 极少数横跨整宽的原生子控件
-            nx = stripW;
-            nw = (std::max)(80, edW - stripW);
-        } else if (ch.rc.right <= mainRight + 2) {
+            nx = leftInset + stripW;
+            nw = (std::max)(80, edW - nx);
+        } else if (x >= leftInset - 2 && ch.rc.right <= mainRight + 2) {
             // 主区域（琴键 / 钢琴卷帘 / 滚动条 / 底部状态栏）整体右移 stripW，宽度 100% 保持原生
             nx = x + stripW;
         } else {
@@ -214,6 +220,7 @@ void ApplyNativeTrackListLeft(HWND ed) {
 
     g_st.currentlyDockedLeft = true;
     g_st.cachedTopY = ctx.topY;
+    g_st.cachedLeftInset = leftInset;
     g_st.cachedStripW = stripW;
     g_st.cachedEdW = edW;
     g_st.inRelayout = false;
@@ -221,7 +228,7 @@ void ApplyNativeTrackListLeft(HWND ed) {
 
 bool IsOnLeftSplitter(int x, int y) noexcept {
     if (!g_st.currentlyDockedLeft || g_st.cachedStripW <= 0) return false;
-    return y >= g_st.cachedTopY && std::abs(x - g_st.cachedStripW) <= kSplitterHitHalfPx;
+    return y >= g_st.cachedTopY && std::abs(x - (g_st.cachedLeftInset + g_st.cachedStripW)) <= kSplitterHitHalfPx;
 }
 
 LRESULT CALLBACK EditorSubclassProc(
@@ -251,19 +258,19 @@ LRESULT CALLBACK EditorSubclassProc(
             const int y = GET_Y_LPARAM(lParam);
             if (IsOnLeftSplitter(x, y)) {
                 g_st.forwardingSplitDrag = true;
-                const int mx = std::clamp(g_st.cachedEdW - x, 1, g_st.cachedEdW - 1);
+                const int mx = std::clamp(g_st.cachedEdW - (x - g_st.cachedLeftInset), 1, g_st.cachedEdW - 1);
                 return DefSubclassProc(hwnd, msg, wParam, MAKELPARAM(mx, y));
             }
         } else if (msg == WM_MOUSEMOVE && g_st.forwardingSplitDrag) {
             const int x = GET_X_LPARAM(lParam);
             const int y = GET_Y_LPARAM(lParam);
-            const int mx = std::clamp(g_st.cachedEdW - x, 1, g_st.cachedEdW - 1);
+            const int mx = std::clamp(g_st.cachedEdW - (x - g_st.cachedLeftInset), 1, g_st.cachedEdW - 1);
             return DefSubclassProc(hwnd, msg, wParam, MAKELPARAM(mx, y));
         } else if (msg == WM_LBUTTONUP && g_st.forwardingSplitDrag) {
             g_st.forwardingSplitDrag = false;
             const int x = GET_X_LPARAM(lParam);
             const int y = GET_Y_LPARAM(lParam);
-            const int mx = std::clamp(g_st.cachedEdW - x, 1, g_st.cachedEdW - 1);
+            const int mx = std::clamp(g_st.cachedEdW - (x - g_st.cachedLeftInset), 1, g_st.cachedEdW - 1);
             const LRESULT res = DefSubclassProc(hwnd, msg, wParam, MAKELPARAM(mx, y));
             NativeEditorLayout::Apply(hwnd);
             return res;
@@ -298,8 +305,9 @@ void AttachToEditor(HWND ed) {
 
 void ShowMidiGridMenu() {
     if (!SetMIDIEditorGrid) return;
-    HWND owner = (MIDIEditor_GetActive && MIDIEditor_GetActive()) ? MIDIEditor_GetActive() : ReaperBridge::MainHwnd();
-    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    HWND ed = MidiEditorContext::ActiveEditorHwnd();
+    HWND owner = ed ? ed : ReaperBridge::MainHwnd();
+    ReaProject* proj = ProjectContext::Snapshot().project;
 
     struct GridOpt { int id; const wchar_t* label; double div; };
     const GridOpt opts[] = {
@@ -338,6 +346,34 @@ void ShowMidiGridMenu() {
             SetMIDIEditorGrid(proj, o.div);
             break;
         }
+    }
+}
+
+void ShowGhostScopeMenu() {
+    HWND ed = MidiEditorContext::ActiveEditorHwnd();
+    HWND owner = ed ? ed : ReaperBridge::MainHwnd();
+    const GhostNoteScope cur = MidiEditorContext::GetGhostNotesScope();
+    const bool enabled = MidiEditorContext::IsGhostNotesEnabled();
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING | (enabled ? MF_CHECKED : 0), 1, L"幽灵音符");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (cur == GhostNoteScope::OverlappingTracks ? MF_CHECKED : 0), 10, L"重叠区间轨道");
+    AppendMenuW(menu, MF_STRING | (cur == GhostNoteScope::SameFolder ? MF_CHECKED : 0), 11, L"同文件夹轨道");
+    AppendMenuW(menu, MF_STRING | (cur == GhostNoteScope::AllProjectTracks ? MF_CHECKED : 0), 12, L"全工程 MIDI 轨");
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    NativeUi::PreparePopup(owner, menu);
+    const UINT chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, owner, nullptr);
+    DestroyMenu(menu);
+
+    if (chosen == 1) {
+        MidiEditorContext::ToggleGhostNotes();
+    } else if (chosen >= 10 && chosen <= 12) {
+        MidiEditorContext::SetGhostNotesScope(static_cast<GhostNoteScope>(chosen - 10), false);
+        MidiEditorContext::SetGhostNotesEnabled(true, true);
     }
 }
 
@@ -389,6 +425,17 @@ public:
                 "RMF：钢琴卷帘 - 网格精度",
                 []() { ShowMidiGridMenu(); },
                 "📐  网格精度...");
+
+        regBoth("RMF_MIDI_GHOST_TOGGLE", "RMF_MIDI_EDITOR_GHOST_TOGGLE",
+                "RMF：钢琴卷帘 - 幽灵音符",
+                []() { MidiEditorContext::ToggleGhostNotes(); },
+                "👻  幽灵音符",
+                []() -> int { return MidiEditorContext::IsGhostNotesEnabled() ? 1 : 0; });
+
+        regBoth("RMF_MIDI_GHOST_SCOPE_MENU", "RMF_MIDI_EDITOR_GHOST_SCOPE_MENU",
+                "RMF：钢琴卷帘 - 幽灵音符范围",
+                []() { ShowGhostScopeMenu(); },
+                "👁️  幽灵音符范围...");
 
         g_st.timerToken = ReaperBridge::AddTimerCallback(OnTimerTick);
 

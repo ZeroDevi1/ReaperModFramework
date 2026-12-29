@@ -39,6 +39,12 @@ inline ColorRgb FromRgb24(uint32_t rgb) noexcept {
     };
 }
 
+inline ColorRgb FromNativeReaperColor(int nativeColor, ColorRgb fallback) noexcept {
+    if (nativeColor == 0) return fallback;
+    const COLORREF cr = static_cast<COLORREF>(nativeColor & 0x00FFFFFF);
+    return {GetRValue(cr), GetGValue(cr), GetBValue(cr)};
+}
+
 inline ColorRgb AdjustLuma(ColorRgb c, int delta) noexcept {
     return {
         static_cast<uint8_t>(std::clamp(static_cast<int>(c.r) + delta, 0, 255)),
@@ -104,6 +110,12 @@ struct NativePalette {
     ColorRgb muteRed;      // M 按钮沉稳红
     ColorRgb soloYellow;   // S 按钮沉稳黄
     ColorRgb recRed;       // R 按钮沉稳深红
+
+    // MIDI 编辑器原生主题色（供演奏法通道 / 左侧检查器 / 标尺统一跟随宿主主题）
+    ColorRgb midiBg;
+    ColorRgb midiHeaderBg;
+    ColorRgb midiGridMajor;
+    ColorRgb midiGridMinor;
 };
 
 inline const NativePalette& CurrentPalette() noexcept {
@@ -178,6 +190,11 @@ inline const NativePalette& CurrentPalette() noexcept {
     cached.muteRed = FromRgb24(0xB83C3C);
     cached.soloYellow = FromRgb24(0xC2952C);
     cached.recRed = FromRgb24(0xAD3030);
+
+    cached.midiBg = QueryThemeKey("midi_trackbg1", cached.wellBg);
+    cached.midiHeaderBg = QueryThemeKey("midi_rulerbg", cached.toolbarBg);
+    cached.midiGridMajor = QueryThemeKey("midi_grid2", cached.border);
+    cached.midiGridMinor = QueryThemeKey("midi_grid3", cached.borderSubtle);
 
     return cached;
 }

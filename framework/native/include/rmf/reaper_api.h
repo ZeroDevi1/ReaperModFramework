@@ -48,6 +48,7 @@
 #define REAPERAPI_WANT_DockWindowAddEx
 #define REAPERAPI_WANT_DockWindowRefresh
 #define REAPERAPI_WANT_DockWindowRemove
+#define REAPERAPI_WANT_EnumInstalledFX
 #define REAPERAPI_WANT_EnumProjectMarkers3
 #define REAPERAPI_WANT_EnumProjects
 #define REAPERAPI_WANT_Envelope_Evaluate
@@ -103,14 +104,18 @@
 #define REAPERAPI_WANT_GetSetProjectGrid
 #define REAPERAPI_WANT_GetSetTrackSendInfo
 #define REAPERAPI_WANT_GetTake
+#define REAPERAPI_WANT_GetThingFromPoint
 #define REAPERAPI_WANT_GetTrack
 #define REAPERAPI_WANT_GetTrackColor
+#define REAPERAPI_WANT_GetTrackFromPoint
 #define REAPERAPI_WANT_GetTrackName
 #define REAPERAPI_WANT_GetTrackEnvelope
 #define REAPERAPI_WANT_GetTrackEnvelopeByName
 #define REAPERAPI_WANT_GetTrackGUID
 #define REAPERAPI_WANT_GetTrackMediaItem
 #define REAPERAPI_WANT_GetTrackNumSends
+#define REAPERAPI_WANT_GetTrackSendName
+#define REAPERAPI_WANT_GetTrackUIVolPan
 #define REAPERAPI_WANT_GetToggleCommandState
 #define REAPERAPI_WANT_GetToggleCommandStateEx
 #define REAPERAPI_WANT_GetTrackSendInfo_Value
@@ -125,8 +130,10 @@
 #define REAPERAPI_WANT_MIDI_DeleteTextSysexEvt
 #define REAPERAPI_WANT_MIDI_DisableSort
 #define REAPERAPI_WANT_MIDI_GetCC
+#define REAPERAPI_WANT_MIDI_GetGrid
 #define REAPERAPI_WANT_MIDI_GetNote
 #define REAPERAPI_WANT_MIDI_GetPPQPosFromProjTime
+#define REAPERAPI_WANT_MIDI_GetPPQPos_StartOfMeasure
 #define REAPERAPI_WANT_MIDI_GetProjQNFromPPQPos
 #define REAPERAPI_WANT_MIDI_GetProjTimeFromPPQPos
 #define REAPERAPI_WANT_MIDI_GetRecentInputEvent
@@ -134,7 +141,9 @@
 #define REAPERAPI_WANT_MIDI_InsertCC
 #define REAPERAPI_WANT_MIDI_InsertNote
 #define REAPERAPI_WANT_MIDI_InsertTextSysexEvt
+#define REAPERAPI_WANT_MIDI_SelectAll
 #define REAPERAPI_WANT_MIDI_SetCC
+#define REAPERAPI_WANT_MIDI_SetItemExtents
 #define REAPERAPI_WANT_MIDI_SetNote
 #define REAPERAPI_WANT_MIDI_Sort
 #define REAPERAPI_WANT_midi_reinit
@@ -148,6 +157,7 @@
 #define REAPERAPI_WANT_PCM_Source_CreateFromFile
 #define REAPERAPI_WANT_PCM_Source_GetPeaks
 #define REAPERAPI_WANT_PreventUIRefresh
+#define REAPERAPI_WANT_RemoveTrackSend
 #define REAPERAPI_WANT_ScaleFromEnvelopeMode
 #define REAPERAPI_WANT_ScaleToEnvelopeMode
 #define REAPERAPI_WANT_SetEditCurPos2
@@ -162,7 +172,9 @@
 #define REAPERAPI_WANT_SetOnlyTrackSelected
 #define REAPERAPI_WANT_SetProjExtState
 #define REAPERAPI_WANT_SetTempoTimeSigMarker
+#define REAPERAPI_WANT_SetTrackSelected
 #define REAPERAPI_WANT_SetTrackSendInfo_Value
+#define REAPERAPI_WANT_SetTrackUIVolume
 #define REAPERAPI_WANT_ShowMessageBox
 #define REAPERAPI_WANT_StuffMIDIMessage
 #define REAPERAPI_WANT_TakeIsMIDI
