@@ -1,5 +1,6 @@
 #include "rmf/mod_api.h"
 #include "rmf/music_theory.h"
+#include "musescore_backend.h"
 #include "score_model.h"
 #include "score_parsers.h"
 #include "vertical_score_view.h"
@@ -403,6 +404,18 @@ ScoreImportReport ExecuteImportScoreIntoReaper(const ScoreDocument& doc, const S
                     const int endTick = (i + 1 < doc.chordSymbols.size()) ? doc.chordSymbols[i + 1].tick : doc.totalTicks;
                     const double s1 = tickToProjSec(c.tick);
                     const double s2 = tickToProjSec((std::max)(c.tick + tpq / 2, endTick));
+                    // 重复导入未清空旧内容时，覆盖同位置旧和弦块，防止叠印出重复和弦（如 Cm Cm Cm）
+                    if (!opt.clearExistingMarkersAndTempo && CountTrackMediaItems && GetTrackMediaItem &&
+                        GetMediaItemInfo_Value && DeleteTrackMediaItem) {
+                        for (int ci = CountTrackMediaItems(chordTr) - 1; ci >= 0; --ci) {
+                            MediaItem* oldIt = GetTrackMediaItem(chordTr, ci);
+                            if (!oldIt) continue;
+                            const double oldPos = GetMediaItemInfo_Value(oldIt, "D_POSITION");
+                            if (std::abs(oldPos - s1) <= 0.04) {
+                                DeleteTrackMediaItem(chordTr, oldIt);
+                            }
+                        }
+                    }
                     const theory::ChordSpec spec = theory::ChordSpecFromSymbol(c.symbol);
                     std::string lbl = spec.FormatLabel(false);
                     if (lbl.empty()) lbl = c.symbol;
@@ -629,6 +642,10 @@ ScoreImportReport ExecuteImportScoreIntoReaper(const ScoreDocument& doc, const S
                 {"scale_id", "major"},
             });
         }
+    }
+
+    if (!doc.sourcePath.empty()) {
+        NativeNotationVerticalHook::NotifyScoreImported(doc.sourcePath);
     }
 
     if (opt.openNativeNotation && !rep.createdMidiItems.empty()) {
@@ -922,6 +939,12 @@ void LoadAndShowScoreDialog(const std::wstring& path) {
         if (ShowMessageBox) ShowMessageBox(err.c_str(), "乐谱解析失败", 0);
         return;
     }
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        StateStore::SetString("score_last_dir", ReaperBridge::WideToUtf8(path.substr(0, slash)), true);
+    }
+    // 趁用户浏览导入确认弹窗时静默预热 MuseScore 4 出版级缓存，点击「导入」即可复用在途结果
+    MuseScoreBackend::PrewarmFile(path);
     g_dlg.parsedDoc = std::move(parsed);
 
     if (!g_dlg.hwnd || !IsWindow(g_dlg.hwnd)) {
@@ -957,12 +980,14 @@ void LoadAndShowScoreDialog(const std::wstring& path) {
 }
 
 void OpenScorePickerAndShowDialog() {
+    const std::wstring initDir = ReaperBridge::Utf8ToWide(StateStore::GetString("score_last_dir"));
     wchar_t buf[MAX_PATH * 4] = {};
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = (g_dlg.hwnd && IsWindowVisible(g_dlg.hwnd)) ? g_dlg.hwnd : ReaperBridge::MainHwnd();
     ofn.lpstrFile = buf;
     ofn.nMaxFile = static_cast<DWORD>(std::size(buf));
+    if (!initDir.empty()) ofn.lpstrInitialDir = initDir.c_str();
     ofn.lpstrFilter =
         L"乐谱文件 (*.mscz; *.mscx; *.musicxml; *.xml; *.mxl)\0*.mscz;*.mscx;*.musicxml;*.xml;*.mxl\0"
         L"MuseScore (*.mscz; *.mscx)\0*.mscz;*.mscx\0"
@@ -1020,6 +1045,20 @@ public:
             "RMF：导入 MuseScore / MusicXML 乐谱",
             []() { OpenScorePickerAndShowDialog(); },
             "📂  导入 MuseScore / MusicXML...");
+
+        regBoth(
+            "RMF_SCORE_LINK_SOURCE",
+            "RMF_SCORE_MIDI_LINK_SOURCE",
+            "RMF：关联原谱（出版级视图）",
+            []() { NativeNotationVerticalHook::PickAndLinkSourceScoreFile(); },
+            "📎  关联原谱...");
+
+        regBoth(
+            "RMF_SCORE_RERENDER_MIDI",
+            "RMF_SCORE_MIDI_RERENDER_MIDI",
+            "RMF：从当前轨道重排出版级总谱",
+            []() { NativeNotationVerticalHook::RerenderFromReaperMidi(true); },
+            "🎹  从当前轨道重排");
 
         regBoth(
             "RMF_SCORE_OPEN_NATIVE_NOTATION",

@@ -1,6 +1,8 @@
 #include "rmf/context_services.h"
 #include "vertical_score_view.h"
 
+#include "musescore_backend.h"
+#include "pdf_score_renderer.h"
 #include "rmf/music_theory.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -9,8 +11,11 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <d2d1.h>
 #include <dwrite.h>
+
+#pragma comment(lib, "comdlg32.lib")
 
 #include <algorithm>
 #include <atomic>
@@ -659,7 +664,8 @@ std::vector<MediaItem_Take*> CollectEditorVisibleTakes(HWND editorHwnd) {
 
 LiveScoreSnapshot BuildLiveScoreFromReaper(bool followTrackList,
                                            const std::vector<MediaItem_Take*>& visibleTakes,
-                                           const std::unordered_set<std::string>& hiddenGuids) {
+                                           const std::unordered_set<std::string>& hiddenGuids,
+                                           bool timelineOnly = false) {
     LiveScoreSnapshot doc;
     ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
 
@@ -854,6 +860,24 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(bool followTrackList,
             curSec = nextSec;
             ++mIdx;
         }
+    }
+
+    // 出版级 PDF 视图激活时仅需小节时间轴与轨道句柄（供播放头映射与双击跳转），跳过全部音符/CC/记号遍历
+    if (timelineOnly) {
+        doc.tracks.reserve(rawTracks.size());
+        for (const auto& rt : rawTracks) {
+            LiveTrackPart part;
+            part.guid = rt.guid;
+            part.trackPtr = rt.tr;
+            part.firstItem = rt.itemTakes.front().item;
+            part.items.reserve(rt.itemTakes.size());
+            for (const auto& entry : rt.itemTakes) part.items.push_back(entry.item);
+            part.name = rt.name;
+            part.accentRgb = rt.rgb;
+            part.hiddenByUser = (!followTrackList && hiddenGuids.count(rt.guid) > 0);
+            doc.tracks.push_back(std::move(part));
+        }
+        return doc;
     }
 
     auto secToTick = [&](double s) -> int { return doc.SecToTick(s); };
@@ -1062,9 +1086,23 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(bool followTrackList,
         for (auto& c : notationChords) {
             c.measureIndex = doc.FindMeasureAtSec(c.sec);
         }
-        std::sort(notationChords.begin(), notationChords.end(),
-                  [](const ScoreChordSymbol& a, const ScoreChordSymbol& b) { return a.tick < b.tick; });
         doc.chords = std::move(notationChords);
+    }
+    // 消除重复导入导致的同位置/同小节连续重复和弦叠印（如 Cm Cm Cm）
+    if (!doc.chords.empty()) {
+        std::sort(doc.chords.begin(), doc.chords.end(),
+                  [](const ScoreChordSymbol& a, const ScoreChordSymbol& b) { return a.tick < b.tick; });
+        std::vector<ScoreChordSymbol> dedup;
+        dedup.reserve(doc.chords.size());
+        for (auto& c : doc.chords) {
+            if (!dedup.empty()) {
+                const auto& prev = dedup.back();
+                if (std::abs(c.tick - prev.tick) <= kTPQ / 8) continue;
+                if (c.measureIndex == prev.measureIndex && c.symbol == prev.symbol) continue;
+            }
+            dedup.push_back(std::move(c));
+        }
+        doc.chords = std::move(dedup);
     }
 
     // 5. 读取共享 ProjectContext 缓存的段落标记（避免重复枚举）
@@ -1075,6 +1113,45 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(bool followTrackList,
     }
 
     return doc;
+}
+
+MusicXmlExportDoc ConvertSnapshotToMusicXmlDoc(const LiveScoreSnapshot& doc, const VerticalScorePrefs& prefs) {
+    MusicXmlExportDoc out;
+    out.title = doc.title;
+    out.keyFifths = doc.keyFifths;
+    out.initialBpm = doc.initialBpm;
+    out.tpq = kTPQ;
+    out.measures.reserve(doc.measures.size());
+    for (const auto& m : doc.measures) {
+        out.measures.push_back(MusicXmlExportMeasure{
+            m.index, m.startTick, m.endTick, m.num, m.den, m.bpm
+        });
+    }
+    bool anyVisible = false;
+    for (const auto& t : doc.tracks) {
+        if (!t.hiddenByUser) { anyVisible = true; break; }
+    }
+    for (const auto& t : doc.tracks) {
+        if (anyVisible && t.hiddenByUser) continue;
+        MusicXmlExportTrack et;
+        et.name = t.name;
+        et.clef = t.clef;
+        et.isGrandStaff = t.isGrandStaff;
+        if (prefs.showDynamics) et.dynamics = t.dynamics;
+        et.articulations = t.articulations;
+        if (prefs.showPedals) et.pedals = t.pedals;
+        et.notes.reserve(t.notes.size());
+        for (const auto& n : t.notes) {
+            et.notes.push_back(MusicXmlExportNote{
+                n.onsetTick, n.durTick, n.midi, n.staff, n.measureIndex,
+                n.velocity, prefs.showLyrics ? n.lyric : std::string(), n.finger, n.isGrace
+            });
+        }
+        out.tracks.push_back(std::move(et));
+    }
+    if (prefs.showChords) out.chords = doc.chords;
+    out.markers = doc.markers;
+    return out;
 }
 
 // ============================================================================
@@ -1115,6 +1192,7 @@ public:
             return false;
         }
         DetectSmuflFont();
+        pdfRenderer_.Initialize();
         if (!EnsureDeviceResources()) {
             Shutdown();
             return false;
@@ -1123,6 +1201,7 @@ public:
     }
 
     void Shutdown() {
+        pdfRenderer_.Shutdown();
         ClearBuckets();
         ClearGlyphLayouts();
         SafeRelease(emptyLayout_);
@@ -1137,6 +1216,54 @@ public:
         hwnd_ = nullptr;
     }
 
+    void SetPdfPageReadyCallback(std::function<void()> cb) {
+        pdfRenderer_.SetPageReadyCallback(std::move(cb));
+    }
+
+    void LoadPdfScoreAsync(const std::wstring& pdfPath,
+                           MuseScorePositionMap posMap,
+                           std::function<void(bool)> onLoaded = nullptr) {
+        const bool dark = (prefs_.theme == VerticalScoreTheme::DarkStudio);
+        pdfRenderer_.LoadDocumentAsync(pdfPath, std::move(posMap), dark, std::move(onLoaded));
+    }
+
+    bool CommitPendingPdfLoad() {
+        if (!pdfRenderer_.CommitPendingDocumentLoad()) return false;
+        SyncPdfViewport(false);
+        SyncPdfPlayheadAndLoop();
+        return true;
+    }
+
+    bool LoadPdfScore(const std::wstring& pdfPath, MuseScorePositionMap posMap) {
+        if (!pdfRenderer_.LoadDocument(pdfPath, std::move(posMap))) return false;
+        SyncPdfViewport(false);
+        SyncPdfPlayheadAndLoop();
+        return true;
+    }
+
+    void UnloadPdfScore() noexcept {
+        pdfRenderer_.UnloadDocument();
+    }
+
+    bool HasPdfScore() const noexcept { return pdfRenderer_.HasDocument(); }
+    bool IsPdfBackendAvailable() const noexcept { return pdfRenderer_.IsBackendAvailable(); }
+    bool IsPdfActive() const noexcept {
+        return prefs_.renderEngine == ScoreRenderEngine::MuseScorePdf && pdfRenderer_.HasDocument();
+    }
+    bool NeedsDeferredPdfCrispRedraw() const noexcept {
+        return IsPdfActive() && pdfRenderer_.NeedsDeferredCrispRedraw();
+    }
+    void MarkPdfZoomSettled() noexcept {
+        pdfRenderer_.MarkZoomSettled();
+    }
+    void UpdatePdfZoomInteractive(const VerticalScorePrefs& prefs) {
+        prefs_.zoom = prefs.zoom;
+        prefs_.layout = prefs.layout;
+        prefs_.renderEngine = prefs.renderEngine;
+        SyncPdfViewport(true);
+        SyncPdfPlayheadAndLoop();
+    }
+
     bool UpdateDpiScale() {
         if (!hwnd_ || !IsWindow(hwnd_)) return false;
         const double nextDpi = NativeUi::GetDpiScale(hwnd_);
@@ -1144,9 +1271,14 @@ public:
             dpiScale_ = nextDpi;
             ClearGlyphLayouts();
             SafeRelease(emptyLayout_);
-            if (doc_ && !doc_->Empty()) {
+            if (IsPdfActive()) {
+                builtinLayoutDirty_ = true;
+            } else if (doc_ && !doc_->Empty()) {
                 RebuildLayout();
+                builtinLayoutDirty_ = false;
             }
+            SyncPdfViewport(false);
+            SyncPdfPlayheadAndLoop();
             return true;
         }
         return false;
@@ -1167,25 +1299,41 @@ public:
         }
         const double nextPageLogicW = ComputePageLogicW(viewW_, dpiScale_, prefs_);
         const bool pageWidthChanged = std::abs(nextPageLogicW - lastPageLogicW_) > 2.0;
-        if ((pageWidthChanged || dpiChanged) && doc_ && !doc_->Empty()) {
-            RebuildLayout();
+        if (pageWidthChanged || dpiChanged) {
+            if (IsPdfActive()) {
+                builtinLayoutDirty_ = true;
+            } else if (doc_ && !doc_->Empty()) {
+                RebuildLayout();
+                builtinLayoutDirty_ = false;
+            }
         }
+        SyncPdfViewport(false);
+        SyncPdfPlayheadAndLoop();
     }
 
     void SetData(const LiveScoreSnapshot* doc, const VerticalScorePrefs& prefs) {
         doc_ = doc;
         prefs_ = prefs;
-        RebuildLayout();
+        if (IsPdfActive()) {
+            builtinLayoutDirty_ = true;
+        } else {
+            RebuildLayout();
+            builtinLayoutDirty_ = false;
+        }
+        SyncPdfViewport(false);
+        SyncPdfPlayheadAndLoop();
     }
 
     void UpdateVisualPrefs(const VerticalScorePrefs& prefs) noexcept {
         prefs_.theme = prefs.theme;
         prefs_.followPlayback = prefs.followPlayback;
+        prefs_.renderEngine = prefs.renderEngine;
     }
 
     void SetScroll(float sx, float sy) noexcept {
         scrollX_ = sx;
         scrollY_ = sy;
+        pdfRenderer_.SetScroll(sx, sy);
     }
 
     void SetScrollbarState(bool hovered, bool dragging) noexcept {
@@ -1202,7 +1350,8 @@ public:
 
     ScrollbarMetrics ComputeScrollbar() const noexcept {
         ScrollbarMetrics sm;
-        const float maxY = docH_ - viewH_;
+        const float activeDocH = DocHeight();
+        const float maxY = activeDocH - viewH_;
         if (maxY <= 2.0f || viewW_ < 80.0f || viewH_ < 60.0f) return sm;
         sm.visible = true;
         sm.maxScrollY = maxY;
@@ -1212,7 +1361,7 @@ public:
         const float top = 8.0f * dpi;
         const float bot = viewH_ - 8.0f * dpi;
         const float trackH = (std::max)(24.0f * dpi, bot - top);
-        const float thumbH = std::clamp(trackH * (viewH_ / (std::max)(viewH_, docH_)), 28.0f * dpi, trackH);
+        const float thumbH = std::clamp(trackH * (viewH_ / (std::max)(viewH_, activeDocH)), 28.0f * dpi, trackH);
         const float ratio = std::clamp(scrollY_ / maxY, 0.0f, 1.0f);
         const float thumbTop = top + ratio * (trackH - thumbH);
 
@@ -1228,19 +1377,25 @@ public:
         isPlaying_ = playing;
         if (!doc_ || doc_->Empty()) {
             playheadValid_ = false;
+            pdfRenderer_.ClearPlayhead();
             return;
         }
         const int mi = doc_->FindMeasureAtSec(posSec);
         curMeasure_ = mi;
         curTick_ = doc_->SecToTick(posSec);
+        const auto& m = doc_->measures[static_cast<size_t>(mi)];
+        const int tk = std::clamp(curTick_, m.startTick, m.endTick);
+        if (pdfRenderer_.HasDocument()) {
+            const double span = static_cast<double>((std::max)(1, m.endTick - m.startTick));
+            const double relU = std::clamp(static_cast<double>(tk - m.startTick) / span, 0.0, 1.0);
+            pdfRenderer_.UpdatePlayhead(mi, relU, playing);
+        }
         auto it = measureBoxes_.find(mi);
         if (it == measureBoxes_.end()) {
             playheadValid_ = false;
             return;
         }
-        const auto& m = doc_->measures[static_cast<size_t>(mi)];
         const auto& mb = it->second;
-        const int tk = std::clamp(curTick_, m.startTick, m.endTick);
         playheadX_ = mb.TickToX(tk);
         playheadTop_ = mb.sysTop;
         playheadBot_ = mb.sysBottom;
@@ -1250,14 +1405,20 @@ public:
     void SetLoopRange(double startSec, double endSec) noexcept {
         loopStartSec_ = startSec;
         loopEndSec_ = endSec;
+        SyncPdfPlayheadAndLoop();
     }
 
-    float DocWidth() const noexcept { return docW_; }
-    float DocHeight() const noexcept { return docH_; }
-    int CurrentMeasure() const noexcept { return curMeasure_; }
-    uint64_t LayoutVersion() const noexcept { return layoutVersion_; }
+    float DocWidth() const noexcept { return IsPdfActive() ? pdfRenderer_.DocWidth() : docW_; }
+    float DocHeight() const noexcept { return IsPdfActive() ? pdfRenderer_.DocHeight() : docH_; }
+    int CurrentMeasure() const noexcept { return IsPdfActive() ? pdfRenderer_.CurrentMeasure() : curMeasure_; }
+    uint64_t LayoutVersion() const noexcept {
+        return IsPdfActive() ? (0x8000000000000000ULL | pdfRenderer_.LayoutVersion()) : layoutVersion_;
+    }
 
     bool ComputeAutoScrollTarget(int measureIndex, float viewH, float baseScrollY, float& outTargetY) const noexcept {
+        if (IsPdfActive()) {
+            return pdfRenderer_.ComputeAutoScrollTarget(measureIndex, viewH, baseScrollY, outTargetY);
+        }
         outTargetY = baseScrollY;
         if (viewH <= 1.0f || docH_ <= viewH + 1.0f) return false;
         auto it = measureBoxes_.find(measureIndex);
@@ -1331,6 +1492,27 @@ public:
     HitInfo HitTest(float clientX, float clientY) const noexcept {
         HitInfo out;
         if (!doc_ || doc_->Empty()) return out;
+        if (IsPdfActive()) {
+            const PdfHitResult ph = pdfRenderer_.HitTest(clientX, clientY);
+            if (!ph.hit) return out;
+            const int mi = std::clamp(ph.measureIndex, 0, static_cast<int>(doc_->measures.size()) - 1);
+            const auto& m = doc_->measures[static_cast<size_t>(mi)];
+            out.hit = true;
+            out.measureIndex = mi;
+            out.sec = m.startSec + std::clamp(ph.relU, 0.0, 1.0) * (m.endSec - m.startSec);
+            for (const auto& t : doc_->tracks) {
+                if (!t.hiddenByUser) {
+                    out.trackPtr = t.trackPtr;
+                    out.firstItem = t.firstItem;
+                    break;
+                }
+            }
+            if (!out.trackPtr && !doc_->tracks.empty()) {
+                out.trackPtr = doc_->tracks.front().trackPtr;
+                out.firstItem = doc_->tracks.front().firstItem;
+            }
+            return out;
+        }
         const float docX = clientX - centerOffsetX_ + scrollX_;
         const float docY = clientY + scrollY_;
 
@@ -1367,11 +1549,55 @@ public:
         const Palette pal = GetPalette();
         const float sc = static_cast<float>(scale_);
         const float dpi = static_cast<float>(dpiScale_);
-        centerOffsetX_ = (viewW_ > docW_) ? std::floor((viewW_ - docW_) * 0.5f) : 0.0f;
+        const bool showBusyBar = (prefs_.renderEngine == ScoreRenderEngine::MuseScorePdf && MuseScoreBackend::IsRendering());
 
         rt_->BeginDraw();
         rt_->SetTransform(MakeIdentity());
         rt_->Clear(pal.deskBg);
+
+        // 若后台异步加载的 PDF 已就绪，先原位提交以消除额外一帧等待
+        CommitPendingPdfLoad();
+
+        // 出版级 MuseScore PDF 视图路径（像素级还原 + mpos/spos 精准播放头与交互）
+        if (IsPdfActive()) {
+            const bool dark = (prefs_.theme == VerticalScoreTheme::DarkStudio);
+            PdfRenderColors pc{};
+            pc.deskBg = pal.deskBg;
+            pc.paperBg = pal.paperBg;
+            pc.paperBorder = pal.paperBorder;
+            pc.shadowOuter = pal.shadowOuter;
+            pc.shadowInner = pal.shadowInner;
+            pc.activeMeasureWash = pal.activeMeasureWash;
+            pc.loopFill = pal.loopFill;
+            pc.playheadActive = pal.playheadActive;
+            pc.playheadIdle = pal.playheadIdle;
+            pc.accentProgress = dark ? Rgba(96, 178, 255, 225) : Rgba(36, 118, 228, 220);
+
+            pdfRenderer_.Render(rt_, brush_, pc, dark, showBusyBar);
+
+            rt_->SetTransform(MakeIdentity());
+            const ScrollbarMetrics sb = ComputeScrollbar();
+            if (sb.visible) {
+                const float radius = (sb.thumb.right - sb.thumb.left) * 0.5f;
+                if (scrollHovered_ || scrollDragging_) {
+                    brush_->SetColor(pal.scrollTrack);
+                    rt_->FillRoundedRectangle(D2D1::RoundedRect(sb.track, radius, radius), brush_);
+                }
+                brush_->SetColor((scrollHovered_ || scrollDragging_) ? pal.scrollThumbHover : pal.scrollThumb);
+                rt_->FillRoundedRectangle(D2D1::RoundedRect(sb.thumb, radius, radius), brush_);
+            }
+            if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
+                DiscardDeviceResources();
+            }
+            return true;
+        }
+
+        if (builtinLayoutDirty_ && doc_ && !doc_->Empty()) {
+            RebuildLayout();
+            builtinLayoutDirty_ = false;
+        }
+
+        centerOffsetX_ = (viewW_ > docW_) ? std::floor((viewW_ - docW_) * 0.5f) : 0.0f;
 
         if (!doc_ || doc_->Empty()) {
             DrawEmptyCanvas(pal);
@@ -1460,8 +1686,16 @@ public:
                 brush_);
         }
 
-        // 6. 视口右侧极简自绘滚动条（物理像素空间，零偏移、适配深浅主题）
+        // 6. 后台出版级重排时的顶部 2.5px 极简进度条 & 右侧自绘滚动条（物理像素空间）
         rt_->SetTransform(MakeIdentity());
+        if (showBusyBar) {
+            const ULONGLONG t = GetTickCount64();
+            const float barW = (std::max)(80.0f * dpi, viewW_ * 0.24f);
+            const float phase = static_cast<float>(t % 1200ULL) / 1200.0f;
+            const float x = -barW + phase * (viewW_ + barW);
+            brush_->SetColor(prefs_.theme == VerticalScoreTheme::DarkStudio ? Rgba(96, 178, 255, 225) : Rgba(36, 118, 228, 220));
+            rt_->FillRectangle(D2D1::RectF(x, 0.0f, x + barW, (std::max)(2.5f, 2.5f * dpi)), brush_);
+        }
         const ScrollbarMetrics sb = ComputeScrollbar();
         if (sb.visible) {
             const float radius = (sb.thumb.right - sb.thumb.left) * 0.5f;
@@ -1772,8 +2006,39 @@ private:
     }
 
     void DiscardDeviceResources() noexcept {
+        pdfRenderer_.DiscardD2DBitmaps();
         SafeRelease(brush_);
         SafeRelease(rt_);
+    }
+
+    void SyncPdfViewport(bool interactiveZoom) {
+        pdfRenderer_.UpdateViewport(
+            viewW_, viewH_, dpiScale_, prefs_.zoom,
+            prefs_.layout == VerticalScoreLayout::PagedDorico, interactiveZoom);
+        pdfRenderer_.SetScroll(scrollX_, scrollY_);
+    }
+
+    void SyncPdfPlayheadAndLoop() noexcept {
+        if (!pdfRenderer_.HasDocument() || !doc_ || doc_->measures.empty()) return;
+        if (playheadValid_ || playPosSec_ >= 0.0) {
+            const int mi = doc_->FindMeasureAtSec(playPosSec_);
+            const auto& m = doc_->measures[static_cast<size_t>(mi)];
+            const int tk = std::clamp(doc_->SecToTick(playPosSec_), m.startTick, m.endTick);
+            const double span = static_cast<double>((std::max)(1, m.endTick - m.startTick));
+            const double relU = std::clamp(static_cast<double>(tk - m.startTick) / span, 0.0, 1.0);
+            pdfRenderer_.UpdatePlayhead(mi, relU, isPlaying_);
+        }
+        if (loopEndSec_ > loopStartSec_ + 0.05) {
+            const int m1 = doc_->FindMeasureAtSec(loopStartSec_);
+            const int m2 = doc_->FindMeasureAtSec(loopEndSec_);
+            const auto& ma = doc_->measures[static_cast<size_t>(m1)];
+            const auto& mb = doc_->measures[static_cast<size_t>(m2)];
+            const double u1 = std::clamp((loopStartSec_ - ma.startSec) / (std::max)(1e-6, ma.endSec - ma.startSec), 0.0, 1.0);
+            const double u2 = std::clamp((loopEndSec_ - mb.startSec) / (std::max)(1e-6, mb.endSec - mb.startSec), 0.0, 1.0);
+            pdfRenderer_.SetLoopRange(true, m1, u1, m2, u2);
+        } else {
+            pdfRenderer_.SetLoopRange(false, 0, 0.0, 0, 0.0);
+        }
     }
 
     void ClearGlyphLayouts() noexcept {
@@ -3765,6 +4030,8 @@ private:
     float playheadBot_ = 0.0f;
     double loopStartSec_ = 0.0;
     double loopEndSec_ = 0.0;
+    bool builtinLayoutDirty_ = true;
+    PdfScoreRenderer pdfRenderer_;
 };
 
 // ============================================================================
@@ -3814,6 +4081,19 @@ struct VerticalHookState {
     ULONGLONG lastAutoScrollTickMs = 0;
     uint64_t lastAutoScrollLayoutVer = 0;
     bool lastTickPlaying = false;
+    bool lastPdfBusyBarDrawn = false;
+    ULONGLONG lastBusyBarPaintMs = 0;
+    bool liveDocIsFull = false;
+    std::atomic<bool> pdfPageInvalidatePosted{false};
+
+    ReaProject* pdfSyncedProject = nullptr;
+    std::string activePdfCacheKey;
+    std::wstring activePdfSourcePath;
+    std::string activePdfSourceMode; // "file" | "reaper_midi"
+    uint64_t activePdfReqId = 0;
+    bool pdfAutoTriggeredForProject = false;
+    bool hasPendingPdfResult = false;
+    MuseScoreRenderResult pendingPdfResult;
 
     uint64_t timerToken = 0;
     EventBus::Token modeEvtToken = 0;
@@ -4382,6 +4662,7 @@ MediaItem* ResolveTrackItemAtSec(MediaTrack* tr, MediaItem* fallbackItem, double
 
 void SavePrefsToStore(const VerticalScorePrefs& p) {
     StateStore::SetBool("score_vertical_hook_enabled", p.enabled, false);
+    StateStore::SetInt("score_vertical_engine", static_cast<int>(p.renderEngine), false);
     StateStore::SetInt("score_vertical_layout", static_cast<int>(p.layout), false);
     StateStore::SetInt("score_vertical_theme", static_cast<int>(p.theme), false);
     StateStore::SetBool("score_vertical_follow_tracklist", p.followEditorTrackList, false);
@@ -4396,6 +4677,9 @@ void SavePrefsToStore(const VerticalScorePrefs& p) {
 VerticalScorePrefs LoadPrefsFromStore() {
     VerticalScorePrefs p;
     p.enabled = StateStore::GetBool("score_vertical_hook_enabled", true);
+    p.renderEngine = (StateStore::GetInt("score_vertical_engine", 0, 1, 0) == 1)
+                         ? ScoreRenderEngine::BuiltinLive
+                         : ScoreRenderEngine::MuseScorePdf;
     p.layout = (StateStore::GetInt("score_vertical_layout", 0, 1, 0) == 1)
                    ? VerticalScoreLayout::ContinuousFlow
                    : VerticalScoreLayout::PagedDorico;
@@ -4410,6 +4694,168 @@ VerticalScorePrefs LoadPrefsFromStore() {
     p.showPedals = StateStore::GetBool("score_vertical_pedals", true);
     p.zoom = static_cast<double>(StateStore::GetInt("score_vertical_zoom_pct", 55, 185, 100)) / 100.0;
     return p;
+}
+
+void ClampScroll();
+
+void ApplyPdfResultToRenderer(MuseScoreRenderResult res, bool persistToProject) {
+    if (!res.ok || res.pdfPath.empty()) return;
+
+    g_vh.activePdfCacheKey = res.cacheKey;
+    g_vh.activePdfSourceMode = res.sourceMode;
+    if (res.sourceMode == "file" && !res.sourcePath.empty()) {
+        g_vh.activePdfSourcePath = res.sourcePath;
+    }
+
+    if (persistToProject) {
+        ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+        ReaperBridge::SetProjectExt("score_sync_source_mode", res.sourceMode, proj);
+        if (!res.pdfOnlyPreview) {
+            ReaperBridge::SetProjectExt("score_sync_pdf_cache_key", res.cacheKey, proj);
+        }
+        if (res.sourceMode == "file" && !res.sourcePath.empty()) {
+            ReaperBridge::SetProjectExt("score_sync_source_path", ReaperBridge::WideToUtf8(res.sourcePath), proj);
+        }
+    }
+
+    if (g_vh.renderer) {
+        g_vh.renderer->LoadPdfScoreAsync(res.pdfPath, std::move(res.posMap), [](bool ok) {
+            if (!ok || !g_vh.renderer) return;
+            const ProjectSnapshot ps = ProjectContext::Snapshot();
+            const bool transportActive = ps.isPlaying || ps.isPaused;
+            const double curSec = transportActive ? ps.playPosSec : ps.editCursorSec;
+            g_vh.renderer->UpdatePlayhead(curSec, transportActive);
+            ClampScroll();
+            if (g_vh.canvasHwnd && g_vh.canvasVisible) {
+                InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
+            }
+        });
+    } else {
+        g_vh.pendingPdfResult = std::move(res);
+        g_vh.hasPendingPdfResult = true;
+    }
+}
+
+void StartMuseScoreFileRender(const std::wstring& sourcePath, bool forceRerender) {
+    if (sourcePath.empty()) return;
+    if (!forceRerender) {
+        MuseScoreRenderResult cached;
+        if (MuseScoreBackend::TryLoadCachedFile(sourcePath, cached)) {
+            ApplyPdfResultToRenderer(std::move(cached), true);
+            return;
+        }
+    }
+    const bool hasCompanionPdf = !forceRerender && !MuseScoreBackend::FindMatchingCompanionPdf(sourcePath).empty();
+    if (!MuseScoreBackend::IsAvailable() && !hasCompanionPdf) return;
+
+    g_vh.activePdfSourcePath = sourcePath;
+    g_vh.activePdfSourceMode = "file";
+    g_vh.activePdfReqId = MuseScoreBackend::RequestRenderFile(
+        sourcePath, forceRerender, [](MuseScoreRenderResult res) {
+            if (res.requestId != g_vh.activePdfReqId) return;
+            if (res.ok) {
+                ApplyPdfResultToRenderer(std::move(res), true);
+            } else if (g_vh.canvasHwnd && g_vh.canvasVisible) {
+                InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
+            }
+        });
+    if (g_vh.canvasHwnd && g_vh.canvasVisible) {
+        InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
+    }
+}
+
+void StartMuseScoreMidiRender(bool forceRerender) {
+    if (!MuseScoreBackend::IsAvailable()) return;
+    VerticalScorePrefs prefs = NativeNotationVerticalHook::GetPrefs();
+    if (g_vh.liveDoc.Empty() || !g_vh.liveDocIsFull) {
+        const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
+        HWND refEd = (ms.editorHwnd && IsWindow(ms.editorHwnd))
+                         ? ms.editorHwnd
+                         : ((g_vh.hookedEditor && IsWindow(g_vh.hookedEditor)) ? g_vh.hookedEditor : nullptr);
+        std::vector<MediaItem_Take*> visTakes;
+        if (prefs.followEditorTrackList) visTakes = CollectEditorVisibleTakes(refEd);
+        g_vh.liveDoc = BuildLiveScoreFromReaper(prefs.followEditorTrackList, visTakes, g_vh.hiddenTrackGuids, false);
+        g_vh.liveDocIsFull = true;
+    }
+    if (g_vh.liveDoc.Empty()) return;
+
+    MusicXmlExportDoc xmlDoc = ConvertSnapshotToMusicXmlDoc(g_vh.liveDoc, prefs);
+    if (xmlDoc.Empty()) return;
+
+    g_vh.activePdfSourceMode = "reaper_midi";
+    g_vh.activePdfReqId = MuseScoreBackend::RequestRenderSnapshot(
+        std::move(xmlDoc), forceRerender, [](MuseScoreRenderResult res) {
+            if (res.requestId != g_vh.activePdfReqId) return;
+            if (res.ok) {
+                ApplyPdfResultToRenderer(std::move(res), true);
+            } else if (g_vh.canvasHwnd && g_vh.canvasVisible) {
+                InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
+            }
+        });
+    if (g_vh.canvasHwnd && g_vh.canvasVisible) {
+        InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
+    }
+}
+
+void SyncPdfSourceForCurrentProject(bool allowAutoExportMidi) {
+    VerticalScorePrefs prefs = NativeNotationVerticalHook::GetPrefs();
+    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+
+    if (proj != g_vh.pdfSyncedProject) {
+        g_vh.pdfSyncedProject = proj;
+        g_vh.pdfAutoTriggeredForProject = false;
+        g_vh.activePdfCacheKey.clear();
+        g_vh.activePdfSourcePath.clear();
+        g_vh.activePdfSourceMode.clear();
+        g_vh.hasPendingPdfResult = false;
+        MuseScoreBackend::CancelPending();
+        if (g_vh.renderer) g_vh.renderer->UnloadPdfScore();
+    }
+
+    if (prefs.renderEngine != ScoreRenderEngine::MuseScorePdf) return;
+    if (g_vh.renderer && !g_vh.renderer->IsPdfBackendAvailable()) return;
+    if (g_vh.renderer && g_vh.renderer->HasPdfScore()) return;
+    if (MuseScoreBackend::IsRendering()) return;
+
+    const std::string savedPathUtf8 = ReaperBridge::GetProjectExt("score_sync_source_path", proj);
+    const std::string savedMode = ReaperBridge::GetProjectExt("score_sync_source_mode", proj);
+    const std::string savedCacheKey = ReaperBridge::GetProjectExt("score_sync_pdf_cache_key", proj);
+    const std::wstring savedPathW = ReaperBridge::Utf8ToWide(savedPathUtf8);
+
+    if (!savedPathW.empty()) g_vh.activePdfSourcePath = savedPathW;
+    if (!savedMode.empty()) g_vh.activePdfSourceMode = savedMode;
+
+    // 1. 优先尝试直接命中已关联原谱的缓存（或源文件改动后自动后台刷新）
+    if ((savedMode.empty() || savedMode == "file") && !savedPathW.empty()) {
+        MuseScoreRenderResult cached;
+        if (MuseScoreBackend::TryLoadCachedFile(savedPathW, cached)) {
+            ApplyPdfResultToRenderer(std::move(cached), false);
+            return;
+        }
+        if (!g_vh.pdfAutoTriggeredForProject &&
+            (MuseScoreBackend::IsAvailable() || !MuseScoreBackend::FindMatchingCompanionPdf(savedPathW).empty())) {
+            g_vh.pdfAutoTriggeredForProject = true;
+            StartMuseScoreFileRender(savedPathW, false);
+            return;
+        }
+    }
+
+    // 2. 尝试命中上次 REAPER MIDI 反导出重排的缓存
+    if (!savedCacheKey.empty()) {
+        MuseScoreRenderResult cached;
+        if (MuseScoreBackend::TryLoadCachedByKey(savedCacheKey, savedPathW,
+                                                 savedMode.empty() ? "reaper_midi" : savedMode, cached)) {
+            ApplyPdfResultToRenderer(std::move(cached), false);
+            return;
+        }
+    }
+
+    // 3. 尚未关联原谱的既有/纯 MIDI 工程：首次打开自动从当前 REAPER 轨道反导出 MusicXML 交由 MuseScore 4 排版
+    if (allowAutoExportMidi && !g_vh.pdfAutoTriggeredForProject && !g_vh.liveDoc.Empty() &&
+        MuseScoreBackend::IsAvailable()) {
+        g_vh.pdfAutoTriggeredForProject = true;
+        StartMuseScoreMidiRender(false);
+    }
 }
 
 void ClampScroll() {
@@ -4454,10 +4900,24 @@ void RebuildLiveScoreIfNeeded(bool force) {
                             (hs.timelineVersion != g_vh.lastHarmonyTimelineVer) ||
                             (artVer != g_vh.lastArtVer);
 
-    // 轨道/Item 眼睛开关与模式切换即时生效，仅对高频工程状态变更做 120ms 防抖
-    if (!force && !g_vh.forceRebuild && !projectSwitched && !followChanged && !takesChanged) {
+    // 打开已缓存工程时先尝试零耗时命中 PDF 缓存，命中后直接走轻量时间轴快路径，免去一次全量 MIDI 扫描与内置排版
+    if (projectSwitched || (g_vh.renderer && !g_vh.renderer->HasPdfScore() &&
+                            prefs.renderEngine == ScoreRenderEngine::MuseScorePdf)) {
+        SyncPdfSourceForCurrentProject(false);
+    }
+
+    const bool pdfActiveNow = (prefs.renderEngine == ScoreRenderEngine::MuseScorePdf &&
+                               g_vh.renderer && g_vh.renderer->HasPdfScore());
+    const bool needFullNotes = !pdfActiveNow;
+    const bool missingFullNotes = needFullNotes && !g_vh.liveDocIsFull;
+
+    // 轨道/Item 眼睛开关与模式切换即时生效；PDF 模式下提高防抖间隔且播放中忽略无关工程脏标记
+    if (!force && !g_vh.forceRebuild && !projectSwitched && !followChanged && !takesChanged && !missingFullNotes) {
         if (!stateDirty) {
             g_vh.pendingRebuildSinceMs = 0;
+            return;
+        }
+        if (pdfActiveNow && ps.isPlaying) {
             return;
         }
         const ULONGLONG now = GetTickCount64();
@@ -4465,7 +4925,8 @@ void RebuildLiveScoreIfNeeded(bool force) {
             g_vh.pendingRebuildSinceMs = now;
             return;
         }
-        if (now - g_vh.pendingRebuildSinceMs < 120) {
+        const ULONGLONG debounceMs = pdfActiveNow ? 220ULL : 120ULL;
+        if (now - g_vh.pendingRebuildSinceMs < debounceMs) {
             return;
         }
     }
@@ -4479,10 +4940,13 @@ void RebuildLiveScoreIfNeeded(bool force) {
     g_vh.lastArtVer = artVer;
     g_vh.lastFollowTrackList = prefs.followEditorTrackList;
     g_vh.lastVisibleTakes = visTakes;
-    g_vh.liveDoc = BuildLiveScoreFromReaper(prefs.followEditorTrackList, visTakes, g_vh.hiddenTrackGuids);
+    const bool useTimelineOnly = pdfActiveNow;
+    g_vh.liveDoc = BuildLiveScoreFromReaper(prefs.followEditorTrackList, visTakes, g_vh.hiddenTrackGuids, useTimelineOnly);
+    g_vh.liveDocIsFull = !useTimelineOnly;
 
     if (g_vh.renderer) {
         g_vh.renderer->SetData(&g_vh.liveDoc, prefs);
+        SyncPdfSourceForCurrentProject(true);
         const bool transportActive = ps.isPlaying || ps.isPaused;
         const double curSec = transportActive ? ps.playPosSec : ps.editCursorSec;
         g_vh.renderer->UpdatePlayhead(curSec, transportActive);
@@ -4532,7 +4996,14 @@ void ApplyPrefsUpdate(const VerticalScorePrefs& nextPrefs, bool deferDiskSave) {
     }
 
     const bool enabledChanged = (prevPrefs.enabled != nextPrefs.enabled);
+    const bool engineChanged = (prevPrefs.renderEngine != nextPrefs.renderEngine);
     const bool sourceChanged = (prevPrefs.followEditorTrackList != nextPrefs.followEditorTrackList);
+    const bool zoomOnlyChanged = (std::abs(prevPrefs.zoom - nextPrefs.zoom) > 1e-4) &&
+                                 (prevPrefs.layout == nextPrefs.layout) &&
+                                 (prevPrefs.showChords == nextPrefs.showChords) &&
+                                 (prevPrefs.showLyrics == nextPrefs.showLyrics) &&
+                                 (prevPrefs.showDynamics == nextPrefs.showDynamics) &&
+                                 (prevPrefs.showPedals == nextPrefs.showPedals);
     const bool layoutChanged = (prevPrefs.layout != nextPrefs.layout) ||
                                (prevPrefs.showChords != nextPrefs.showChords) ||
                                (prevPrefs.showLyrics != nextPrefs.showLyrics) ||
@@ -4551,8 +5022,26 @@ void ApplyPrefsUpdate(const VerticalScorePrefs& nextPrefs, bool deferDiskSave) {
         return;
     }
 
+    if (deferDiskSave && zoomOnlyChanged && !sourceChanged && !engineChanged && g_vh.renderer->IsPdfActive()) {
+        // 出版级 PDF 模式下 Ctrl+滚轮缩放走交互快路径，滚轮停稳 120ms 后自动高清重绘
+        g_vh.renderer->UpdatePdfZoomInteractive(nextPrefs);
+        ClampScroll();
+        if (g_vh.canvasHwnd) InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
+        return;
+    }
+
     if (sourceChanged) {
         RebuildLiveScoreIfNeeded(true);
+    } else if (engineChanged) {
+        g_vh.renderer->UpdateVisualPrefs(nextPrefs);
+        if (nextPrefs.renderEngine == ScoreRenderEngine::MuseScorePdf) {
+            SyncPdfSourceForCurrentProject(true);
+            ApplyLayoutOnlyRefresh();
+        } else if (!g_vh.liveDocIsFull) {
+            RebuildLiveScoreIfNeeded(true);
+        } else {
+            ApplyLayoutOnlyRefresh();
+        }
     } else if (layoutChanged) {
         // 仅变更缩放/分页/标注开关时直接重排，不重扫工程 MIDI
         ApplyLayoutOnlyRefresh();
@@ -4579,6 +5068,16 @@ void ShowCanvasContextMenu(HWND hwnd, POINT screenPt) {
         std::lock_guard<std::mutex> lock(g_vh.mutex);
         p = g_vh.prefs;
     }
+
+    const bool msAvail = MuseScoreBackend::IsAvailable();
+    const bool pdfReady = g_vh.renderer && g_vh.renderer->HasPdfScore();
+    const UINT pubFlags = MF_STRING |
+                          (p.renderEngine == ScoreRenderEngine::MuseScorePdf ? MF_CHECKED : 0) |
+                          ((!msAvail && !pdfReady) ? MF_GRAYED : 0);
+    AppendMenuW(menu, pubFlags, 151, L"🏛️  出版级视图");
+    AppendMenuW(menu, MF_STRING | (p.renderEngine == ScoreRenderEngine::BuiltinLive ? MF_CHECKED : 0),
+                152, L"✏️  实时视图");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING | (p.layout == VerticalScoreLayout::PagedDorico ? MF_CHECKED : 0),
                 101, L"📄  分页总谱");
@@ -4619,6 +5118,10 @@ void ShowCanvasContextMenu(HWND hwnd, POINT screenPt) {
     AppendMenuW(menu, MF_STRING, 131, L"🔍  放大");
     AppendMenuW(menu, MF_STRING, 132, L"🔎  缩小");
     AppendMenuW(menu, MF_STRING, 133, L"🎯  重置缩放");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 153, L"📎  关联原谱...");
+    AppendMenuW(menu, MF_STRING | (!msAvail ? MF_GRAYED : 0), 154, L"🎹  从当前轨道重排");
+    AppendMenuW(menu, MF_STRING | (!msAvail ? MF_GRAYED : 0), 155, L"🔄  刷新出版级总谱");
     if (g_vh.onImportCb) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, 141, L"📂  导入乐谱...");
@@ -4646,6 +5149,11 @@ void ShowCanvasContextMenu(HWND hwnd, POINT screenPt) {
     else if (cmd == 131) { p.zoom = std::clamp(p.zoom + 0.12, 0.55, 1.85); changed = true; }
     else if (cmd == 132) { p.zoom = std::clamp(p.zoom - 0.12, 0.55, 1.85); changed = true; }
     else if (cmd == 133) { p.zoom = 1.0; changed = true; }
+    else if (cmd == 151) { p.renderEngine = ScoreRenderEngine::MuseScorePdf; changed = true; }
+    else if (cmd == 152) { p.renderEngine = ScoreRenderEngine::BuiltinLive; changed = true; }
+    else if (cmd == 153) { NativeNotationVerticalHook::PickAndLinkSourceScoreFile(); return; }
+    else if (cmd == 154) { NativeNotationVerticalHook::RerenderFromReaperMidi(true); return; }
+    else if (cmd == 155) { NativeNotationVerticalHook::RefreshPublicationScore(true); return; }
     else if (cmd == 141 && g_vh.onImportCb) { g_vh.onImportCb(); return; }
     else if (cmd == 500) {
         p.followEditorTrackList = true;
@@ -5211,8 +5719,36 @@ bool EnsureCanvasAttached(HWND editorHwnd, HWND midiViewHwnd) {
     g_vh.hookedEditor = editorHwnd;
     g_vh.hookedMidiView = midiViewHwnd;
     g_vh.canvasHwnd = cv;
+    renderer->SetPdfPageReadyCallback([]() {
+        if (!g_vh.pdfPageInvalidatePosted.exchange(true, std::memory_order_acq_rel)) {
+            ReaperBridge::PostUiTask([]() {
+                g_vh.pdfPageInvalidatePosted.store(false, std::memory_order_release);
+                if (g_vh.renderer) {
+                    g_vh.renderer->CommitPendingPdfLoad();
+                }
+                if (g_vh.canvasHwnd && g_vh.canvasVisible && IsWindow(g_vh.canvasHwnd)) {
+                    InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
+                }
+            });
+        }
+    });
     g_vh.renderer = std::move(renderer);
     g_vh.renderer->Resize(w, h);
+    if (g_vh.hasPendingPdfResult) {
+        MuseScoreRenderResult pending = std::move(g_vh.pendingPdfResult);
+        g_vh.hasPendingPdfResult = false;
+        g_vh.renderer->LoadPdfScoreAsync(pending.pdfPath, std::move(pending.posMap), [](bool ok) {
+            if (!ok || !g_vh.renderer) return;
+            const ProjectSnapshot ps = ProjectContext::Snapshot();
+            const bool transportActive = ps.isPlaying || ps.isPaused;
+            const double curSec = transportActive ? ps.playPosSec : ps.editCursorSec;
+            g_vh.renderer->UpdatePlayhead(curSec, transportActive);
+            ClampScroll();
+            if (g_vh.canvasHwnd && g_vh.canvasVisible) {
+                InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
+            }
+        });
+    }
     g_vh.lastDrawnSec = -1.0;
     g_vh.forceRebuild = true;
     return true;
@@ -5346,7 +5882,24 @@ void SyncVerticalScoreOverlayTick() {
             g_vh.lastAutoScrollTickMs = 0;
         }
 
-        if (needPlayheadRedraw || scrolled) {
+        const bool busyRendering = (p.renderEngine == ScoreRenderEngine::MuseScorePdf && MuseScoreBackend::IsRendering());
+        bool needCrispZoom = false;
+        if (g_vh.renderer->NeedsDeferredPdfCrispRedraw()) {
+            g_vh.renderer->MarkPdfZoomSettled();
+            needCrispZoom = true;
+        }
+        bool needBusyAnim = false;
+        if (busyRendering) {
+            if (nowMs - g_vh.lastBusyBarPaintMs >= 48) {
+                g_vh.lastBusyBarPaintMs = nowMs;
+                needBusyAnim = true;
+            }
+        } else if (g_vh.lastPdfBusyBarDrawn) {
+            needBusyAnim = true;
+        }
+        g_vh.lastPdfBusyBarDrawn = busyRendering;
+
+        if (needPlayheadRedraw || scrolled || needCrispZoom || needBusyAnim) {
             InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
         }
     }
@@ -5394,6 +5947,7 @@ void NativeNotationVerticalHook::Initialize() {
 }
 
 void NativeNotationVerticalHook::Shutdown(bool isProcessTerminating) {
+    MuseScoreBackend::Shutdown();
     if (g_vh.cbtHook) {
         UnhookWindowsHookEx(g_vh.cbtHook);
         g_vh.cbtHook = nullptr;
@@ -5491,6 +6045,114 @@ void NativeNotationVerticalHook::SyncNow() {
 
 void NativeNotationVerticalHook::SetImportCallback(std::function<void()> cb) {
     g_vh.onImportCb = std::move(cb);
+}
+
+void NativeNotationVerticalHook::NotifyScoreImported(const std::wstring& sourcePath) {
+    if (sourcePath.empty()) return;
+    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    g_vh.pdfSyncedProject = proj;
+    g_vh.pdfAutoTriggeredForProject = true;
+    g_vh.activePdfSourcePath = sourcePath;
+    g_vh.activePdfSourceMode = "file";
+    ReaperBridge::SetProjectExt("score_sync_source_path", ReaperBridge::WideToUtf8(sourcePath), proj);
+    ReaperBridge::SetProjectExt("score_sync_source_mode", "file", proj);
+
+    const VerticalScorePrefs p = GetPrefs();
+    if (p.renderEngine == ScoreRenderEngine::MuseScorePdf) {
+        StartMuseScoreFileRender(sourcePath, false);
+    }
+}
+
+void NativeNotationVerticalHook::LinkSourceScoreFile(const std::wstring& sourcePath) {
+    if (sourcePath.empty()) return;
+    VerticalScorePrefs p = GetPrefs();
+    if (p.renderEngine != ScoreRenderEngine::MuseScorePdf) {
+        p.renderEngine = ScoreRenderEngine::MuseScorePdf;
+        ApplyPrefsUpdate(p, false);
+    }
+    NotifyScoreImported(sourcePath);
+}
+
+void NativeNotationVerticalHook::PickAndLinkSourceScoreFile() {
+    std::wstring initDir;
+    if (!g_vh.activePdfSourcePath.empty()) {
+        const size_t slash = g_vh.activePdfSourcePath.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) initDir = g_vh.activePdfSourcePath.substr(0, slash);
+    }
+    if (initDir.empty()) {
+        initDir = ReaperBridge::Utf8ToWide(StateStore::GetString("score_last_dir"));
+    }
+
+    wchar_t buf[MAX_PATH * 4] = {};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = (g_vh.hookedEditor && IsWindow(g_vh.hookedEditor)) ? g_vh.hookedEditor : ReaperBridge::MainHwnd();
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(buf));
+    if (!initDir.empty()) ofn.lpstrInitialDir = initDir.c_str();
+    ofn.lpstrFilter =
+        L"乐谱与 PDF (*.mscz; *.mscx; *.musicxml; *.xml; *.mxl; *.pdf)\0*.mscz;*.mscx;*.musicxml;*.xml;*.mxl;*.pdf\0"
+        L"MuseScore (*.mscz; *.mscx)\0*.mscz;*.mscx\0"
+        L"MusicXML (*.musicxml; *.xml; *.mxl)\0*.musicxml;*.xml;*.mxl\0"
+        L"PDF 乐谱 (*.pdf)\0*.pdf\0"
+        L"所有文件 (*.*)\0*.*\0";
+    ofn.nFilterIndex = 1;
+    ofn.lpstrTitle = L"关联原谱";
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    const std::wstring chosen(buf);
+    const size_t slash = chosen.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        StateStore::SetString("score_last_dir", ReaperBridge::WideToUtf8(chosen.substr(0, slash)), true);
+    }
+    LinkSourceScoreFile(chosen);
+}
+
+void NativeNotationVerticalHook::RerenderFromReaperMidi(bool forceRerender) {
+    if (!MuseScoreBackend::IsAvailable()) return;
+    VerticalScorePrefs p = GetPrefs();
+    if (p.renderEngine != ScoreRenderEngine::MuseScorePdf) {
+        p.renderEngine = ScoreRenderEngine::MuseScorePdf;
+        ApplyPrefsUpdate(p, false);
+    }
+    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    g_vh.pdfSyncedProject = proj;
+    g_vh.pdfAutoTriggeredForProject = true;
+    // 先刷新实时工程快照，再将其反导出为 MusicXML 交由 MuseScore 4 重排
+    const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
+    HWND refEd = (ms.editorHwnd && IsWindow(ms.editorHwnd))
+                     ? ms.editorHwnd
+                     : ((g_vh.hookedEditor && IsWindow(g_vh.hookedEditor)) ? g_vh.hookedEditor : nullptr);
+    std::vector<MediaItem_Take*> visTakes;
+    if (p.followEditorTrackList) visTakes = CollectEditorVisibleTakes(refEd);
+    g_vh.liveDoc = BuildLiveScoreFromReaper(p.followEditorTrackList, visTakes, g_vh.hiddenTrackGuids, false);
+    g_vh.liveDocIsFull = true;
+    if (g_vh.renderer) {
+        g_vh.renderer->SetData(&g_vh.liveDoc, p);
+    }
+    StartMuseScoreMidiRender(forceRerender);
+}
+
+void NativeNotationVerticalHook::RefreshPublicationScore(bool forceRerender) {
+    if (!MuseScoreBackend::IsAvailable()) return;
+    VerticalScorePrefs p = GetPrefs();
+    if (p.renderEngine != ScoreRenderEngine::MuseScorePdf) {
+        p.renderEngine = ScoreRenderEngine::MuseScorePdf;
+        ApplyPrefsUpdate(p, false);
+    }
+    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    const std::string mode = !g_vh.activePdfSourceMode.empty()
+                                 ? g_vh.activePdfSourceMode
+                                 : ReaperBridge::GetProjectExt("score_sync_source_mode", proj);
+    const std::wstring srcW = !g_vh.activePdfSourcePath.empty()
+                                  ? g_vh.activePdfSourcePath
+                                  : ReaperBridge::Utf8ToWide(ReaperBridge::GetProjectExt("score_sync_source_path", proj));
+    if (mode == "file" && !srcW.empty()) {
+        StartMuseScoreFileRender(srcW, forceRerender);
+    } else {
+        RerenderFromReaperMidi(forceRerender);
+    }
 }
 
 void NativeNotationVerticalHook::AllowNextNotationOpen(uint64_t durationMs) noexcept {
