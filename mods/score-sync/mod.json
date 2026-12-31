@@ -1,15 +1,13 @@
 {
   "id": "score-sync",
   "displayName": "多轨垂直乐谱",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "priority": 34,
   "enabled": true,
-  "description": "就地 Hook 原生乐谱视图为出版级垂直多轨总谱（MuseScore 4 后端 + 实时引擎双模），支持 MuseScore / MusicXML 导入与 REAPER MIDI 反导出重排。",
+  "description": "就地 Hook 原生乐谱视图为 MuseScore 4 出版级风格实时垂直多轨总谱（Direct2D + Leland SMuFL 零等待渲染），支持直读 MuseScore / MusicXML 与 REAPER MIDI 实时联动。",
   "native": {
     "sources": [
       "native/score_parsers.cpp",
-      "native/musescore_backend.cpp",
-      "native/pdf_score_renderer.cpp",
       "native/vertical_score_view.cpp",
       "native/score_sync_mod.cpp"
     ]

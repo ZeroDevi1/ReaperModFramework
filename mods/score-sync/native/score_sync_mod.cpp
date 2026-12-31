@@ -1,6 +1,5 @@
 #include "rmf/mod_api.h"
 #include "rmf/music_theory.h"
-#include "musescore_backend.h"
 #include "score_model.h"
 #include "score_parsers.h"
 #include "vertical_score_view.h"
@@ -943,8 +942,6 @@ void LoadAndShowScoreDialog(const std::wstring& path) {
     if (slash != std::wstring::npos) {
         StateStore::SetString("score_last_dir", ReaperBridge::WideToUtf8(path.substr(0, slash)), true);
     }
-    // 趁用户浏览导入确认弹窗时静默预热 MuseScore 4 出版级缓存，点击「导入」即可复用在途结果
-    MuseScoreBackend::PrewarmFile(path);
     g_dlg.parsedDoc = std::move(parsed);
 
     if (!g_dlg.hwnd || !IsWindow(g_dlg.hwnd)) {
@@ -1049,16 +1046,9 @@ public:
         regBoth(
             "RMF_SCORE_LINK_SOURCE",
             "RMF_SCORE_MIDI_LINK_SOURCE",
-            "RMF：关联原谱（出版级视图）",
+            "RMF：关联 MuseScore / MusicXML 原谱",
             []() { NativeNotationVerticalHook::PickAndLinkSourceScoreFile(); },
             "📎  关联原谱...");
-
-        regBoth(
-            "RMF_SCORE_RERENDER_MIDI",
-            "RMF_SCORE_MIDI_RERENDER_MIDI",
-            "RMF：从当前轨道重排出版级总谱",
-            []() { NativeNotationVerticalHook::RerenderFromReaperMidi(true); },
-            "🎹  从当前轨道重排");
 
         regBoth(
             "RMF_SCORE_OPEN_NATIVE_NOTATION",

@@ -38,6 +38,8 @@ struct MeasureTimeline {
     bool startRepeat = false;
     bool endRepeat = false;
     bool endDoubleBarline = false;
+    bool lineBreakAfter = false;
+    bool pageBreakAfter = false;
     std::vector<int> voltaNumbers;
 };
 
@@ -77,6 +79,8 @@ struct NoteEvent {
     double onsetSec = 0.0;
     double durationSec = 0.0;
     int midi = 60;
+    int8_t spelledStep = -1;  // 0=C..6=B, -1=未指定（保留原谱精准升降号拼写）
+    int8_t spelledAlter = 0;  // -2..+2
     Hand hand = Hand::RH;
     int staffNumber = 1;
     int voiceIndex = 1;

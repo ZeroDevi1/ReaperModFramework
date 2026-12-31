@@ -1,8 +1,7 @@
 #include "rmf/context_services.h"
 #include "vertical_score_view.h"
 
-#include "musescore_backend.h"
-#include "pdf_score_renderer.h"
+#include "score_parsers.h"
 #include "rmf/music_theory.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -19,13 +18,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -99,15 +102,16 @@ D2D1_MATRIX_3X2_F MulMatrix(const D2D1_MATRIX_3X2_F& a, const D2D1_MATRIX_3X2_F&
 constexpr int kTPQ = 960;
 constexpr double kLineGap = 8.4;              // 五线谱线距
 constexpr double kStaffH = kLineGap * 4.0;    // 33.6 logical px
-constexpr double kGrandInnerGap = 44.0;       // 钢琴大谱表高低音谱表间距
-constexpr double kTrackStaffGap = 50.0;       // 不同乐器谱表间距
-constexpr double kSystemGap = 54.0;           // 上下两行总谱间距
+constexpr double kGrandInnerGap = 42.0;       // 钢琴大谱表高低音谱表间距
+constexpr double kTrackStaffGap = 42.0;       // 不同乐器谱表间距
+constexpr double kSystemGap = 30.0;           // 上下两行总谱间距
 constexpr double kPageDeskPad = 24.0;         // 纸张外围桌面留白
 constexpr double kPageGapY = 26.0;            // 分页模式上下页距
-constexpr double kPageMarginLeft = 116.0;     // 左侧留给乐器名称、总谱方括号与钢琴大括号
-constexpr double kPageMarginRight = 36.0;
-constexpr double kPageMarginTop = 44.0;
-constexpr double kPageMarginBottom = 42.0;
+constexpr double kPageMarginLeftFirst = 88.0; // 首行左侧留给乐器名称与钢琴大括号
+constexpr double kPageMarginLeft = 46.0;      // 第 2 行起与右侧对称的 A4 出版页边距
+constexpr double kPageMarginRight = 46.0;
+constexpr double kPageMarginTop = 36.0;
+constexpr double kPageMarginBottom = 36.0;
 
 constexpr int kStepSemitone[7] = {0, 2, 4, 5, 7, 9, 11};
 constexpr int kSharpStepOrder[7] = {3, 0, 4, 1, 5, 2, 6}; // F C G D A E B
@@ -149,6 +153,120 @@ std::pair<int, int> SpellMidi(int midi, int keyFifths) noexcept {
         if (((kStepSemitone[step] + 1) % 12) == pc) return {oct * 7 + step, +1};
     }
     return {oct * 7, 0};
+}
+
+struct ChordSpellHint {
+    bool valid = false;
+    bool preferFlats = false;
+};
+
+ChordSpellHint BuildChordSpellHint(const std::string& symbol, int keyFifths) {
+    ChordSpellHint hint;
+    if (symbol.empty()) {
+        hint.preferFlats = (keyFifths < 0);
+        return hint;
+    }
+    theory::ParsedChord pc;
+    if (!theory::ParseChordSymbol(symbol, pc)) {
+        hint.preferFlats = (keyFifths < 0);
+        return hint;
+    }
+    hint.valid = true;
+    const bool hasFlatChar = (symbol.find('b') != std::string::npos || symbol.find("♭") != std::string::npos);
+    const bool hasSharpChar = (symbol.find('#') != std::string::npos || symbol.find("♯") != std::string::npos);
+    if (hasFlatChar && !hasSharpChar) {
+        hint.preferFlats = true;
+    } else if (hasSharpChar && !hasFlatChar) {
+        hint.preferFlats = false;
+    } else if (pc.isMinor) {
+        static constexpr bool kMinorPrefFlats[12] = {
+            true, false, true, true, false, true, false, true, true, false, true, false
+        };
+        hint.preferFlats = kMinorPrefFlats[((pc.root % 12) + 12) % 12];
+    } else if (pc.quality == "dim") {
+        hint.preferFlats = true;
+    } else {
+        static constexpr bool kMajPrefFlats[12] = {
+            false, true, false, true, false, true, false, false, true, false, true, false
+        };
+        hint.preferFlats = kMajPrefFlats[((pc.root % 12) + 12) % 12] ||
+                           (keyFifths < 0 && pc.root != 4 && pc.root != 9 && pc.root != 11);
+    }
+    return hint;
+}
+
+std::pair<int, int> SpellMidiContextual(int midi,
+                                        int8_t spelledStep,
+                                        int8_t spelledAlter,
+                                        int keyFifths,
+                                        const ChordSpellHint& hint) noexcept {
+    midi = std::clamp(midi, 0, 127);
+    if (spelledStep >= 0 && spelledStep < 7) {
+        const int rawSemis = kStepSemitone[spelledStep] + static_cast<int>(spelledAlter);
+        const int oct = static_cast<int>(std::llround(static_cast<double>(midi - rawSemis) / 12.0)) - 1;
+        return {oct * 7 + static_cast<int>(spelledStep), static_cast<int>(spelledAlter)};
+    }
+    const int pc = ((midi % 12) + 12) % 12;
+    const int oct = (midi / 12) - 1;
+    for (int step = 0; step < 7; ++step) {
+        const int defAlt = KeyDefaultAlter(step, keyFifths);
+        if (((kStepSemitone[step] + defAlt + 12) % 12) == pc) {
+            int ao = oct;
+            if (step == 0 && defAlt == -1 && pc == 11) ao = oct + 1;
+            if (step == 6 && defAlt == +1 && pc == 0) ao = oct - 1;
+            return {ao * 7 + step, defAlt};
+        }
+    }
+    for (int step = 0; step < 7; ++step) {
+        if (kStepSemitone[step] == pc) return {oct * 7 + step, 0};
+    }
+    const bool useFlat = hint.valid ? hint.preferFlats : (keyFifths < 0);
+    if (useFlat) {
+        for (int step = 0; step < 7; ++step) {
+            if (((kStepSemitone[step] - 1 + 12) % 12) == pc) return {oct * 7 + step, -1};
+        }
+    }
+    for (int step = 0; step < 7; ++step) {
+        if (((kStepSemitone[step] + 1) % 12) == pc) return {oct * 7 + step, +1};
+    }
+    return {oct * 7, 0};
+}
+
+std::wstring EncodeSmuflTimeSig(int val) {
+    const std::wstring s = std::to_wstring((std::max)(0, val));
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t ch : s) {
+        if (ch >= L'0' && ch <= L'9') {
+            out.push_back(static_cast<wchar_t>(0xE080 + (ch - L'0')));
+        }
+    }
+    return out;
+}
+
+std::wstring MapDynamicToSmufl(const std::string& raw) {
+    std::string d;
+    for (char c : raw) {
+        if (std::isalpha(static_cast<unsigned char>(c))) {
+            d.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+    }
+    if (d == "ppp") return L"\xE529";
+    if (d == "pp")  return L"\xE52A";
+    if (d == "p")   return L"\xE520";
+    if (d == "mp")  return L"\xE52B";
+    if (d == "mf")  return L"\xE52C";
+    if (d == "f")   return L"\xE522";
+    if (d == "ff")  return L"\xE52F";
+    if (d == "fff") return L"\xE530";
+    if (d == "fp")  return L"\xE52E";
+    if (d == "sf")  return L"\xE536";
+    if (d == "sfp") return L"\xE537";
+    if (d == "sfz") return L"\xE539";
+    if (d == "rfz") return L"\xE53D";
+    if (d == "rf")  return L"\xE53C";
+    if (d == "fz")  return L"\xE535";
+    return {};
 }
 
 // 谱表线位置映射：底线 stepIndex = 0，顶线 stepIndex = 8
@@ -350,7 +468,7 @@ void FillGapWithRests(int gapStartRel, int gapEndRel, int measureTicks, int num,
 
 double ComputeOpticalSegWidth(int dtTicks) noexcept {
     const double q = static_cast<double>((std::max)(kTPQ / 16, dtTicks)) / static_cast<double>(kTPQ);
-    return 10.5 + 17.5 * std::pow(q, 0.56);
+    return 16.0 + 24.5 * std::pow(q, 0.58);
 }
 
 double EstimateLyricWidth(const std::wstring& wLyr) noexcept {
@@ -370,12 +488,18 @@ struct LiveStaffNote {
     double onsetSec = 0.0;
     double endSec = 0.25;
     int midi = 60;
-    int staff = 0; // 0 = 主谱/右手, 1 = 大谱表左手
+    int8_t spelledStep = -1; // 0=C..6=B, -1=按和声语境自动拼写
+    int8_t spelledAlter = 0;
+    int staff = 0;           // 0 = 主谱/右手, 1 = 大谱表左手
+    int voiceSlot = 0;       // 0 = Voice 1 (双声部符干朝上), 1 = Voice 2 (双声部符干朝下)
     int measureIndex = 0;
     int velocity = 84;
     std::string lyric;
     std::string finger;
     bool isGrace = false;
+    bool explicitTieStart = false;
+    bool explicitTieStop = false;
+    bool hasExplicitTies = false;
 };
 
 struct LiveTrackPart {
@@ -384,7 +508,7 @@ struct LiveTrackPart {
     MediaItem* firstItem = nullptr;
     std::vector<MediaItem*> items;
     std::string name;
-    std::string clef = "G"; // "G", "F", "C3", "C4", "PERC"
+    std::string clef = "G"; // "G", "G8vb", "G8va", "F", "F8vb", "C3", "C4", "PERC"
     bool isGrandStaff = false;
     bool hiddenByUser = false;
     uint32_t accentRgb = 0x355C8C;
@@ -405,10 +529,21 @@ struct LiveMeasure {
     int num = 4;
     int den = 4;
     double bpm = 120.0;
+    bool startRepeat = false;
+    bool endRepeat = false;
+    bool endDoubleBarline = false;
+    bool lineBreakAfter = false;
+    bool pageBreakAfter = false;
+    std::vector<int> voltaNumbers;
 };
 
 struct LiveScoreSnapshot {
     std::string title;
+    std::string subtitle;
+    std::string credits;
+    std::string tempoExpression;
+    bool fromSourceFile = false;
+    std::wstring sourceFilePath;
     int keyFifths = 0;
     double initialBpm = 120.0;
     std::vector<LiveMeasure> measures;
@@ -492,7 +627,47 @@ bool IsChordOrLyricHelperTrack(MediaTrack* tr, const std::string& name) {
     return false;
 }
 
+bool NameSuggestsRightHand(const std::string& name) {
+    std::string lo = name;
+    std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name.find("右手") != std::string::npos ||
+           lo.find("right hand") != std::string::npos ||
+           lo.find("(rh)") != std::string::npos ||
+           lo.find(" rh") != std::string::npos ||
+           lo.find("_rh") != std::string::npos ||
+           lo.find("-rh") != std::string::npos ||
+           lo.find("r.h") != std::string::npos ||
+           (lo.size() >= 2 && lo.compare(lo.size() - 2, 2, "rh") == 0);
+}
+
+bool NameSuggestsLeftHand(const std::string& name) {
+    std::string lo = name;
+    std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name.find("左手") != std::string::npos ||
+           lo.find("left hand") != std::string::npos ||
+           lo.find("(lh)") != std::string::npos ||
+           lo.find(" lh") != std::string::npos ||
+           lo.find("_lh") != std::string::npos ||
+           lo.find("-lh") != std::string::npos ||
+           lo.find("l.h") != std::string::npos ||
+           (lo.size() >= 2 && lo.compare(lo.size() - 2, 2, "lh") == 0);
+}
+
+bool NameSuggestsBass(const std::string& name) {
+    std::string lo = name;
+    std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name.find("贝斯") != std::string::npos ||
+           name.find("低音") != std::string::npos ||
+           name.find("大提琴") != std::string::npos ||
+           lo.find("bass") != std::string::npos ||
+           lo.find("cello") != std::string::npos ||
+           lo.find("tuba") != std::string::npos ||
+           lo.find("trombone") != std::string::npos ||
+           lo.find("contrabass") != std::string::npos;
+}
+
 bool NameSuggestsPiano(const std::string& name) {
+    if (NameSuggestsRightHand(name) || NameSuggestsLeftHand(name)) return false;
     std::string lo = name;
     std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return name.find("钢琴") != std::string::npos ||
@@ -627,6 +802,13 @@ void ParseTakeNotationEvents(MediaItem_Take* take,
                 }
                 if (auto fp = msg.find("text "); fp != std::string::npos) {
                     std::string f = msg.substr(fp + 5);
+                    while (!f.empty() && std::isspace(static_cast<unsigned char>(f.front()))) f.erase(f.begin());
+                    if (!f.empty() && f.front() == '"') {
+                        const size_t qEnd = f.find('"', 1);
+                        f = (qEnd != std::string::npos) ? f.substr(1, qEnd - 1) : f.substr(1);
+                    } else if (auto sp = f.find_first_of(" \t\r\n"); sp != std::string::npos) {
+                        f.resize(sp);
+                    }
                     if (f.size() == 1 && f[0] >= '1' && f[0] <= '5') {
                         outNoteFingerMap[key] = f;
                     }
@@ -725,7 +907,7 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(bool followTrackList,
             GetSetMediaTrackInfo_String(tr, "P_NAME", nbuf, false);
         }
         std::string trName = nbuf[0] ? std::string(nbuf) : ("Track " + std::to_string(ti + 1));
-        if (IsChordOrLyricHelperTrack(tr, trName) || !IsScoreImportedTrack(tr)) continue;
+        if (IsChordOrLyricHelperTrack(tr, trName)) continue;
 
         RawTrackRef ref;
         ref.tr = tr;
@@ -743,6 +925,7 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(bool followTrackList,
 
         auto acceptTake = [&](MediaItem* item, MediaItem_Take* take, double pos) {
             if (!item || !take || !MIDI_CountEvts) return;
+            if (TakeIsMIDI && !TakeIsMIDI(take)) return;
             int nc = 0, cc = 0, tc = 0;
             MIDI_CountEvts(take, &nc, &cc, &tc);
             if (nc <= 0) return;
@@ -862,7 +1045,9 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(bool followTrackList,
         }
     }
 
-    // 出版级 PDF 视图激活时仅需小节时间轴与轨道句柄（供播放头映射与双击跳转），跳过全部音符/CC/记号遍历
+    auto secToTick = [&](double s) -> int { return doc.SecToTick(s); };
+
+    // 直读 .mscz / MusicXML 原谱时仅需小节时间轴、轨道句柄与表达映射演奏法，跳过全量 MIDI 扫描
     if (timelineOnly) {
         doc.tracks.reserve(rawTracks.size());
         for (const auto& rt : rawTracks) {
@@ -873,14 +1058,23 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(bool followTrackList,
             part.items.reserve(rt.itemTakes.size());
             for (const auto& entry : rt.itemTakes) part.items.push_back(entry.item);
             part.name = rt.name;
+            part.isGrandStaff = NameSuggestsPiano(rt.name);
             part.accentRgb = rt.rgb;
             part.hiddenByUser = (!followTrackList && hiddenGuids.count(rt.guid) > 0);
+            const auto sharedArts = ArticulationContext::TrackArticulations(part.guid);
+            if (!sharedArts.empty()) {
+                std::string prevLbl;
+                for (const auto& a : sharedArts) {
+                    const std::string& lbl = a.shortName.empty() ? a.name : a.shortName;
+                    if (lbl.empty() || lbl == prevLbl) continue;
+                    prevLbl = lbl;
+                    part.articulations.emplace_back(secToTick(a.startSec), lbl);
+                }
+            }
             doc.tracks.push_back(std::move(part));
         }
         return doc;
     }
-
-    auto secToTick = [&](double s) -> int { return doc.SecToTick(s); };
 
     // 3. 确定调号（优先 KSIG，其次共享 HarmonyContext）
     bool hasKeyFromKsig = false;
@@ -1026,22 +1220,42 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(bool followTrackList,
 
         if (part.notes.empty()) continue;
 
-        // 自动判定谱号与钢琴大谱表分谱
+        // 自动判定谱号与钢琴大谱表分谱（支持单手钢琴轨防空谱表及普通多轨智能谱号）
+        bool hasExplicitStaff0 = false;
+        bool hasExplicitStaff1 = false;
+        for (const auto& ln : part.notes) {
+            if (ln.staff == 0) hasExplicitStaff0 = true;
+            else if (ln.staff == 1) hasExplicitStaff1 = true;
+        }
+        const bool isRhNamed = NameSuggestsRightHand(part.name);
+        const bool isLhNamed = NameSuggestsLeftHand(part.name);
+        if (isRhNamed && !hasExplicitStaff1) {
+            part.isGrandStaff = false;
+            if (part.clef != "PERC") part.clef = "G";
+        } else if (isLhNamed && !hasExplicitStaff0) {
+            part.isGrandStaff = false;
+            if (part.clef != "PERC") part.clef = "F";
+        }
+
         const double avgPitch = static_cast<double>(pitchSum) / static_cast<double>(part.notes.size());
         if (!part.isGrandStaff && part.clef != "PERC") {
             if (NameSuggestsPiano(part.name) && minPitch < 55 && maxPitch > 64) {
                 part.isGrandStaff = true;
                 part.clef = "G";
+            } else if (part.clef == "G" && NameSuggestsBass(part.name)) {
+                part.clef = "F";
             } else if (part.clef == "G" && NameSuggestsMelodyOrVocal(part.name) && avgPitch < 60.0 && maxPitch < 76) {
                 // 男声/吉他等低八度旋律轨使用 G8vb 高音谱号，避免音符落到下加 3-4 线
                 part.clef = "G8vb";
-            } else if (part.clef == "G" && avgPitch < 54.0 && maxPitch < 68) {
+            } else if (part.clef == "G" && !isRhNamed && avgPitch < 54.0 && maxPitch < 68) {
                 part.clef = "F";
             }
         }
         for (auto& ln : part.notes) {
-            if (ln.staff < 0) {
-                ln.staff = (part.isGrandStaff && ln.midi < 60) ? 1 : 0;
+            if (!part.isGrandStaff) {
+                ln.staff = 0;
+            } else if (ln.staff < 0) {
+                ln.staff = (ln.midi < 60) ? 1 : 0;
             }
         }
         std::sort(part.notes.begin(), part.notes.end(), [](const LiveStaffNote& a, const LiveStaffNote& b) {
@@ -1105,65 +1319,416 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(bool followTrackList,
         doc.chords = std::move(dedup);
     }
 
-    // 5. 读取共享 ProjectContext 缓存的段落标记（避免重复枚举）
+    // 5. 读取共享 ProjectContext 缓存的段落标记与工程 Regions（去重并在段落/Region 边界自动补双小节线）
     for (const auto& mk : ProjectContext::Markers()) {
         if (!mk.name.empty()) {
-            doc.markers.push_back(ScoreMarker{doc.FindMeasureAtSec(mk.startSec), secToTick(mk.startSec), mk.startSec, mk.name});
+            const int mi = doc.FindMeasureAtSec(mk.startSec);
+            const int tk = secToTick(mk.startSec);
+            bool dup = false;
+            for (const auto& ex : doc.markers) {
+                if (ex.measureIndex == mi && ex.name == mk.name) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                doc.markers.push_back(ScoreMarker{mi, tk, mk.startSec, mk.name});
+            }
+            if (mi > 0 && mi < static_cast<int>(doc.measures.size()) &&
+                std::abs(tk - doc.measures[static_cast<size_t>(mi)].startTick) <= kTPQ / 4) {
+                doc.measures[static_cast<size_t>(mi - 1)].endDoubleBarline = true;
+            }
+            if (mk.isRegion && mk.endSec > mk.startSec + 0.05) {
+                const int endTk = secToTick(mk.endSec);
+                const int endMi = doc.FindMeasureAtSec(mk.endSec);
+                if (endMi > 0 && endMi < static_cast<int>(doc.measures.size()) &&
+                    std::abs(endTk - doc.measures[static_cast<size_t>(endMi)].startTick) <= kTPQ / 4) {
+                    doc.measures[static_cast<size_t>(endMi - 1)].endDoubleBarline = true;
+                }
+            }
+        }
+    }
+    std::stable_sort(doc.markers.begin(), doc.markers.end(),
+                     [](const ScoreMarker& a, const ScoreMarker& b) { return a.tick < b.tick; });
+
+    // 6. 自动检测单谱表内的双声部重叠（如左手低音持续二分音符 + 上方八分音符伴奏）
+    for (auto& part : doc.tracks) {
+        const int scnt = part.isGrandStaff ? 2 : 1;
+        for (int st = 0; st < scnt; ++st) {
+            std::vector<size_t> idxs;
+            for (size_t i = 0; i < part.notes.size(); ++i) {
+                if (part.notes[i].staff == st && !part.notes[i].isGrace) idxs.push_back(i);
+            }
+            // 按小节与起音聚合不同时值簇，将低音长音归入 Voice 2
+            size_t k = 0;
+            while (k < idxs.size()) {
+                const int mi = part.notes[idxs[k]].measureIndex;
+                size_t endK = k + 1;
+                while (endK < idxs.size() && part.notes[idxs[endK]].measureIndex == mi) ++endK;
+
+                struct RawCluster {
+                    int onset = 0;
+                    int dur = 0;
+                    double avgMidi = 60.0;
+                    std::vector<size_t> noteIdxs;
+                };
+                std::vector<RawCluster> clusters;
+                for (size_t i = k; i < endK; ++i) {
+                    const auto& n = part.notes[idxs[i]];
+                    bool merged = false;
+                    for (auto& cl : clusters) {
+                        if (std::abs(cl.onset - n.onsetTick) <= kTPQ / 24 &&
+                            std::abs(cl.dur - n.durTick) <= kTPQ / 8) {
+                            cl.noteIdxs.push_back(idxs[i]);
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) {
+                        clusters.push_back(RawCluster{n.onsetTick, n.durTick, static_cast<double>(n.midi), {idxs[i]}});
+                    }
+                }
+                for (auto& cl : clusters) {
+                    double s = 0.0;
+                    for (size_t ni : cl.noteIdxs) s += part.notes[ni].midi;
+                    cl.avgMidi = s / static_cast<double>(cl.noteIdxs.size());
+                }
+                std::stable_sort(clusters.begin(), clusters.end(), [](const RawCluster& a, const RawCluster& b) {
+                    if (std::abs(a.onset - b.onset) > kTPQ / 24) return a.onset < b.onset;
+                    return a.avgMidi > b.avgMidi;
+                });
+                int v0End = -1;
+                for (const auto& cl : clusters) {
+                    if (cl.onset >= v0End - kTPQ / 16) {
+                        v0End = (std::max)(v0End, cl.onset + cl.dur);
+                        for (size_t ni : cl.noteIdxs) part.notes[ni].voiceSlot = 0;
+                    } else {
+                        for (size_t ni : cl.noteIdxs) part.notes[ni].voiceSlot = 1;
+                    }
+                }
+                k = endK;
+            }
         }
     }
 
     return doc;
 }
 
-MusicXmlExportDoc ConvertSnapshotToMusicXmlDoc(const LiveScoreSnapshot& doc, const VerticalScorePrefs& prefs) {
-    MusicXmlExportDoc out;
-    out.title = doc.title;
-    out.keyFifths = doc.keyFifths;
-    out.initialBpm = doc.initialBpm;
-    out.tpq = kTPQ;
-    out.measures.reserve(doc.measures.size());
-    for (const auto& m : doc.measures) {
-        out.measures.push_back(MusicXmlExportMeasure{
-            m.index, m.startTick, m.endTick, m.num, m.den, m.bpm
-        });
+bool IsDirectScoreFilePath(const std::wstring& path) {
+    if (path.empty()) return false;
+    std::wstring ext = std::filesystem::path(path).extension().wstring();
+    for (wchar_t& ch : ext) {
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
     }
-    bool anyVisible = false;
-    for (const auto& t : doc.tracks) {
-        if (!t.hiddenByUser) { anyVisible = true; break; }
-    }
-    for (const auto& t : doc.tracks) {
-        if (anyVisible && t.hiddenByUser) continue;
-        MusicXmlExportTrack et;
-        et.name = t.name;
-        et.clef = t.clef;
-        et.isGrandStaff = t.isGrandStaff;
-        if (prefs.showDynamics) et.dynamics = t.dynamics;
-        et.articulations = t.articulations;
-        if (prefs.showPedals) et.pedals = t.pedals;
-        et.notes.reserve(t.notes.size());
-        for (const auto& n : t.notes) {
-            et.notes.push_back(MusicXmlExportNote{
-                n.onsetTick, n.durTick, n.midi, n.staff, n.measureIndex,
-                n.velocity, prefs.showLyrics ? n.lyric : std::string(), n.finger, n.isGrace
-            });
+    return ext == L".mscz" || ext == L".mscx" || ext == L".musicxml" || ext == L".mxl" || ext == L".xml";
+}
+
+// 直接从解析后的原谱 ScoreDocument 构造无损 MuseScore 视图快照，并与 REAPER 实时时间轴及轨道绑定同步
+LiveScoreSnapshot BuildLiveScoreFromSourceDoc(const ScoreDocument& srcDoc,
+                                              const LiveScoreSnapshot& reaperRef,
+                                              bool followTrackList,
+                                              const std::unordered_set<std::string>& hiddenGuids,
+                                              bool preferLiveChords) {
+    LiveScoreSnapshot doc;
+    if (srcDoc.Empty()) return reaperRef;
+
+    doc.fromSourceFile = true;
+    doc.sourceFilePath = srcDoc.sourcePath;
+    doc.title = !srcDoc.title.empty() ? srcDoc.title : reaperRef.title;
+    doc.subtitle = srcDoc.subtitle;
+    doc.credits = srcDoc.credits;
+    doc.tempoExpression = srcDoc.tempoExpression;
+    doc.keyFifths = srcDoc.keyFifths;
+    doc.initialBpm = !srcDoc.tempoPoints.empty()
+                         ? srcDoc.tempoPoints.front().bpm
+                         : (reaperRef.initialBpm > 1.0 ? reaperRef.initialBpm : 100.0);
+
+    const double tickScale = static_cast<double>(kTPQ) / static_cast<double>((std::max)(1, srcDoc.ticksPerQuarter));
+    auto scaleTick = [&](int rawTick) noexcept -> int {
+        return static_cast<int>(std::llround(static_cast<double>(rawTick) * tickScale));
+    };
+
+    const int numMeasures = static_cast<int>(srcDoc.measureTimelines.size());
+    doc.measures.reserve(static_cast<size_t>(numMeasures));
+    for (int mi = 0; mi < numMeasures; ++mi) {
+        const auto& sm = srcDoc.measureTimelines[static_cast<size_t>(mi)];
+        LiveMeasure lm;
+        lm.index = mi;
+        lm.startTick = scaleTick(sm.startTick);
+        lm.endTick = (std::max)(lm.startTick + kTPQ / 4, scaleTick(sm.endTick));
+        lm.num = (sm.timeBeats > 0) ? sm.timeBeats : 4;
+        lm.den = (sm.timeBeatType > 0) ? sm.timeBeatType : 4;
+        lm.startRepeat = sm.startRepeat;
+        lm.endRepeat = sm.endRepeat;
+        lm.endDoubleBarline = sm.endDoubleBarline;
+        lm.lineBreakAfter = sm.lineBreakAfter;
+        lm.pageBreakAfter = sm.pageBreakAfter;
+        lm.voltaNumbers = sm.voltaNumbers;
+        if (mi < static_cast<int>(reaperRef.measures.size())) {
+            const auto& rm = reaperRef.measures[static_cast<size_t>(mi)];
+            lm.startQn = rm.startQn;
+            lm.endQn = rm.endQn;
+            lm.startSec = rm.startSec;
+            lm.endSec = rm.endSec;
+            lm.bpm = rm.bpm;
+            if (mi == 0 && rm.bpm > 1.0) doc.initialBpm = rm.bpm;
+        } else {
+            lm.startQn = static_cast<double>(lm.startTick) / static_cast<double>(kTPQ);
+            lm.endQn = static_cast<double>(lm.endTick) / static_cast<double>(kTPQ);
+            lm.startSec = sm.startSec;
+            lm.endSec = (std::max)(sm.startSec + 0.05, sm.endSec);
+            lm.bpm = doc.initialBpm;
         }
-        out.tracks.push_back(std::move(et));
+        doc.measures.push_back(std::move(lm));
     }
-    if (prefs.showChords) out.chords = doc.chords;
-    out.markers = doc.markers;
-    return out;
+
+    // 若 REAPER 普通轨道比原谱延伸出更多小节，自动补齐尾部小节时间轴以免普通轨音符被裁切
+    if (reaperRef.measures.size() > doc.measures.size()) {
+        int tailTick = doc.measures.empty() ? 0 : doc.measures.back().endTick;
+        for (size_t mi = doc.measures.size(); mi < reaperRef.measures.size(); ++mi) {
+            LiveMeasure extra = reaperRef.measures[mi];
+            const int durTicks = (std::max)(kTPQ / 4, extra.endTick - extra.startTick);
+            extra.index = static_cast<int>(mi);
+            extra.startTick = tailTick;
+            extra.endTick = tailTick + durTicks;
+            tailTick = extra.endTick;
+            doc.measures.push_back(std::move(extra));
+        }
+    }
+    const int totalMeasures = static_cast<int>(doc.measures.size());
+
+    auto findMeasureForTick = [&](int scaledTick) noexcept -> int {
+        if (doc.measures.empty()) return 0;
+        if (scaledTick <= doc.measures.front().startTick) return 0;
+        if (scaledTick >= doc.measures.back().endTick) return static_cast<int>(doc.measures.size()) - 1;
+        auto it = std::upper_bound(doc.measures.begin(), doc.measures.end(), scaledTick,
+                                   [](int t, const LiveMeasure& m) { return t < m.endTick; });
+        return (it == doc.measures.end()) ? (static_cast<int>(doc.measures.size()) - 1) : it->index;
+    };
+
+    auto tickToProjSec = [&](int scaledTick) noexcept -> double {
+        if (doc.measures.empty()) return 0.0;
+        const int mi = findMeasureForTick(scaledTick);
+        const auto& m = doc.measures[static_cast<size_t>(mi)];
+        const double u = std::clamp(static_cast<double>(scaledTick - m.startTick) /
+                                        static_cast<double>((std::max)(1, m.endTick - m.startTick)),
+                                    0.0, 1.0);
+        return m.startSec + u * (m.endSec - m.startSec);
+    };
+
+    // 检测工程是否存在导入乐谱轨，确保混合工程中普通 MIDI 轨不会误匹配并被原谱声部顶替
+    bool projectHasScoreTracks = false;
+    if (CountTracks && GetTrack) {
+        ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+        const int tc = CountTracks(proj);
+        for (int ti = 0; ti < tc; ++ti) {
+            if (IsScoreImportedTrack(GetTrack(proj, ti))) {
+                projectHasScoreTracks = true;
+                break;
+            }
+        }
+    }
+    auto canMatchTrack = [&](size_t ri) noexcept -> bool {
+        if (!projectHasScoreTracks) return true;
+        return IsScoreImportedTrack(reaperRef.tracks[ri].trackPtr);
+    };
+
+    // 将原谱每个声部匹配回 REAPER 工程轨道（支持跟随轨道列表、混合普通多轨、双击回钢琴卷帘与表达映射联动）
+    std::vector<bool> reaperUsed(reaperRef.tracks.size(), false);
+    std::vector<int> matchedReaperIdx(srcDoc.parts.size(), -1);
+    std::vector<int> reaperToSrcPart(reaperRef.tracks.size(), -1);
+    for (size_t pIdx = 0; pIdx < srcDoc.parts.size(); ++pIdx) {
+        const auto& pt = srcDoc.parts[pIdx];
+        if (pt.notes.empty()) continue;
+        for (size_t ri = 0; ri < reaperRef.tracks.size(); ++ri) {
+            if (reaperUsed[ri] || !canMatchTrack(ri)) continue;
+            if (reaperRef.tracks[ri].name == pt.name) {
+                matchedReaperIdx[pIdx] = static_cast<int>(ri);
+                reaperToSrcPart[ri] = static_cast<int>(pIdx);
+                reaperUsed[ri] = true;
+                break;
+            }
+        }
+    }
+    for (size_t pIdx = 0; pIdx < srcDoc.parts.size(); ++pIdx) {
+        if (matchedReaperIdx[pIdx] >= 0 || srcDoc.parts[pIdx].notes.empty()) continue;
+        const bool ptGrand = (srcDoc.parts[pIdx].staffCount >= 2 || srcDoc.parts[pIdx].isPiano);
+        for (size_t ri = 0; ri < reaperRef.tracks.size(); ++ri) {
+            if (reaperUsed[ri] || !canMatchTrack(ri)) continue;
+            if (reaperRef.tracks[ri].isGrandStaff == ptGrand) {
+                matchedReaperIdx[pIdx] = static_cast<int>(ri);
+                reaperToSrcPart[ri] = static_cast<int>(pIdx);
+                reaperUsed[ri] = true;
+                break;
+            }
+        }
+    }
+    for (size_t pIdx = 0; pIdx < srcDoc.parts.size(); ++pIdx) {
+        if (matchedReaperIdx[pIdx] >= 0 || srcDoc.parts[pIdx].notes.empty()) continue;
+        for (size_t ri = 0; ri < reaperRef.tracks.size(); ++ri) {
+            if (reaperUsed[ri] || !canMatchTrack(ri)) continue;
+            matchedReaperIdx[pIdx] = static_cast<int>(ri);
+            reaperToSrcPart[ri] = static_cast<int>(pIdx);
+            reaperUsed[ri] = true;
+            break;
+        }
+    }
+
+    int anyMatchedCount = 0;
+    for (int idx : matchedReaperIdx) if (idx >= 0) ++anyMatchedCount;
+
+    // 若工程含导入轨，但当前用户仅在查看普通 MIDI 轨（未勾选任何导入轨），直接返回实时多轨快照
+    if (projectHasScoreTracks && anyMatchedCount == 0 && !reaperRef.tracks.empty()) {
+        return reaperRef;
+    }
+
+    const int primaryDynPartIdx = (srcDoc.primaryPianoPartIdx >= 0) ? srcDoc.primaryPianoPartIdx : 0;
+
+    auto buildPartFromSrc = [&](size_t pIdx, int rIdx) -> LiveTrackPart {
+        const auto& pt = srcDoc.parts[pIdx];
+        LiveTrackPart part;
+        if (rIdx >= 0 && rIdx < static_cast<int>(reaperRef.tracks.size())) {
+            const auto& rt = reaperRef.tracks[static_cast<size_t>(rIdx)];
+            part.guid = rt.guid;
+            part.trackPtr = rt.trackPtr;
+            part.firstItem = rt.firstItem;
+            part.items = rt.items;
+            part.accentRgb = rt.accentRgb;
+            part.articulations = rt.articulations;
+            part.hiddenByUser = (!followTrackList && hiddenGuids.count(rt.guid) > 0);
+        } else {
+            part.guid = "src_" + std::to_string(pIdx);
+            part.hiddenByUser = (!followTrackList && hiddenGuids.count(part.guid) > 0);
+        }
+
+        part.name = pt.name;
+        part.isGrandStaff = (pt.staffCount >= 2 || pt.isPiano);
+        if (part.isGrandStaff) {
+            part.clef = "G";
+        } else {
+            const std::string& c = pt.clef;
+            if (c == "F" || c == "F4" || c == "bass") part.clef = "F";
+            else if (c == "F8vb") part.clef = "F8vb";
+            else if (c == "G8vb" || c == "G-8" || c == "treble-8") part.clef = "G8vb";
+            else if (c == "G8va" || c == "G+8" || c == "treble+8") part.clef = "G8va";
+            else if (c == "C3" || c == "alto") part.clef = "C3";
+            else if (c == "C4" || c == "tenor") part.clef = "C4";
+            else if (c == "PERC" || c == "percussion") part.clef = "PERC";
+            else part.clef = "G";
+        }
+
+        part.notes.reserve(pt.notes.size());
+        for (const auto& n : pt.notes) {
+            LiveStaffNote ln;
+            ln.onsetTick = scaleTick(n.onsetTick);
+            ln.durTick = n.isGrace ? (kTPQ / 4) : (std::max)(kTPQ / 16, scaleTick(n.durationTick));
+            ln.onsetSec = tickToProjSec(ln.onsetTick);
+            ln.endSec = tickToProjSec(ln.onsetTick + ln.durTick);
+            ln.midi = std::clamp(n.midi, 0, 127);
+            ln.spelledStep = n.spelledStep;
+            ln.spelledAlter = n.spelledAlter;
+            ln.staff = (part.isGrandStaff && (n.hand == Hand::LH || n.staffNumber >= 2)) ? 1 : 0;
+            const int localVoice = (n.voiceIndex > 0) ? ((n.voiceIndex - 1) % 4) : 0;
+            ln.voiceSlot = (localVoice > 0) ? 1 : 0;
+            ln.measureIndex = (n.measureIndex >= 0 && n.measureIndex < totalMeasures)
+                                  ? n.measureIndex
+                                  : findMeasureForTick(ln.onsetTick);
+            ln.velocity = std::clamp(n.velocity, 1, 127);
+            ln.lyric = n.lyric;
+            if (n.anchorFinger >= 1 && n.anchorFinger <= 5) {
+                ln.finger = std::to_string(n.anchorFinger);
+            }
+            ln.isGrace = n.isGrace;
+            ln.explicitTieStart = n.isTieStart;
+            ln.explicitTieStop = n.isTieStop;
+            ln.hasExplicitTies = true;
+            part.notes.push_back(std::move(ln));
+        }
+
+        for (const auto& ped : pt.pedals) {
+            const int sTk = scaleTick(ped.startTick);
+            const int eTk = scaleTick(ped.endTick);
+            if (eTk > sTk + kTPQ / 16) part.pedals.emplace_back(sTk, eTk);
+        }
+        std::sort(part.pedals.begin(), part.pedals.end());
+
+        if (static_cast<int>(pIdx) == primaryDynPartIdx) {
+            for (const auto& dy : srcDoc.dynamics) {
+                if (!dy.text.empty()) part.dynamics.emplace_back(scaleTick(dy.tick), dy.text);
+            }
+        }
+        return part;
+    };
+
+    if (!reaperRef.tracks.empty()) {
+        // 按 REAPER 工程轨道顺序融合：已匹配轨用无损原谱，额外普通 MIDI 轨（如自建分轨）直接实时渲染
+        for (size_t ri = 0; ri < reaperRef.tracks.size(); ++ri) {
+            const int pIdx = reaperToSrcPart[ri];
+            if (pIdx >= 0) {
+                doc.tracks.push_back(buildPartFromSrc(static_cast<size_t>(pIdx), static_cast<int>(ri)));
+            } else if (!reaperRef.tracks[ri].notes.empty()) {
+                LiveTrackPart livePart = reaperRef.tracks[ri];
+                if (totalMeasures > 0) {
+                    for (auto& ln : livePart.notes) {
+                        ln.measureIndex = std::clamp(ln.measureIndex, 0, totalMeasures - 1);
+                    }
+                }
+                doc.tracks.push_back(std::move(livePart));
+            }
+        }
+    }
+    if (doc.tracks.empty()) {
+        for (size_t pIdx = 0; pIdx < srcDoc.parts.size(); ++pIdx) {
+            if (srcDoc.parts[pIdx].notes.empty()) continue;
+            doc.tracks.push_back(buildPartFromSrc(pIdx, matchedReaperIdx[pIdx]));
+        }
+    }
+
+    if (preferLiveChords && !reaperRef.chords.empty()) {
+        doc.chords = reaperRef.chords;
+    } else if (!srcDoc.chordSymbols.empty()) {
+        doc.chords.reserve(srcDoc.chordSymbols.size());
+        for (const auto& c : srcDoc.chordSymbols) {
+            if (c.symbol.empty()) continue;
+            const int tk = scaleTick(c.tick);
+            const int mi = (c.measureIndex >= 0 && c.measureIndex < numMeasures) ? c.measureIndex : findMeasureForTick(tk);
+            doc.chords.push_back(ScoreChordSymbol{mi, tk, tickToProjSec(tk), c.symbol});
+        }
+    } else {
+        doc.chords = reaperRef.chords;
+    }
+
+    if (!srcDoc.markers.empty()) {
+        doc.markers.reserve(srcDoc.markers.size());
+        for (const auto& mk : srcDoc.markers) {
+            if (mk.name.empty()) continue;
+            const int tk = scaleTick(mk.tick);
+            const int mi = (mk.measureIndex >= 0 && mk.measureIndex < numMeasures) ? mk.measureIndex : findMeasureForTick(tk);
+            doc.markers.push_back(ScoreMarker{mi, tk, tickToProjSec(tk), mk.name});
+            if (mi > 0 && mi < numMeasures &&
+                std::abs(tk - doc.measures[static_cast<size_t>(mi)].startTick) <= kTPQ / 4 &&
+                !doc.measures[static_cast<size_t>(mi - 1)].endRepeat) {
+                doc.measures[static_cast<size_t>(mi - 1)].endDoubleBarline = true;
+            }
+        }
+    } else {
+        doc.markers = reaperRef.markers;
+    }
+
+    return doc;
 }
 
 // ============================================================================
-// Direct2D + DirectWrite 多轨垂直总谱渲染器（Dorico / forScore 风格）
+// Direct2D + DirectWrite MuseScore 4 出版级风格实时多轨总谱渲染器
 // ============================================================================
 class VerticalScoreRenderer {
 public:
     VerticalScoreRenderer() = default;
     ~VerticalScoreRenderer() { Shutdown(); }
 
-    bool Initialize(HWND hwnd) {
+    bool Initialize(HWND hwnd, const VerticalScorePrefs& initialPrefs) {
         hwnd_ = hwnd;
+        prefs_ = initialPrefs;
         dpiScale_ = NativeUi::GetDpiScale(hwnd);
         if (dpiScale_ < 0.75 || dpiScale_ > 4.0) dpiScale_ = 1.0;
 
@@ -1192,7 +1757,6 @@ public:
             return false;
         }
         DetectSmuflFont();
-        pdfRenderer_.Initialize();
         if (!EnsureDeviceResources()) {
             Shutdown();
             return false;
@@ -1201,7 +1765,6 @@ public:
     }
 
     void Shutdown() {
-        pdfRenderer_.Shutdown();
         ClearBuckets();
         ClearGlyphLayouts();
         SafeRelease(emptyLayout_);
@@ -1216,54 +1779,6 @@ public:
         hwnd_ = nullptr;
     }
 
-    void SetPdfPageReadyCallback(std::function<void()> cb) {
-        pdfRenderer_.SetPageReadyCallback(std::move(cb));
-    }
-
-    void LoadPdfScoreAsync(const std::wstring& pdfPath,
-                           MuseScorePositionMap posMap,
-                           std::function<void(bool)> onLoaded = nullptr) {
-        const bool dark = (prefs_.theme == VerticalScoreTheme::DarkStudio);
-        pdfRenderer_.LoadDocumentAsync(pdfPath, std::move(posMap), dark, std::move(onLoaded));
-    }
-
-    bool CommitPendingPdfLoad() {
-        if (!pdfRenderer_.CommitPendingDocumentLoad()) return false;
-        SyncPdfViewport(false);
-        SyncPdfPlayheadAndLoop();
-        return true;
-    }
-
-    bool LoadPdfScore(const std::wstring& pdfPath, MuseScorePositionMap posMap) {
-        if (!pdfRenderer_.LoadDocument(pdfPath, std::move(posMap))) return false;
-        SyncPdfViewport(false);
-        SyncPdfPlayheadAndLoop();
-        return true;
-    }
-
-    void UnloadPdfScore() noexcept {
-        pdfRenderer_.UnloadDocument();
-    }
-
-    bool HasPdfScore() const noexcept { return pdfRenderer_.HasDocument(); }
-    bool IsPdfBackendAvailable() const noexcept { return pdfRenderer_.IsBackendAvailable(); }
-    bool IsPdfActive() const noexcept {
-        return prefs_.renderEngine == ScoreRenderEngine::MuseScorePdf && pdfRenderer_.HasDocument();
-    }
-    bool NeedsDeferredPdfCrispRedraw() const noexcept {
-        return IsPdfActive() && pdfRenderer_.NeedsDeferredCrispRedraw();
-    }
-    void MarkPdfZoomSettled() noexcept {
-        pdfRenderer_.MarkZoomSettled();
-    }
-    void UpdatePdfZoomInteractive(const VerticalScorePrefs& prefs) {
-        prefs_.zoom = prefs.zoom;
-        prefs_.layout = prefs.layout;
-        prefs_.renderEngine = prefs.renderEngine;
-        SyncPdfViewport(true);
-        SyncPdfPlayheadAndLoop();
-    }
-
     bool UpdateDpiScale() {
         if (!hwnd_ || !IsWindow(hwnd_)) return false;
         const double nextDpi = NativeUi::GetDpiScale(hwnd_);
@@ -1271,14 +1786,9 @@ public:
             dpiScale_ = nextDpi;
             ClearGlyphLayouts();
             SafeRelease(emptyLayout_);
-            if (IsPdfActive()) {
-                builtinLayoutDirty_ = true;
-            } else if (doc_ && !doc_->Empty()) {
+            if (doc_ && !doc_->Empty()) {
                 RebuildLayout();
-                builtinLayoutDirty_ = false;
             }
-            SyncPdfViewport(false);
-            SyncPdfPlayheadAndLoop();
             return true;
         }
         return false;
@@ -1299,41 +1809,25 @@ public:
         }
         const double nextPageLogicW = ComputePageLogicW(viewW_, dpiScale_, prefs_);
         const bool pageWidthChanged = std::abs(nextPageLogicW - lastPageLogicW_) > 2.0;
-        if (pageWidthChanged || dpiChanged) {
-            if (IsPdfActive()) {
-                builtinLayoutDirty_ = true;
-            } else if (doc_ && !doc_->Empty()) {
-                RebuildLayout();
-                builtinLayoutDirty_ = false;
-            }
+        if ((pageWidthChanged || dpiChanged) && doc_ && !doc_->Empty()) {
+            RebuildLayout();
         }
-        SyncPdfViewport(false);
-        SyncPdfPlayheadAndLoop();
     }
 
     void SetData(const LiveScoreSnapshot* doc, const VerticalScorePrefs& prefs) {
         doc_ = doc;
         prefs_ = prefs;
-        if (IsPdfActive()) {
-            builtinLayoutDirty_ = true;
-        } else {
-            RebuildLayout();
-            builtinLayoutDirty_ = false;
-        }
-        SyncPdfViewport(false);
-        SyncPdfPlayheadAndLoop();
+        RebuildLayout();
     }
 
     void UpdateVisualPrefs(const VerticalScorePrefs& prefs) noexcept {
         prefs_.theme = prefs.theme;
         prefs_.followPlayback = prefs.followPlayback;
-        prefs_.renderEngine = prefs.renderEngine;
     }
 
     void SetScroll(float sx, float sy) noexcept {
         scrollX_ = sx;
         scrollY_ = sy;
-        pdfRenderer_.SetScroll(sx, sy);
     }
 
     void SetScrollbarState(bool hovered, bool dragging) noexcept {
@@ -1377,7 +1871,6 @@ public:
         isPlaying_ = playing;
         if (!doc_ || doc_->Empty()) {
             playheadValid_ = false;
-            pdfRenderer_.ClearPlayhead();
             return;
         }
         const int mi = doc_->FindMeasureAtSec(posSec);
@@ -1385,11 +1878,6 @@ public:
         curTick_ = doc_->SecToTick(posSec);
         const auto& m = doc_->measures[static_cast<size_t>(mi)];
         const int tk = std::clamp(curTick_, m.startTick, m.endTick);
-        if (pdfRenderer_.HasDocument()) {
-            const double span = static_cast<double>((std::max)(1, m.endTick - m.startTick));
-            const double relU = std::clamp(static_cast<double>(tk - m.startTick) / span, 0.0, 1.0);
-            pdfRenderer_.UpdatePlayhead(mi, relU, playing);
-        }
         auto it = measureBoxes_.find(mi);
         if (it == measureBoxes_.end()) {
             playheadValid_ = false;
@@ -1405,20 +1893,14 @@ public:
     void SetLoopRange(double startSec, double endSec) noexcept {
         loopStartSec_ = startSec;
         loopEndSec_ = endSec;
-        SyncPdfPlayheadAndLoop();
     }
 
-    float DocWidth() const noexcept { return IsPdfActive() ? pdfRenderer_.DocWidth() : docW_; }
-    float DocHeight() const noexcept { return IsPdfActive() ? pdfRenderer_.DocHeight() : docH_; }
-    int CurrentMeasure() const noexcept { return IsPdfActive() ? pdfRenderer_.CurrentMeasure() : curMeasure_; }
-    uint64_t LayoutVersion() const noexcept {
-        return IsPdfActive() ? (0x8000000000000000ULL | pdfRenderer_.LayoutVersion()) : layoutVersion_;
-    }
+    float DocWidth() const noexcept { return docW_; }
+    float DocHeight() const noexcept { return docH_; }
+    int CurrentMeasure() const noexcept { return curMeasure_; }
+    uint64_t LayoutVersion() const noexcept { return layoutVersion_; }
 
     bool ComputeAutoScrollTarget(int measureIndex, float viewH, float baseScrollY, float& outTargetY) const noexcept {
-        if (IsPdfActive()) {
-            return pdfRenderer_.ComputeAutoScrollTarget(measureIndex, viewH, baseScrollY, outTargetY);
-        }
         outTargetY = baseScrollY;
         if (viewH <= 1.0f || docH_ <= viewH + 1.0f) return false;
         auto it = measureBoxes_.find(measureIndex);
@@ -1449,7 +1931,6 @@ public:
         const float visTop = baseScrollY + topPad;
         const float visBot = baseScrollY + viewH - botPad;
 
-        // 当前行被顶/底裁切，或下一谱行尚未完整露出时立即提前滚动，保证视奏余量
         const bool curOutTop = (curTop < visTop - 1.0f);
         const bool curOutBot = (curBot > visBot + 1.0f);
         const bool nextOutBot = hasNextSys && (lookaheadBot > visBot + 1.0f);
@@ -1461,7 +1942,6 @@ public:
         if (sysIdx == 0 && lookaheadBot <= viewH - botPad) {
             desiredY = 0.0f;
         } else if (prefs_.layout == VerticalScoreLayout::PagedDorico) {
-            // 分页模式下仅当对齐页顶即可同时容纳当前行与下一行时保留完整页眉
             for (const auto& pg : pages_) {
                 if (curTop >= pg.top - 4.0f * dpi && curTop <= pg.bottom + 4.0f * dpi) {
                     const float pageAlignedY = (std::max)(0.0f, pg.top - 12.0f * dpi);
@@ -1492,27 +1972,6 @@ public:
     HitInfo HitTest(float clientX, float clientY) const noexcept {
         HitInfo out;
         if (!doc_ || doc_->Empty()) return out;
-        if (IsPdfActive()) {
-            const PdfHitResult ph = pdfRenderer_.HitTest(clientX, clientY);
-            if (!ph.hit) return out;
-            const int mi = std::clamp(ph.measureIndex, 0, static_cast<int>(doc_->measures.size()) - 1);
-            const auto& m = doc_->measures[static_cast<size_t>(mi)];
-            out.hit = true;
-            out.measureIndex = mi;
-            out.sec = m.startSec + std::clamp(ph.relU, 0.0, 1.0) * (m.endSec - m.startSec);
-            for (const auto& t : doc_->tracks) {
-                if (!t.hiddenByUser) {
-                    out.trackPtr = t.trackPtr;
-                    out.firstItem = t.firstItem;
-                    break;
-                }
-            }
-            if (!out.trackPtr && !doc_->tracks.empty()) {
-                out.trackPtr = doc_->tracks.front().trackPtr;
-                out.firstItem = doc_->tracks.front().firstItem;
-            }
-            return out;
-        }
         const float docX = clientX - centerOffsetX_ + scrollX_;
         const float docY = clientY + scrollY_;
 
@@ -1529,7 +1988,6 @@ public:
                 const double tSpan = static_cast<double>((std::max)(1, m.endTick - m.startTick));
                 const double u = std::clamp(static_cast<double>(hitTk - m.startTick) / tSpan, 0.0, 1.0);
                 out.sec = m.startSec + u * (m.endSec - m.startSec);
-                // 识别双击或点击落在哪条乐器谱表上
                 for (const auto& st : mb.staffBands) {
                     if (docY >= st.top - bandPad && docY <= st.bottom + bandPad) {
                         out.trackPtr = st.trackPtr;
@@ -1549,53 +2007,10 @@ public:
         const Palette pal = GetPalette();
         const float sc = static_cast<float>(scale_);
         const float dpi = static_cast<float>(dpiScale_);
-        const bool showBusyBar = (prefs_.renderEngine == ScoreRenderEngine::MuseScorePdf && MuseScoreBackend::IsRendering());
 
         rt_->BeginDraw();
         rt_->SetTransform(MakeIdentity());
         rt_->Clear(pal.deskBg);
-
-        // 若后台异步加载的 PDF 已就绪，先原位提交以消除额外一帧等待
-        CommitPendingPdfLoad();
-
-        // 出版级 MuseScore PDF 视图路径（像素级还原 + mpos/spos 精准播放头与交互）
-        if (IsPdfActive()) {
-            const bool dark = (prefs_.theme == VerticalScoreTheme::DarkStudio);
-            PdfRenderColors pc{};
-            pc.deskBg = pal.deskBg;
-            pc.paperBg = pal.paperBg;
-            pc.paperBorder = pal.paperBorder;
-            pc.shadowOuter = pal.shadowOuter;
-            pc.shadowInner = pal.shadowInner;
-            pc.activeMeasureWash = pal.activeMeasureWash;
-            pc.loopFill = pal.loopFill;
-            pc.playheadActive = pal.playheadActive;
-            pc.playheadIdle = pal.playheadIdle;
-            pc.accentProgress = dark ? Rgba(96, 178, 255, 225) : Rgba(36, 118, 228, 220);
-
-            pdfRenderer_.Render(rt_, brush_, pc, dark, showBusyBar);
-
-            rt_->SetTransform(MakeIdentity());
-            const ScrollbarMetrics sb = ComputeScrollbar();
-            if (sb.visible) {
-                const float radius = (sb.thumb.right - sb.thumb.left) * 0.5f;
-                if (scrollHovered_ || scrollDragging_) {
-                    brush_->SetColor(pal.scrollTrack);
-                    rt_->FillRoundedRectangle(D2D1::RoundedRect(sb.track, radius, radius), brush_);
-                }
-                brush_->SetColor((scrollHovered_ || scrollDragging_) ? pal.scrollThumbHover : pal.scrollThumb);
-                rt_->FillRoundedRectangle(D2D1::RoundedRect(sb.thumb, radius, radius), brush_);
-            }
-            if (rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
-                DiscardDeviceResources();
-            }
-            return true;
-        }
-
-        if (builtinLayoutDirty_ && doc_ && !doc_->Empty()) {
-            RebuildLayout();
-            builtinLayoutDirty_ = false;
-        }
 
         centerOffsetX_ = (viewW_ > docW_) ? std::floor((viewW_ - docW_) * 0.5f) : 0.0f;
 
@@ -1608,44 +2023,61 @@ public:
         const float visTop = scrollY_ - 80.0f * dpi;
         const float visBot = scrollY_ + viewH_ + 80.0f * dpi;
 
-        // 平移量对齐整数像素，避免小字号文本与 1px 五线谱线发生亚像素发虚
         const float tx = std::round(centerOffsetX_ - scrollX_);
         const float ty = std::round(-scrollY_);
         rt_->SetTransform(MakeTranslation(tx, ty));
         rt_->SetTextAntialiasMode(PreferredTextAaMode());
 
-        // 1. 绘制纸张背景与立体投影（Dorico / forScore 风格）
+        // 1. 绘制纸张背景与立体投影（MuseScore 4 A4 出版页眉：主标题 / 副标题 / 作曲 / 页码）
         for (const auto& pg : pages_) {
             if (pg.bottom < visTop || pg.top > visBot) continue;
-            // 柔和双层阴影
             brush_->SetColor(pal.shadowOuter);
             rt_->FillRectangle(D2D1::RectF(pg.left + 4.0f * dpi, pg.top + 6.0f * dpi, pg.right + 6.0f * dpi, pg.bottom + 8.0f * dpi), brush_);
             brush_->SetColor(pal.shadowInner);
             rt_->FillRectangle(D2D1::RectF(pg.left + 1.0f * dpi, pg.top + 2.0f * dpi, pg.right + 2.5f * dpi, pg.bottom + 3.5f * dpi), brush_);
-            // 纸面
             brush_->SetColor(pal.paperBg);
             rt_->FillRectangle(D2D1::RectF(pg.left, pg.top, pg.right, pg.bottom), brush_);
             brush_->SetColor(pal.paperBorder);
             rt_->DrawRectangle(D2D1::RectF(pg.left, pg.top, pg.right, pg.bottom), brush_, (std::max)(1.0f, dpi));
 
-            // 预编译页眉 / 页码布局（零逐帧 DirectWrite 重排）
-            if (pg.pageNum == 1 && titleLayout_) {
-                brush_->SetColor(pal.ink);
-                rt_->DrawTextLayout(
-                    D2D1::Point2F(std::round(pg.left + 20.0f * sc), std::round(pg.top + 14.0f * sc)),
-                    titleLayout_, brush_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            if (pg.pageNum == 1) {
+                float hy = pg.top + 20.0f * sc;
+                if (titleLayout_) {
+                    brush_->SetColor(pal.ink);
+                    rt_->DrawTextLayout(
+                        D2D1::Point2F(std::round(pg.left + 24.0f * sc), std::round(hy)),
+                        titleLayout_, brush_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    hy += 34.0f * sc;
+                }
+                if (subtitleLayout_) {
+                    brush_->SetColor(pal.ink);
+                    rt_->DrawTextLayout(
+                        D2D1::Point2F(std::round(pg.left + 24.0f * sc), std::round(hy)),
+                        subtitleLayout_, brush_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    hy += 20.0f * sc;
+                }
+                if (creditsLayout_) {
+                    brush_->SetColor(pal.ink);
+                    rt_->DrawTextLayout(
+                        D2D1::Point2F(std::round(pg.left + 24.0f * sc), std::round(hy)),
+                        creditsLayout_, brush_, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
             }
-            if (prefs_.layout == VerticalScoreLayout::PagedDorico && pg.numLayout) {
-                brush_->SetColor(pal.muted);
+            if (prefs_.layout == VerticalScoreLayout::PagedDorico && pg.pageNum > 1 && pg.numLayout) {
+                brush_->SetColor(pal.ink);
+                const float numX = (pg.pageNum % 2 == 0)
+                                       ? (pg.left + static_cast<float>(kPageMarginLeft * scale_))
+                                       : pg.left;
                 rt_->DrawTextLayout(
-                    D2D1::Point2F(std::round(pg.left), std::round(pg.top + 12.0f * sc)),
+                    D2D1::Point2F(std::round(numX), std::round(pg.top + 16.0f * sc)),
                     pg.numLayout, brush_, D2D1_DRAW_TEXT_OPTIONS_NONE);
             }
         }
 
-        // 2. 绘制循环选区底色
+        // 2. 绘制循环选区顶部指示条（保持纯白纸面不被蓝色蒙层覆盖）
         if (loopEndSec_ > loopStartSec_ + 0.05) {
             brush_->SetColor(pal.loopFill);
+            const float barH = (std::max)(2.5f, 3.0f * sc);
             for (const auto& [mi, mb] : measureBoxes_) {
                 if (mb.sysBottom < visTop || mb.sysTop > visBot) continue;
                 const auto& m = doc_->measures[static_cast<size_t>(mi)];
@@ -1656,17 +2088,18 @@ public:
                 const int t2 = m.startTick + static_cast<int>(std::llround(std::clamp((loopEndSec_ - m.startSec) / span, 0.0, 1.0) * mTicks));
                 const float x1 = mb.TickToX(t1);
                 const float x2 = mb.TickToX(t2);
-                rt_->FillRectangle(D2D1::RectF(x1, mb.sysTop - 6.0f * sc, x2, mb.sysBottom + 6.0f * sc), brush_);
+                const float topY = mb.sysTop - 16.0f * sc;
+                rt_->FillRectangle(D2D1::RectF(x1, topY, x2, topY + barH), brush_);
             }
         }
 
-        // 3. 绘制当前活动小节淡高亮
-        if (playheadValid_) {
+        // 3. 仅在播放时绘制极淡活动小节高亮（静止阅读保持 100% 纯白纸面）
+        if (playheadValid_ && isPlaying_) {
             if (auto it = measureBoxes_.find(curMeasure_); it != measureBoxes_.end()) {
                 const auto& mb = it->second;
                 if (mb.sysBottom >= visTop && mb.sysTop <= visBot) {
                     brush_->SetColor(pal.activeMeasureWash);
-                    rt_->FillRectangle(D2D1::RectF(mb.left, mb.sysTop - 8.0f * sc, mb.right, mb.sysBottom + 8.0f * sc), brush_);
+                    rt_->FillRectangle(D2D1::RectF(mb.left, mb.sysTop - 6.0f * sc, mb.right, mb.sysBottom + 6.0f * sc), brush_);
                 }
             }
         }
@@ -1686,16 +2119,8 @@ public:
                 brush_);
         }
 
-        // 6. 后台出版级重排时的顶部 2.5px 极简进度条 & 右侧自绘滚动条（物理像素空间）
+        // 6. 右侧自绘滚动条（物理像素空间）
         rt_->SetTransform(MakeIdentity());
-        if (showBusyBar) {
-            const ULONGLONG t = GetTickCount64();
-            const float barW = (std::max)(80.0f * dpi, viewW_ * 0.24f);
-            const float phase = static_cast<float>(t % 1200ULL) / 1200.0f;
-            const float x = -barW + phase * (viewW_ + barW);
-            brush_->SetColor(prefs_.theme == VerticalScoreTheme::DarkStudio ? Rgba(96, 178, 255, 225) : Rgba(36, 118, 228, 220));
-            rt_->FillRectangle(D2D1::RectF(x, 0.0f, x + barW, (std::max)(2.5f, 2.5f * dpi)), brush_);
-        }
         const ScrollbarMetrics sb = ComputeScrollbar();
         if (sb.visible) {
             const float radius = (sb.thumb.right - sb.thumb.left) * 0.5f;
@@ -1808,6 +2233,9 @@ private:
         bool hollow = false;
         int onsetTick = 0;
         int endTick = 0;
+        bool isDot = false;
+        uint8_t headKind = 2; // 0=whole, 1=half, 2=black
+        float glyphSize = 0.0f;
     };
     struct GlyphItem {
         std::wstring glyph;
@@ -1833,6 +2261,9 @@ private:
         float x1 = 0.0f, y1 = 0.0f, x2 = 0.0f, y2 = 0.0f;
         bool curveUp = true;
     };
+    struct BoxItem {
+        float left = 0.0f, top = 0.0f, right = 0.0f, bottom = 0.0f, thickness = 1.0f;
+    };
     struct BraceItem {
         float x, topY, botY;
     };
@@ -1846,6 +2277,7 @@ private:
         float contentBottom = 0.0f;
         std::vector<LineItem> staffLines;
         std::vector<LineItem> lines;
+        std::vector<BoxItem> boxes;
         std::vector<NoteheadItem> heads;
         std::vector<GlyphItem> glyphs;
         std::vector<TextItem> texts;
@@ -1898,19 +2330,19 @@ private:
         if (prefs_.theme == VerticalScoreTheme::DarkStudio) {
             return Palette{
                 Rgba(24, 25, 29),
-                Rgba(35, 37, 43),
+                Rgba(34, 36, 42),
                 Rgba(62, 65, 74),
                 Rgba(0, 0, 0, 75),
                 Rgba(0, 0, 0, 110),
-                Rgba(122, 128, 142),
-                Rgba(168, 174, 188),
-                Rgba(234, 237, 242),
-                Rgba(148, 154, 168),
-                Rgba(110, 188, 255),
-                Rgba(196, 206, 224),
+                Rgba(142, 148, 162),
+                Rgba(214, 220, 232),
+                Rgba(238, 241, 246),
+                Rgba(154, 160, 174),
+                Rgba(236, 240, 248),
+                Rgba(222, 228, 238),
                 Rgba(82, 184, 255),
-                Rgba(80, 155, 255, 28),
-                Rgba(74, 160, 255, 42),
+                Rgba(80, 155, 255, 18),
+                Rgba(82, 176, 255, 190),
                 Rgba(255, 168, 56, 235),
                 Rgba(110, 182, 255, 210),
                 Rgba(255, 255, 255, 18),
@@ -1918,23 +2350,24 @@ private:
                 Rgba(210, 218, 235, 168),
             };
         }
+        // MuseScore 4 出版级纸白高对比配色：纯白纸面、深黑五线谱/小节线/和弦/歌词
         return Palette{
-            Rgba(226, 229, 235),
-            Rgba(254, 254, 252),
-            Rgba(196, 200, 208),
+            Rgba(222, 226, 232),
+            Rgba(255, 255, 255),
+            Rgba(192, 196, 204),
             Rgba(24, 28, 36, 24),
             Rgba(24, 28, 36, 40),
-            Rgba(96, 100, 108),
-            Rgba(36, 38, 44),
+            Rgba(36, 38, 42),
+            Rgba(16, 18, 22),
+            Rgba(14, 16, 20),
+            Rgba(76, 80, 88),
+            Rgba(16, 18, 22),
             Rgba(20, 22, 26),
-            Rgba(106, 112, 124),
-            Rgba(26, 86, 158),
-            Rgba(44, 52, 66),
             Rgba(28, 114, 224),
-            Rgba(46, 128, 235, 20),
-            Rgba(52, 134, 235, 38),
+            Rgba(46, 128, 235, 10),
+            Rgba(46, 128, 235, 165),
             Rgba(228, 112, 28, 225),
-            Rgba(36, 114, 220, 210),
+            Rgba(36, 114, 220, 205),
             Rgba(30, 36, 46, 20),
             Rgba(70, 78, 92, 92),
             Rgba(52, 60, 76, 168),
@@ -1947,7 +2380,7 @@ private:
         const double viewLogicW = static_cast<double>(viewW) / dpi;
         const double availLogicW = (std::max)(740.0, (viewLogicW - kPageDeskPad * 2.0 - 14.0) / zm);
         return (prefs.layout == VerticalScoreLayout::PagedDorico)
-                   ? std::clamp(availLogicW, 820.0, 1180.0)
+                   ? std::clamp(availLogicW, 780.0, 1008.0)
                    : std::clamp(availLogicW, 820.0, 1400.0);
     }
 
@@ -2006,39 +2439,8 @@ private:
     }
 
     void DiscardDeviceResources() noexcept {
-        pdfRenderer_.DiscardD2DBitmaps();
         SafeRelease(brush_);
         SafeRelease(rt_);
-    }
-
-    void SyncPdfViewport(bool interactiveZoom) {
-        pdfRenderer_.UpdateViewport(
-            viewW_, viewH_, dpiScale_, prefs_.zoom,
-            prefs_.layout == VerticalScoreLayout::PagedDorico, interactiveZoom);
-        pdfRenderer_.SetScroll(scrollX_, scrollY_);
-    }
-
-    void SyncPdfPlayheadAndLoop() noexcept {
-        if (!pdfRenderer_.HasDocument() || !doc_ || doc_->measures.empty()) return;
-        if (playheadValid_ || playPosSec_ >= 0.0) {
-            const int mi = doc_->FindMeasureAtSec(playPosSec_);
-            const auto& m = doc_->measures[static_cast<size_t>(mi)];
-            const int tk = std::clamp(doc_->SecToTick(playPosSec_), m.startTick, m.endTick);
-            const double span = static_cast<double>((std::max)(1, m.endTick - m.startTick));
-            const double relU = std::clamp(static_cast<double>(tk - m.startTick) / span, 0.0, 1.0);
-            pdfRenderer_.UpdatePlayhead(mi, relU, isPlaying_);
-        }
-        if (loopEndSec_ > loopStartSec_ + 0.05) {
-            const int m1 = doc_->FindMeasureAtSec(loopStartSec_);
-            const int m2 = doc_->FindMeasureAtSec(loopEndSec_);
-            const auto& ma = doc_->measures[static_cast<size_t>(m1)];
-            const auto& mb = doc_->measures[static_cast<size_t>(m2)];
-            const double u1 = std::clamp((loopStartSec_ - ma.startSec) / (std::max)(1e-6, ma.endSec - ma.startSec), 0.0, 1.0);
-            const double u2 = std::clamp((loopEndSec_ - mb.startSec) / (std::max)(1e-6, mb.endSec - mb.startSec), 0.0, 1.0);
-            pdfRenderer_.SetLoopRange(true, m1, u1, m2, u2);
-        } else {
-            pdfRenderer_.SetLoopRange(false, 0, 0.0, 0, 0.0);
-        }
     }
 
     void ClearGlyphLayouts() noexcept {
@@ -2050,6 +2452,8 @@ private:
 
     void ClearBuckets() noexcept {
         SafeRelease(titleLayout_);
+        SafeRelease(subtitleLayout_);
+        SafeRelease(creditsLayout_);
         for (auto& pg : pages_) {
             SafeRelease(pg.numLayout);
         }
@@ -2072,14 +2476,34 @@ private:
         if (!dwriteFactory_) return;
         IDWriteFontCollection* col = nullptr;
         if (FAILED(dwriteFactory_->GetSystemFontCollection(&col)) || !col) return;
+        // 优先使用 MuseScore 4 官方 Leland SMuFL 音乐字体
         static constexpr const wchar_t* kCandidates[] = {
-            L"Bravura", L"Leland", L"Petaluma", L"MuseJazz", L"Gonville", L"Finale Maestro",
+            L"Leland", L"Bravura", L"Petaluma", L"MuseJazz", L"Gonville", L"Finale Maestro",
         };
         for (const wchar_t* name : kCandidates) {
             UINT32 idx = 0;
             BOOL exists = FALSE;
             if (SUCCEEDED(col->FindFamilyName(name, &idx, &exists)) && exists) {
                 smuflFont_ = name;
+                break;
+            }
+        }
+        // 优先匹配 MuseScore 4 官方文本字体 Edwin，其次 Georgia
+        serifFont_ = L"Georgia";
+        for (const wchar_t* name : {L"Edwin", L"Times New Roman", L"Georgia"}) {
+            UINT32 idx = 0;
+            BOOL exists = FALSE;
+            if (SUCCEEDED(col->FindFamilyName(name, &idx, &exists)) && exists) {
+                serifFont_ = name;
+                break;
+            }
+        }
+        cjkSerifFont_ = L"Microsoft YaHei UI";
+        for (const wchar_t* name : {L"SimSun", L"NSimSun", L"Microsoft YaHei UI"}) {
+            UINT32 idx = 0;
+            BOOL exists = FALSE;
+            if (SUCCEEDED(col->FindFamilyName(name, &idx, &exists)) && exists) {
+                cjkSerifFont_ = name;
                 break;
             }
         }
@@ -2131,8 +2555,9 @@ private:
                                            bool trimEllipsis = false) {
         if (!dwriteFactory_ || text.empty()) return nullptr;
         const bool hasNonAscii = ContainsNonAscii(text);
-        const std::wstring fam = hasNonAscii ? L"Microsoft YaHei UI"
-                                             : (serif ? L"Georgia" : L"Segoe UI");
+        const std::wstring fam = hasNonAscii
+                                     ? (serif ? cjkSerifFont_ : L"Microsoft YaHei UI")
+                                     : (serif ? serifFont_ : L"Segoe UI");
         const std::wstring loc = hasNonAscii ? L"zh-CN" : L"en-US";
         IDWriteTextFormat* fmt = GetFormat(fam, sizePx, bold, italic, align, loc, trimEllipsis);
         if (!fmt) return nullptr;
@@ -2341,6 +2766,12 @@ private:
                 rt_->DrawLine(D2D1::Point2F(l.x1, l.y1), D2D1::Point2F(l.x2, l.y2), brush_, l.thickness);
             }
         }
+        if (!sys.boxes.empty()) {
+            brush_->SetColor(pal.ink);
+            for (const auto& bx : sys.boxes) {
+                rt_->DrawRectangle(D2D1::RectF(bx.left, bx.top, bx.right, bx.bottom), brush_, bx.thickness);
+            }
+        }
 
         // 2. 总谱方括号 & 预编译钢琴大括号
         for (const auto& bk : sys.brackets) DrawSystemBracket(bk, pal);
@@ -2359,7 +2790,7 @@ private:
             rt_->FillGeometry(sys.tieGeo, brush_);
         }
 
-        // 4. 预编译静态符头（2 次 Geometry 合批绘制，彻底消除逐符头 SetTransform）
+        // 4. 符头与附点绘制（优先使用 Leland SMuFL 出版书法符头，无 SMuFL 时回退预编译几何合批）
         brush_->SetColor(pal.ink);
         if (sys.filledHeadsGeo) {
             rt_->FillGeometry(sys.filledHeadsGeo, brush_);
@@ -2367,13 +2798,31 @@ private:
         if (sys.hollowHeadsGeo) {
             rt_->DrawGeometry(sys.hollowHeadsGeo, brush_, sys.hollowStrokeW);
         }
-        // 仅在播放时叠加高亮当前发声的少数音符
-        if (isPlaying_) {
+        if (!smuflFont_.empty()) {
+            rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            bool curSoundingColor = false;
+            brush_->SetColor(pal.ink);
+            for (const auto& nh : sys.heads) {
+                if (nh.isDot) continue;
+                const bool sounding = isPlaying_ && (curTick_ >= nh.onsetTick && curTick_ < nh.endTick);
+                if (sounding != curSoundingColor) {
+                    curSoundingColor = sounding;
+                    brush_->SetColor(sounding ? pal.soundingNote : pal.ink);
+                }
+                const wchar_t* glyph = (nh.headKind == 0) ? L"\xE0A2" : ((nh.headKind == 1) ? L"\xE0A3" : L"\xE0A4");
+                const float gsz = (nh.glyphSize > 1.0f) ? nh.glyphSize : static_cast<float>(kStaffH * scale_);
+                if (const auto* entry = GetGlyphLayout(smuflFont_, glyph, gsz)) {
+                    const float dx = nh.cx - entry->width * 0.5f;
+                    const float dy = nh.cy - entry->baseline;
+                    rt_->DrawTextLayout(D2D1::Point2F(dx, dy), entry->layout, brush_, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+            }
+        } else if (isPlaying_) {
             D2D1_MATRIX_3X2_F baseTf{};
             bool tfSaved = false;
             brush_->SetColor(pal.soundingNote);
             for (const auto& nh : sys.heads) {
-                if (curTick_ < nh.onsetTick || curTick_ >= nh.endTick) continue;
+                if (nh.isDot || curTick_ < nh.onsetTick || curTick_ >= nh.endTick) continue;
                 if (!tfSaved) {
                     rt_->GetTransform(&baseTf);
                     tfSaved = true;
@@ -2529,14 +2978,19 @@ private:
                 }
             }
             if (!sys.heads.empty()) {
+                const bool useSmuflHeads = !smuflFont_.empty();
                 bool hasFilled = false;
                 bool hasHollow = false;
                 for (const auto& nh : sys.heads) {
-                    if (nh.hollow) {
-                        hasHollow = true;
-                        sys.hollowStrokeW = (std::max)(1.4f, nh.ry * 0.45f);
-                    } else {
+                    if (nh.isDot) {
                         hasFilled = true;
+                    } else if (!useSmuflHeads) {
+                        if (nh.hollow) {
+                            hasHollow = true;
+                            sys.hollowStrokeW = (std::max)(1.4f, nh.ry * 0.45f);
+                        } else {
+                            hasFilled = true;
+                        }
                     }
                 }
                 if (hasFilled) {
@@ -2545,8 +2999,9 @@ private:
                         ID2D1GeometrySink* sink = nullptr;
                         if (SUCCEEDED(geo->Open(&sink)) && sink) {
                             for (const auto& nh : sys.heads) {
-                                if (!nh.hollow) {
-                                    AddRotatedEllipseToSink(sink, nh.cx, nh.cy, nh.rx, nh.ry, -22.0f, D2D1_FIGURE_BEGIN_FILLED);
+                                if (nh.isDot || (!useSmuflHeads && !nh.hollow)) {
+                                    AddRotatedEllipseToSink(sink, nh.cx, nh.cy, nh.rx, nh.ry,
+                                                            nh.isDot ? 0.0f : -22.0f, D2D1_FIGURE_BEGIN_FILLED);
                                 }
                             }
                             sink->Close();
@@ -2563,7 +3018,7 @@ private:
                         ID2D1GeometrySink* sink = nullptr;
                         if (SUCCEEDED(geo->Open(&sink)) && sink) {
                             for (const auto& nh : sys.heads) {
-                                if (nh.hollow) {
+                                if (!nh.isDot && nh.hollow) {
                                     AddRotatedEllipseToSink(sink, nh.cx, nh.cy, nh.rx, nh.ry, -22.0f, D2D1_FIGURE_BEGIN_HOLLOW);
                                 }
                             }
@@ -2606,6 +3061,9 @@ private:
             ClearGlyphLayouts();
         }
         titleW_ = ReaperBridge::Utf8ToWide(doc_->title);
+        subtitleW_ = ReaperBridge::Utf8ToWide(doc_->subtitle);
+        creditsW_ = ReaperBridge::Utf8ToWide(doc_->credits);
+        const std::wstring tempoExprW = ReaperBridge::Utf8ToWide(doc_->tempoExpression);
 
         // 收集可见乐器轨
         std::vector<const LiveTrackPart*> activeTracks;
@@ -2616,7 +3074,7 @@ private:
             for (const auto& t : doc_->tracks) activeTracks.push_back(&t);
         }
 
-        // 计算每条乐器在系统内的相对 Y 布局（结合极端上下加线/向上符干/歌词/踏板动态分层，彻底消除文本遮挡）
+        // 计算每条乐器在系统内的相对 Y 布局（结合极端上下加线/向上符干/指法/歌词/踏板动态分层）
         struct TrackSlotLayout {
             const LiveTrackPart* track = nullptr;
             double topOff = 0.0;
@@ -2631,56 +3089,63 @@ private:
         const bool hasChords = prefs_.showChords && !doc_->chords.empty();
         const bool hasMarkers = !doc_->markers.empty();
 
-        // 预扫描第 0 轨向上伸出高度（上加线 + 向上连杠/符干），决定和弦与段落标记的安全高度
+        // 预扫描第 0 轨向上伸出高度（上加线 + 向上连杠/符干 + 指法），决定和弦与方框段落标记的安全高度
         double topTrackUpReach = 14.0;
         if (!activeTracks.empty()) {
             const auto* tr0 = activeTracks.front();
             const std::string topClef0 = tr0->isGrandStaff ? "G" : tr0->clef;
             const double midRelY = kLineGap * 2.0;
+            bool topHasFinger = false;
             for (const auto& n : tr0->notes) {
                 if (n.staff != 0 || topClef0 == "PERC") continue;
+                if (prefs_.showFingerings && !n.finger.empty()) topHasFinger = true;
                 const auto [dia, _alt] = SpellMidi(n.midi, doc_->keyFifths);
                 const double relY = DiatonicToStaffY(dia, topClef0, 0.0);
                 if (relY < 0.0) {
                     topTrackUpReach = (std::max)(topTrackUpReach, -relY + 10.0);
                 }
-                // 中线以下音符符干向上，或复音/短音符连杠向上可伸出顶线
                 if (relY > midRelY + 0.5) {
                     const double stemTopRel = relY - 26.0;
                     if (stemTopRel < 0.0) {
                         topTrackUpReach = (std::max)(topTrackUpReach, -stemTopRel + 4.0);
                     }
                 } else if (n.durTick <= static_cast<int>(kTPQ * 0.62) && relY >= kLineGap * 0.5) {
-                    // 短音符编组可能被同组低音拖成向上连杠，预留安全高度
                     const double estBeamTop = relY - 24.0;
                     if (estBeamTop < 0.0) {
                         topTrackUpReach = (std::max)(topTrackUpReach, -estBeamTop + 4.0);
                     }
                 }
             }
+            if (topHasFinger) topTrackUpReach += 14.0;
         }
-        topTrackUpReach = std::clamp(topTrackUpReach, 14.0, 34.0);
-        const double chordAboveStaff = topTrackUpReach + 16.0;
-        const double markerAboveStaff = chordAboveStaff + (hasChords ? 17.0 : 4.0);
+        topTrackUpReach = std::clamp(topTrackUpReach, 12.0, 36.0);
+        const double chordAboveStaff = topTrackUpReach + 14.0;
+        const double markerAboveStaff = chordAboveStaff + (hasChords ? 22.0 : 6.0);
 
         double curOff = (hasChords || hasMarkers)
                             ? (markerAboveStaff + 6.0)
-                            : (topTrackUpReach + 16.0);
+                            : (topTrackUpReach + 14.0);
         bool anyGrandStaff = false;
+        bool prevTrackHasLyrics = false;
 
         for (size_t i = 0; i < activeTracks.size(); ++i) {
             const auto* tr = activeTracks[i];
             if (tr->isGrandStaff) anyGrandStaff = true;
 
-            // 预扫描轨道上下加线极值与歌词/踏板占用，确保上下轨之间也留足安全空白
             double maxAboveTopStaff = 0.0;
             double maxBelowBottomStaff = 0.0;
             bool trHasLyrics = false;
+            bool trHasTopFingers = false;
+            bool trHasBotFingers = false;
             const std::string topClef = tr->isGrandStaff ? "G" : tr->clef;
             const std::string botClef = tr->isGrandStaff ? "F" : tr->clef;
             const int botStaffIdx = tr->isGrandStaff ? 1 : 0;
             for (const auto& n : tr->notes) {
                 if (prefs_.showLyrics && !n.lyric.empty()) trHasLyrics = true;
+                if (prefs_.showFingerings && !n.finger.empty()) {
+                    if (n.staff == 0) trHasTopFingers = true;
+                    if (n.staff == botStaffIdx) trHasBotFingers = true;
+                }
                 if (n.staff == 0 && topClef != "PERC") {
                     const auto [dia, _alt] = SpellMidi(n.midi, doc_->keyFifths);
                     const double relY = DiatonicToStaffY(dia, topClef, 0.0);
@@ -2697,12 +3162,14 @@ private:
                 }
             }
             if (i > 0) {
-                const double extraHigh = std::clamp(maxAboveTopStaff, 0.0, 26.0);
-                if (extraHigh > 8.0) {
-                    curOff += (extraHigh - 8.0);
+                double extraHigh = std::clamp(maxAboveTopStaff, 0.0, 22.0);
+                if (trHasTopFingers) extraHigh += prevTrackHasLyrics ? 22.0 : 16.0;
+                if (extraHigh > 6.0) {
+                    curOff += (extraHigh - 6.0);
                 }
             }
-            const double extraLow = std::clamp(maxBelowBottomStaff, 0.0, 38.0);
+            double extraLow = std::clamp(maxBelowBottomStaff, 0.0, 32.0);
+            if (tr->isGrandStaff && trHasBotFingers) extraLow += 16.0;
             const bool trHasPedals = prefs_.showPedals && !tr->pedals.empty();
             const bool trHasDynamics = prefs_.showDynamics && !tr->dynamics.empty();
 
@@ -2713,7 +3180,6 @@ private:
             if (tr->isGrandStaff) {
                 double grandInnerGap = kGrandInnerGap;
                 if (trHasDynamics) {
-                    // 仅按力度记号邻近的右手下加线与左手上加线按需扩距，避免孤立极值过度拉大谱表
                     for (const auto& [dtk, _dtxt] : tr->dynamics) {
                         double rhLow = 0.0;
                         double lhHigh = 0.0;
@@ -2730,28 +3196,27 @@ private:
                             }
                         }
                         if (rhLow > 0.0 || lhHigh > 0.0) {
-                            grandInnerGap = (std::max)(grandInnerGap, rhLow + lhHigh + 24.0);
+                            grandInnerGap = (std::max)(grandInnerGap, rhLow + lhHigh + 22.0);
                         }
                     }
-                    grandInnerGap = std::clamp(grandInnerGap, kGrandInnerGap, 84.0);
+                    grandInnerGap = std::clamp(grandInnerGap, kGrandInnerGap, 76.0);
                 }
                 sl.staff1Off = curOff + kStaffH + grandInnerGap;
                 sl.bottomOff = sl.staff1Off + kStaffH;
-                // 钢琴大谱表力度按出版规范居中排在高低音谱表之间，远离左手低音与踏板
                 sl.dynamicOff = sl.staff0Off + kStaffH + (grandInnerGap - 14.0) * 0.5;
             } else {
                 sl.bottomOff = sl.staff0Off + kStaffH;
-                sl.dynamicOff = sl.bottomOff + (std::max)(8.0, extraLow + 6.0);
+                sl.dynamicOff = sl.bottomOff + (std::max)(8.0, extraLow + 5.0);
             }
 
-            double nextBelow = sl.bottomOff + (std::max)(12.0, extraLow + 8.0);
+            double nextBelow = sl.bottomOff + (std::max)(11.0, extraLow + 6.0);
             if (!tr->isGrandStaff && trHasDynamics) {
                 sl.dynamicOff = nextBelow;
-                nextBelow += 16.0;
+                nextBelow += 15.0;
             }
             sl.lyricOff = nextBelow;
             if (trHasLyrics) {
-                nextBelow += 18.0;
+                nextBelow += 17.0;
             }
             sl.pedalOff = nextBelow;
             if (trHasPedals) {
@@ -2759,30 +3224,64 @@ private:
             }
 
             slots.push_back(sl);
-            curOff = (std::max)(sl.bottomOff + kTrackStaffGap, nextBelow + 24.0);
+            prevTrackHasLyrics = trHasLyrics;
+            curOff = (std::max)(sl.bottomOff + kTrackStaffGap, nextBelow + 18.0);
         }
         const double sysInnerH = slots.empty() ? kStaffH : (slots.back().bottomOff - slots.front().topOff);
         const double sysTotalH = slots.empty() ? 100.0 : (curOff - 6.0);
 
-        // 估算纸张逻辑宽度（先按 dpiScale_ 折算为逻辑像素，杜绝高分屏双重放大）
+        // MuseScore 4 标准 A4 纸张比例 (210:297 ≈ 1.4142)
         const double pageLogicW = ComputePageLogicW(viewW_, dpiScale_, prefs_);
         lastPageLogicW_ = pageLogicW;
-        const double contentW = pageLogicW - kPageMarginLeft - kPageMarginRight;
         const double pageLogicH = (prefs_.layout == VerticalScoreLayout::PagedDorico)
-                                      ? (std::max)(pageLogicW * 1.28, sysTotalH + kPageMarginTop + kPageMarginBottom + 76.0)
+                                      ? (std::max)(pageLogicW * 1.4142, sysTotalH + kPageMarginTop + kPageMarginBottom + 84.0)
                                       : 1e9;
 
-        // 预先将音符量化、按小节边界与非标准复合时值切分为 DisplayNoteSeg，并计算各谱表休止符
+        // 预索引和弦与段落标记到小节（同时用于和声感知临时升降号拼写）
         const int numMeasures = static_cast<int>(doc_->measures.size());
+        std::vector<std::vector<const ScoreChordSymbol*>> chordsByMeasure(static_cast<size_t>(numMeasures));
+        for (const auto& c : doc_->chords) {
+            if (c.measureIndex >= 0 && c.measureIndex < numMeasures) {
+                chordsByMeasure[static_cast<size_t>(c.measureIndex)].push_back(&c);
+            }
+        }
+        std::vector<std::string> inheritedChordAtMeasureStart(static_cast<size_t>(numMeasures));
+        {
+            std::string curCh;
+            for (int mi = 0; mi < numMeasures; ++mi) {
+                inheritedChordAtMeasureStart[static_cast<size_t>(mi)] = curCh;
+                const auto& cl = chordsByMeasure[static_cast<size_t>(mi)];
+                if (!cl.empty()) curCh = cl.back()->symbol;
+            }
+        }
+        auto findActiveChordAt = [&](int mi, int absTick) -> const std::string& {
+            const auto& cl = chordsByMeasure[static_cast<size_t>(mi)];
+            for (auto it = cl.rbegin(); it != cl.rend(); ++it) {
+                if ((*it)->tick <= absTick + kTPQ / 16) return (*it)->symbol;
+            }
+            return inheritedChordAtMeasureStart[static_cast<size_t>(mi)];
+        };
+        std::vector<std::vector<const ScoreMarker*>> markersByMeasure(static_cast<size_t>(numMeasures));
+        for (const auto& mk : doc_->markers) {
+            if (mk.measureIndex >= 0 && mk.measureIndex < numMeasures) {
+                markersByMeasure[static_cast<size_t>(mk.measureIndex)].push_back(&mk);
+            }
+        }
+
+        // 预先将音符量化、按小节边界与非标准复合时值切分为 DisplayNoteSeg，并保留原谱拼写、双声部与指法
         struct DisplayNoteSeg {
             int onsetTick = 0;
             int durTick = 0;
             int midi = 60;
+            int8_t spelledStep = -1;
+            int8_t spelledAlter = 0;
             int staff = 0;
+            int voiceSlot = 0;
             bool isGrace = false;
             bool tieLeft = false;
             bool tieRight = false;
             std::string lyric;
+            std::string finger;
             NoteValue nv{};
         };
 
@@ -2822,9 +3321,13 @@ private:
                     seg.onsetTick = gTick;
                     seg.durTick = kTPQ / 4;
                     seg.midi = n.midi;
+                    seg.spelledStep = n.spelledStep;
+                    seg.spelledAlter = n.spelledAlter;
                     seg.staff = st;
+                    seg.voiceSlot = n.voiceSlot;
                     seg.isGrace = true;
                     seg.lyric = n.lyric;
+                    seg.finger = n.finger;
                     seg.nv = NoteValue{16, 0, 2, false, true, kTPQ / 4};
                     segsByTrackMeasure[ti][static_cast<size_t>(gMi)].push_back(std::move(seg));
                     continue;
@@ -2855,16 +3358,22 @@ private:
                         seg.onsetTick = cur;
                         seg.durTick = pd;
                         seg.midi = n.midi;
+                        seg.spelledStep = n.spelledStep;
+                        seg.spelledAlter = n.spelledAlter;
                         seg.staff = st;
+                        seg.voiceSlot = n.voiceSlot;
                         seg.nv = ClassifyNoteDuration(pd);
                         pieces.emplace_back(mi, std::move(seg));
                         cur += pd;
                     }
                 }
                 for (size_t pi = 0; pi < pieces.size(); ++pi) {
-                    pieces[pi].second.tieLeft = (pi > 0);
-                    pieces[pi].second.tieRight = (pi + 1 < pieces.size());
-                    if (pi == 0) pieces[pi].second.lyric = n.lyric;
+                    pieces[pi].second.tieLeft = (pi > 0) || (n.hasExplicitTies && pi == 0 && n.explicitTieStop);
+                    pieces[pi].second.tieRight = (pi + 1 < pieces.size()) || (n.hasExplicitTies && pi + 1 == pieces.size() && n.explicitTieStart);
+                    if (pi == 0) {
+                        pieces[pi].second.lyric = n.lyric;
+                        pieces[pi].second.finger = n.finger;
+                    }
                     segsByTrackMeasure[ti][static_cast<size_t>(pieces[pi].first)].push_back(std::move(pieces[pi].second));
                 }
             }
@@ -2874,6 +3383,7 @@ private:
                 std::sort(list.begin(), list.end(), [](const DisplayNoteSeg& a, const DisplayNoteSeg& b) {
                     if (a.onsetTick != b.onsetTick) return a.onsetTick < b.onsetTick;
                     if (a.isGrace != b.isGrace) return a.isGrace > b.isGrace;
+                    if (a.voiceSlot != b.voiceSlot) return a.voiceSlot < b.voiceSlot;
                     const int ka = (a.nv.baseType == 1) ? 0 : (a.nv.hollow ? 1 : 2);
                     const int kb = (b.nv.baseType == 1) ? 0 : (b.nv.hollow ? 1 : 2);
                     if (ka != kb) return ka < kb;
@@ -2883,19 +3393,27 @@ private:
                 const auto& m = doc_->measures[static_cast<size_t>(mi)];
                 const int mTicks = (std::max)(1, m.endTick - m.startTick);
                 for (int st = 0; st < scnt; ++st) {
-                    bool hasAny = false;
+                    bool hasAnyV0 = false;
+                    bool hasAnyAll = false;
+                    for (const auto& seg : list) {
+                        if (seg.staff != st || seg.isGrace) continue;
+                        hasAnyAll = true;
+                        if (seg.voiceSlot == 0) hasAnyV0 = true;
+                    }
+                    if (!hasAnyAll) continue;
+                    const int restVoiceFilter = hasAnyV0 ? 0 : -1;
                     int coveredUntil = m.startTick;
                     auto& rOut = restsByTrackMeasureStaff[ti][static_cast<size_t>(mi)][static_cast<size_t>(st)];
                     for (const auto& seg : list) {
                         if (seg.staff != st || seg.isGrace) continue;
-                        hasAny = true;
+                        if (restVoiceFilter >= 0 && seg.voiceSlot != restVoiceFilter) continue;
                         if (seg.onsetTick > coveredUntil) {
                             FillGapWithRests(coveredUntil - m.startTick, seg.onsetTick - m.startTick,
                                              mTicks, m.num, m.den, m.startTick, rOut);
                         }
                         coveredUntil = (std::max)(coveredUntil, seg.onsetTick + seg.durTick);
                     }
-                    if (hasAny && coveredUntil < m.endTick) {
+                    if (coveredUntil < m.endTick) {
                         FillGapWithRests(coveredUntil - m.startTick, mTicks,
                                          mTicks, m.num, m.den, m.startTick, rOut);
                     }
@@ -2903,17 +3421,17 @@ private:
             }
         }
 
-        // 按全总谱共享时间槽预计算每小节的光学水平间距（确保多轨对齐、紧凑且不挤压十六分音符/歌词/附点）
+        // 按全总谱共享时间槽预计算每小节的光学水平间距
         struct SlotNeed {
             double left = 0.0;
             double right = 0.0;
         };
         struct MeasureSpacing {
             bool isEmpty = true;
-            double leftPad = 10.0;
-            double rightPad = 6.0;
+            double leftPad = 12.0;
+            double rightPad = 8.0;
             double sumSegW = 0.0;
-            double naturalW = 68.0;
+            double naturalW = 84.0;
             std::vector<int> ticks;
             std::vector<double> segW;
         };
@@ -2942,18 +3460,19 @@ private:
                         sn.left = (std::max)(sn.left, 14.0);
                         continue;
                     }
-                    sn.left = (std::max)(sn.left, 5.8);
-                    sn.right = (std::max)(sn.right, seg.nv.baseType == 1 ? 6.8 : 5.8);
+                    sn.left = (std::max)(sn.left, 6.2);
+                    sn.right = (std::max)(sn.right, seg.nv.baseType == 1 ? 7.2 : 6.2);
                     if (seg.nv.dots > 0) {
-                        sn.right = (std::max)(sn.right, 13.5 + static_cast<double>(seg.nv.dots - 1) * 4.5);
+                        sn.right = (std::max)(sn.right, 14.0 + static_cast<double>(seg.nv.dots - 1) * 4.5);
                     }
                     if (seg.nv.beamCount > 0) {
-                        sn.right = (std::max)(sn.right, 9.0);
+                        sn.right = (std::max)(sn.right, 9.5);
                     }
                     if (clef != "PERC") {
-                        const auto [dia, alt] = SpellMidi(seg.midi, doc_->keyFifths);
+                        const ChordSpellHint hint = BuildChordSpellHint(findActiveChordAt(mi, seg.onsetTick), doc_->keyFifths);
+                        const auto [dia, alt] = SpellMidiContextual(seg.midi, seg.spelledStep, seg.spelledAlter, doc_->keyFifths, hint);
                         if (prevTick[st] == seg.onsetTick && std::abs(dia - prevDia[st]) <= 1) {
-                            sn.right = (std::max)(sn.right, 14.0);
+                            sn.right = (std::max)(sn.right, 14.5);
                         }
                         prevTick[st] = seg.onsetTick;
                         prevDia[st] = dia;
@@ -2961,20 +3480,20 @@ private:
                         const int curAlt = accSim[st].count(dia) ? accSim[st][dia] : KeyDefaultAlter(step, doc_->keyFifths);
                         if (alt != curAlt) {
                             accSim[st][dia] = alt;
-                            sn.left = (std::max)(sn.left, 15.5);
+                            sn.left = (std::max)(sn.left, 16.0);
                         }
                     }
                     if (prefs_.showLyrics && !seg.lyric.empty()) {
                         const double lw = EstimateLyricWidth(ReaperBridge::Utf8ToWide(seg.lyric));
-                        sn.left = (std::max)(sn.left, lw * 0.5 + 1.0);
-                        sn.right = (std::max)(sn.right, lw * 0.5 + 1.0);
+                        sn.left = (std::max)(sn.left, lw * 0.5 + 1.5);
+                        sn.right = (std::max)(sn.right, lw * 0.5 + 1.5);
                     }
                 }
                 for (int st = 0; st < scnt; ++st) {
                     for (const auto& r : restsByTrackMeasureStaff[ti][static_cast<size_t>(mi)][static_cast<size_t>(st)]) {
                         auto& sn = slotMap[r.onsetTick];
-                        sn.left = (std::max)(sn.left, 5.2);
-                        sn.right = (std::max)(sn.right, r.dots > 0 ? 11.5 : 5.2);
+                        sn.left = (std::max)(sn.left, 5.5);
+                        sn.right = (std::max)(sn.right, r.dots > 0 ? 12.0 : 5.5);
                     }
                 }
             }
@@ -2987,19 +3506,19 @@ private:
                 needs.push_back(nd);
             }
             if (ms.isEmpty || ms.ticks.size() < 2) {
-                ms.naturalW = 68.0;
+                ms.naturalW = 84.0;
             } else {
                 ms.segW.resize(ms.ticks.size() - 1);
                 ms.sumSegW = 0.0;
                 for (size_t k = 0; k + 1 < ms.ticks.size(); ++k) {
                     const double optW = ComputeOpticalSegWidth(ms.ticks[k + 1] - ms.ticks[k]);
-                    const double minW = needs[k].right + needs[k + 1].left + 2.5;
+                    const double minW = needs[k].right + needs[k + 1].left + 3.0;
                     ms.segW[k] = (std::max)(optW, minW);
                     ms.sumSegW += ms.segW[k];
                 }
-                ms.leftPad = (std::max)(11.0, needs.front().left + 5.0);
-                ms.rightPad = 6.0;
-                ms.naturalW = std::clamp(ms.leftPad + ms.sumSegW + ms.rightPad, 96.0, 440.0);
+                ms.leftPad = (std::max)(12.0, needs.front().left + 6.0);
+                ms.rightPad = 8.0;
+                ms.naturalW = std::clamp(ms.leftPad + ms.sumSegW + ms.rightPad, 118.0, 480.0);
             }
         }
 
@@ -3011,56 +3530,64 @@ private:
                  doc_->measures[static_cast<size_t>(mi)].den != doc_->measures[static_cast<size_t>(mi - 1)].den);
         }
 
-        const double keySigW = static_cast<double>(std::abs(doc_->keyFifths)) * 7.5 + (doc_->keyFifths != 0 ? 6.0 : 0.0);
-        const double baseSysHeaderW = 34.0 + keySigW;
+        const double keySigW = static_cast<double>(std::abs(doc_->keyFifths)) * 7.8 + (doc_->keyFifths != 0 ? 7.0 : 0.0);
+        const double baseSysHeaderW = 40.0 + keySigW;
 
         auto measureLeadW = [&](int mi, bool isFirstInSys) noexcept -> double {
             const bool ts = measureShowsTs[static_cast<size_t>(mi)];
-            if (isFirstInSys) return baseSysHeaderW + (ts ? 22.0 : 8.0);
-            return ts ? 26.0 : 8.0;
+            const double repExtra = doc_->measures[static_cast<size_t>(mi)].startRepeat ? 12.0 : 0.0;
+            if (isFirstInSys) return baseSysHeaderW + (ts ? 25.0 : 8.0) + repExtra;
+            return (ts ? 28.0 : 8.0) + repExtra;
         };
+
+        bool hasExplicitLineBreaks = false;
+        for (const auto& m : doc_->measures) {
+            if (m.lineBreakAfter || m.pageBreakAfter) {
+                hasExplicitLineBreaks = true;
+                break;
+            }
+        }
 
         struct SysSpan {
             int firstM = 0;
             int lastM = 0;
+            bool pageBreakAfter = false;
             std::vector<double> weights;
         };
         std::vector<SysSpan> sysSpans;
         int mCursor = 0;
         while (mCursor < numMeasures) {
+            const double curSysW = pageLogicW - (sysSpans.empty() ? kPageMarginLeftFirst : kPageMarginLeft) - kPageMarginRight;
             SysSpan sp;
             sp.firstM = mCursor;
             double accW = 0.0;
             int count = 0;
             int nonEmptyCount = 0;
             while (mCursor < numMeasures) {
+                const auto& curM = doc_->measures[static_cast<size_t>(mCursor)];
                 const auto& ms = measureSpacings[static_cast<size_t>(mCursor)];
                 const double w = ms.naturalW;
                 const double lead = measureLeadW(mCursor, count == 0);
-                const int maxBars = (nonEmptyCount <= 1) ? 8 : 6;
-                if (count > 0 && (accW + lead + w > contentW || count >= maxBars)) break;
+                const int maxBars = (nonEmptyCount <= 1) ? 5 : 4;
+                if (count > 0 && (accW + lead + w > curSysW || count >= maxBars)) break;
                 accW += lead + w;
                 sp.weights.push_back(w);
                 ++count;
                 if (!ms.isEmpty) ++nonEmptyCount;
                 ++mCursor;
+                if (curM.pageBreakAfter) {
+                    sp.pageBreakAfter = true;
+                    break;
+                }
+                if (curM.lineBreakAfter) {
+                    break;
+                }
+                if (!hasExplicitLineBreaks && curM.endDoubleBarline && count >= 2) {
+                    break;
+                }
             }
             sp.lastM = mCursor - 1;
             sysSpans.push_back(std::move(sp));
-        }
-
-        // 预索引和弦与段落标记到小节
-        std::vector<std::vector<const ScoreChordSymbol*>> chordsByMeasure(static_cast<size_t>(numMeasures));
-        for (const auto& c : doc_->chords) {
-            if (c.measureIndex >= 0 && c.measureIndex < numMeasures) {
-                chordsByMeasure[static_cast<size_t>(c.measureIndex)].push_back(&c);
-            }
-        }
-        std::vector<std::vector<const ScoreMarker*>> markersByMeasure(static_cast<size_t>(numMeasures));
-        for (const auto& mk : doc_->markers) {
-            if (mk.measureIndex >= 0 && mk.measureIndex < numMeasures) {
-                markersByMeasure[static_cast<size_t>(mk.measureIndex)].push_back(&mk);
-            }
         }
 
         // 开始分页排版每个 System（所有逻辑坐标经 Z 统一映射到物理像素）
@@ -3068,7 +3595,11 @@ private:
 
         int curPage = 1;
         double pageTopY = kPageDeskPad;
-        double curY = pageTopY + kPageMarginTop + (titleW_.empty() ? 8.0 : 42.0);
+        double headerExtraH = 4.0;
+        if (!titleW_.empty()) headerExtraH += 34.0;
+        if (!subtitleW_.empty()) headerExtraH += 20.0;
+        if (!creditsW_.empty()) headerExtraH += 18.0;
+        double curY = pageTopY + kPageMarginTop + headerExtraH;
         const double pageLeftX = kPageDeskPad;
         const double pageRightX = pageLeftX + pageLogicW;
 
@@ -3076,9 +3607,25 @@ private:
             pages_.push_back(PageRect{curPage, Z(pageLeftX), Z(pageTopY), Z(pageRightX), Z(bottomY)});
         };
 
+        auto emitRehearsalBox = [&](SystemBucket& bkt, const std::string& name, double x, double y) -> double {
+            const std::wstring wName = ReaperBridge::Utf8ToWide(name);
+            double estW = 0.0;
+            for (wchar_t ch : wName) estW += (ch > 0x7F) ? 13.5 : 8.0;
+            const double boxW = (std::max)(30.0, estW) + 12.0;
+            const double boxH = 21.0;
+            bkt.boxes.push_back(BoxItem{
+                Z(x), Z(y - 2.0), Z(x + boxW), Z(y + boxH - 2.0), (std::max)(1.0f, Z(1.15))
+            });
+            bkt.texts.push_back(TextItem{
+                wName, Z(x), Z(y), Z(boxW), (std::max)(11.5f, Z(13.0)), 1, true, false, true, 0, false, nullptr,
+            });
+            return boxW;
+        };
+
         for (size_t sIdx = 0; sIdx < sysSpans.size(); ++sIdx) {
+            const bool prevForcedPageBreak = (sIdx > 0 && sysSpans[sIdx - 1].pageBreakAfter);
             if (prefs_.layout == VerticalScoreLayout::PagedDorico &&
-                sIdx > 0 && (curY + sysTotalH + kPageMarginBottom > pageTopY + pageLogicH)) {
+                sIdx > 0 && (prevForcedPageBreak || (curY + sysTotalH + kPageMarginBottom > pageTopY + pageLogicH))) {
                 finishPage(pageTopY + pageLogicH);
                 ++curPage;
                 pageTopY = pageTopY + pageLogicH + kPageGapY;
@@ -3087,21 +3634,22 @@ private:
 
             const auto& sp = sysSpans[sIdx];
             SystemBucket bucket;
-            const double sysLeft = pageLeftX + kPageMarginLeft;
+            const bool showPartNames = (sIdx == 0);
+            const double curLeftMargin = showPartNames ? kPageMarginLeftFirst : kPageMarginLeft;
+            const double sysLeft = pageLeftX + curLeftMargin;
             const double sysRight = pageRightX - kPageMarginRight;
             const double sysTopStaffY = curY + slots.front().staff0Off;
             const double sysBotStaffY = curY + slots.back().bottomOff;
             bucket.minY = Z(curY - 26.0);
-            bucket.maxY = Z(curY + sysTotalH + 18.0);
+            bucket.maxY = Z(curY + sysTotalH + 20.0);
             bucket.contentTop = Z(curY);
             bucket.contentBottom = Z(curY + sysTotalH);
 
-            // 1. 绘制本系统所有五线谱线、左端连谱线、总谱方括号、钢琴大括号、乐器名、谱号与调号
-            if (activeTracks.size() >= 2) {
-                const double bracketX = anyGrandStaff ? (sysLeft - 16.0) : (sysLeft - 7.0);
-                bucket.brackets.push_back(BracketItem{Z(bracketX), Z(sysTopStaffY), Z(sysBotStaffY)});
+            // 1. 绘制本系统五线谱线、左端连谱线、钢琴大括号、首行乐器名、谱号与调号（遵循 MuseScore 4 出版规范）
+            if (activeTracks.size() >= 3 && !anyGrandStaff) {
+                bucket.brackets.push_back(BracketItem{Z(sysLeft - 7.0), Z(sysTopStaffY), Z(sysBotStaffY)});
             }
-            bucket.lines.push_back(LineItem{Z(sysLeft), Z(sysTopStaffY), Z(sysLeft), Z(sysBotStaffY), (std::max)(1.2f, Z(1.4)), false});
+            bucket.lines.push_back(LineItem{Z(sysLeft), Z(sysTopStaffY), Z(sysLeft), Z(sysBotStaffY), (std::max)(1.0f, Z(1.2)), false});
 
             for (const auto& sl : slots) {
                 const double s0Y = curY + sl.staff0Off;
@@ -3119,34 +3667,36 @@ private:
                     bucket.braces.push_back(BraceItem{Z(sysLeft - 2.0), Z(s0Y), Z(s1Y + kStaffH)});
                 }
 
-                // 左侧乐器名称（右对齐 + 省略号裁切，中文字体清晰可读并自动避让总谱括号）
-                const double labelMidY = curY + (sl.topOff + sl.bottomOff) * 0.5 - 8.5;
-                const double labelRightPad = anyGrandStaff ? 30.0 : 20.0;
-                bucket.texts.push_back(TextItem{
-                    ReaperBridge::Utf8ToWide(sl.track->name),
-                    Z(pageLeftX + 6.0), Z(labelMidY), Z(kPageMarginLeft - labelRightPad),
-                    (std::max)(11.5f, Z(12.5)), 2, false, false, false, 0, true, nullptr,
-                });
+                // 左侧乐器名称仅在第 1 行显示（与 MuseScore 4 出版 PDF 一致，第 2 行起无重复乐器名且全幅对齐）
+                if (showPartNames) {
+                    const double labelMidY = curY + (sl.topOff + sl.bottomOff) * 0.5 - 8.0;
+                    const double labelRightPad = anyGrandStaff ? 22.0 : 14.0;
+                    bucket.texts.push_back(TextItem{
+                        ReaperBridge::Utf8ToWide(sl.track->name),
+                        Z(pageLeftX + 6.0), Z(labelMidY), Z(curLeftMargin - labelRightPad),
+                        (std::max)(11.0f, Z(12.2)), 2, false, false, true, 0, true, nullptr,
+                    });
+                }
 
                 // 谱号与调号
                 auto emitClefAndKey = [&](const std::string& clef, double stY) {
                     if (!smuflFont_.empty()) {
                         if (clef == "F") {
-                            bucket.glyphs.push_back(GlyphItem{L"\xE062", Z(sysLeft + 6.0), Z(stY + kLineGap * 1.0), Z(kStaffH), false, false});
+                            bucket.glyphs.push_back(GlyphItem{L"\xE062", Z(sysLeft + 5.5), Z(stY + kLineGap * 1.0), Z(kStaffH), false, false});
                         } else if (clef == "F8vb") {
-                            bucket.glyphs.push_back(GlyphItem{L"\xE064", Z(sysLeft + 6.0), Z(stY + kLineGap * 1.0), Z(kStaffH), false, false});
+                            bucket.glyphs.push_back(GlyphItem{L"\xE064", Z(sysLeft + 5.5), Z(stY + kLineGap * 1.0), Z(kStaffH), false, false});
                         } else if (clef == "G8vb") {
-                            bucket.glyphs.push_back(GlyphItem{L"\xE052", Z(sysLeft + 5.0), Z(stY + kLineGap * 3.0), Z(kStaffH), false, false});
+                            bucket.glyphs.push_back(GlyphItem{L"\xE052", Z(sysLeft + 4.5), Z(stY + kLineGap * 3.0), Z(kStaffH), false, false});
                         } else if (clef == "G8va") {
-                            bucket.glyphs.push_back(GlyphItem{L"\xE053", Z(sysLeft + 5.0), Z(stY + kLineGap * 3.0), Z(kStaffH), false, false});
+                            bucket.glyphs.push_back(GlyphItem{L"\xE053", Z(sysLeft + 4.5), Z(stY + kLineGap * 3.0), Z(kStaffH), false, false});
                         } else if (clef == "C3") {
-                            bucket.glyphs.push_back(GlyphItem{L"\xE05C", Z(sysLeft + 6.0), Z(stY + kLineGap * 2.0), Z(kStaffH), false, false});
+                            bucket.glyphs.push_back(GlyphItem{L"\xE05C", Z(sysLeft + 5.5), Z(stY + kLineGap * 2.0), Z(kStaffH), false, false});
                         } else if (clef == "C4") {
-                            bucket.glyphs.push_back(GlyphItem{L"\xE05C", Z(sysLeft + 6.0), Z(stY + kLineGap * 1.0), Z(kStaffH), false, false});
+                            bucket.glyphs.push_back(GlyphItem{L"\xE05C", Z(sysLeft + 5.5), Z(stY + kLineGap * 1.0), Z(kStaffH), false, false});
                         } else if (clef == "PERC") {
-                            bucket.glyphs.push_back(GlyphItem{L"\xE069", Z(sysLeft + 6.0), Z(stY + kLineGap * 2.0), Z(kStaffH), false, false});
+                            bucket.glyphs.push_back(GlyphItem{L"\xE069", Z(sysLeft + 5.5), Z(stY + kLineGap * 2.0), Z(kStaffH), false, false});
                         } else {
-                            bucket.glyphs.push_back(GlyphItem{L"\xE050", Z(sysLeft + 5.0), Z(stY + kLineGap * 3.0), Z(kStaffH), false, false});
+                            bucket.glyphs.push_back(GlyphItem{L"\xE050", Z(sysLeft + 4.5), Z(stY + kLineGap * 3.0), Z(kStaffH), false, false});
                         }
                     } else {
                         std::wstring tag = L"CLEF_G";
@@ -3157,7 +3707,7 @@ private:
                         else if (clef == "C3") tag = L"CLEF_C3";
                         else if (clef == "C4") tag = L"CLEF_C4";
                         else if (clef == "PERC") tag = L"CLEF_P";
-                        bucket.glyphs.push_back(GlyphItem{tag, Z(sysLeft + 5.0), Z(stY), Z(kStaffH), false, false});
+                        bucket.glyphs.push_back(GlyphItem{tag, Z(sysLeft + 4.5), Z(stY), Z(kStaffH), false, false});
                     }
                     if (doc_->keyFifths != 0 && clef != "PERC") {
                         static constexpr int kSharpG[7] = {38, 35, 39, 36, 33, 37, 34};
@@ -3174,7 +3724,7 @@ private:
                         for (int ki = 0; ki < cnt; ++ki) {
                             const int dia = (isSharp ? kSharpG[ki] : kFlatG[ki]) + shift;
                             const double ay = DiatonicToStaffY(dia, clef, stY);
-                            const double ax = sysLeft + 27.0 + ki * 7.2;
+                            const double ax = sysLeft + 30.5 + ki * 7.5;
                             if (!smuflFont_.empty()) {
                                 bucket.glyphs.push_back(GlyphItem{isSharp ? L"\xE262" : L"\xE260", Z(ax), Z(ay), Z(kStaffH * 0.92), false, true});
                             } else {
@@ -3189,34 +3739,100 @@ private:
                 }
             }
 
-            // 首小节左侧小节号（置于高音谱号左上方避开谱号顶环）& 第 1 行速度标记（顶层，高于和弦）
-            {
+            // 首小节左侧小节号（第 2 行起显示，黑体斜体贴近顶线，符合 MuseScore 4 PDF）
+            if (sp.firstM > 0) {
                 wchar_t mbuf[16] = {};
                 std::swprintf(mbuf, 16, L"%d", sp.firstM + 1);
-                bucket.texts.push_back(TextItem{mbuf, Z(sysLeft - 4.0), Z(sysTopStaffY - 26.0), Z(34.0), (std::max)(10.0f, Z(10.8)), 0, false, true, true, 1, false, nullptr});
+                bucket.texts.push_back(TextItem{mbuf, Z(sysLeft), Z(sysTopStaffY - 15.0), Z(34.0), (std::max)(9.2f, Z(10.0)), 0, false, true, true, 0, false, nullptr});
             }
+
+            // 第 1 行顶部：方框段落标记（置于拍号上方）+ 速度表情与 ♩ = BPM
+            bool bar0FirstMarkerEmitted = false;
             double tempoRightLogicX = sysLeft;
             if (sIdx == 0) {
-                const double tempoY = sysTopStaffY - markerAboveStaff;
-                if (!smuflFont_.empty()) {
-                    bucket.glyphs.push_back(GlyphItem{L"\xECA5", Z(sysLeft), Z(tempoY + 11.5), Z(18.0), false, false});
-                } else {
-                    // 无 SMuFL 字体时用矢量四分音符代替 Unicode ♩ 回退字形
-                    bucket.heads.push_back(NoteheadItem{Z(sysLeft + 3.6), Z(tempoY + 10.5), Z(3.2), Z(2.3), false, -1, -1});
-                    bucket.lines.push_back(LineItem{Z(sysLeft + 6.4), Z(tempoY + 10.2), Z(sysLeft + 6.4), Z(tempoY + 1.0), (std::max)(1.0f, Z(1.1)), false});
+                const double topMarkY = sysTopStaffY - markerAboveStaff;
+                double tempoStartX = sysLeft + baseSysHeaderW - 4.0;
+                if (!markersByMeasure[0].empty()) {
+                    const double bw = emitRehearsalBox(bucket, markersByMeasure[0].front()->name, tempoStartX, topMarkY - 1.0);
+                    tempoStartX += bw + 14.0;
+                    bar0FirstMarkerEmitted = true;
                 }
-                wchar_t tbuf[32] = {};
-                std::swprintf(tbuf, 32, L"= %.0f", doc_->initialBpm);
-                bucket.texts.push_back(TextItem{tbuf, Z(sysLeft + 11.0), Z(tempoY - 1.0), Z(76.0), (std::max)(11.0f, Z(12.0)), 0, true, false, false, 0, false, nullptr});
-                tempoRightLogicX = sysLeft + 66.0;
+                double metX = tempoStartX;
+                auto emitQuarterGlyph = [&](double gx) {
+                    if (!smuflFont_.empty()) {
+                        bucket.glyphs.push_back(GlyphItem{L"\xECA5", Z(gx), Z(topMarkY + 12.5), Z(17.5), false, false});
+                    } else {
+                        bucket.heads.push_back(NoteheadItem{Z(gx + 3.6), Z(topMarkY + 11.0), Z(3.2), Z(2.3), false, -1, -1, false, 2, Z(14.0)});
+                        bucket.lines.push_back(LineItem{Z(gx + 6.4), Z(topMarkY + 10.7), Z(gx + 6.4), Z(topMarkY + 1.5), (std::max)(1.0f, Z(1.05)), false});
+                    }
+                };
+                auto estTextWidth = [](const std::wstring& ws) noexcept -> double {
+                    double w = 0.0;
+                    for (wchar_t ch : ws) w += (ch > 0x7F) ? 12.6 : ((ch == L' ') ? 4.2 : 6.8);
+                    return w;
+                };
+                auto trimWide = [](std::wstring s) -> std::wstring {
+                    size_t b = 0;
+                    while (b < s.size() && (s[b] == L' ' || s[b] == L'\t')) ++b;
+                    size_t e = s.size();
+                    while (e > b && (s[e - 1] == L' ' || s[e - 1] == L'\t')) --e;
+                    return s.substr(b, e - b);
+                };
+                if (!tempoExprW.empty()) {
+                    const size_t qPos = tempoExprW.find(L'\x2669'); // '♩'
+                    if (qPos != std::wstring::npos) {
+                        const std::wstring prefix = trimWide(tempoExprW.substr(0, qPos));
+                        const std::wstring suffix = trimWide(tempoExprW.substr(qPos + 1));
+                        if (!prefix.empty()) {
+                            const double pw = estTextWidth(prefix);
+                            bucket.texts.push_back(TextItem{
+                                prefix, Z(metX), Z(topMarkY), Z(pw + 10.0), (std::max)(11.2f, Z(12.5)), 0, false, false, true, 0, false, nullptr,
+                            });
+                            metX += pw + 4.0;
+                        }
+                        emitQuarterGlyph(metX);
+                        metX += 10.5;
+                        const std::wstring sufText = suffix.empty() ? (L"= " + std::to_wstring(static_cast<int>(std::llround(doc_->initialBpm)))) : suffix;
+                        const double sw = estTextWidth(sufText);
+                        bucket.texts.push_back(TextItem{
+                            sufText, Z(metX), Z(topMarkY), Z(sw + 14.0), (std::max)(11.2f, Z(12.2)), 0, false, false, true, 0, false, nullptr,
+                        });
+                        tempoRightLogicX = metX + sw + 6.0;
+                    } else {
+                        const std::wstring cleanExpr = trimWide(tempoExprW);
+                        const double exprW = estTextWidth(cleanExpr);
+                        const bool exprHasEq = (cleanExpr.find(L'=') != std::wstring::npos);
+                        bucket.texts.push_back(TextItem{
+                            cleanExpr, Z(metX), Z(topMarkY), Z(exprW + 20.0), (std::max)(11.2f, Z(12.5)), 0, false, false, true, 0, false, nullptr,
+                        });
+                        metX += exprW + 6.0;
+                        tempoRightLogicX = metX;
+                        if (!exprHasEq) {
+                            emitQuarterGlyph(metX);
+                            wchar_t tbuf[32] = {};
+                            std::swprintf(tbuf, 32, L"= %.0f", doc_->initialBpm);
+                            bucket.texts.push_back(TextItem{tbuf, Z(metX + 10.5), Z(topMarkY), Z(76.0), (std::max)(11.2f, Z(12.2)), 0, false, false, true, 0, false, nullptr});
+                            tempoRightLogicX = metX + 64.0;
+                        }
+                    }
+                } else {
+                    emitQuarterGlyph(metX);
+                    wchar_t tbuf[32] = {};
+                    std::swprintf(tbuf, 32, L"= %.0f", doc_->initialBpm);
+                    bucket.texts.push_back(TextItem{tbuf, Z(metX + 10.5), Z(topMarkY), Z(76.0), (std::max)(11.2f, Z(12.2)), 0, false, false, true, 0, false, nullptr});
+                    tempoRightLogicX = metX + 64.0;
+                }
             }
 
             // 按轨道维护整行歌词右边界，防止极端密集汉字粘连重叠
             std::vector<double> lastLyricRightByTrack(slots.size(), -1e9);
+            std::vector<std::pair<int, double>> sysTickAnchors;
+            double sysFirstNoteLeft = sysLeft + baseSysHeaderW;
 
             struct TieEndpoint {
                 size_t ti = 0;
                 int stIdx = 0;
+                int voiceSlot = 0;
                 int midi = 0;
                 int tick = 0;
                 int endTick = 0;
@@ -3251,9 +3867,10 @@ private:
                 const double mLeft = mx;
                 const double noteLeft = mLeft + lead;
                 const double mRight = mLeft + lead + rawW;
+                if (isFirstInSys) sysFirstNoteLeft = noteLeft;
                 mx = mRight;
 
-                // 构造本小节非线性时间槽 -> 逻辑 X 映射，供音符/休止符/和弦/踏板/播放头/点击共用
+                // 构造本小节非线性时间槽 -> 逻辑 X 映射
                 const auto& ms = measureSpacings[static_cast<size_t>(mi)];
                 std::vector<std::pair<int, double>> logicAnchors;
                 MeasureBox mb;
@@ -3283,6 +3900,11 @@ private:
                         if (k + 1 < ms.ticks.size()) curX += ms.segW[k] * segScale;
                     }
                 }
+                for (const auto& anchor : logicAnchors) {
+                    if (sysTickAnchors.empty() || anchor.first > sysTickAnchors.back().first) {
+                        sysTickAnchors.push_back(anchor);
+                    }
+                }
                 for (const auto& sl : slots) {
                     mb.staffBands.push_back(StaffBand{
                         Z(curY + sl.topOff), Z(curY + sl.bottomOff), sl.track->trackPtr, sl.track->firstItem
@@ -3307,53 +3929,74 @@ private:
                     return logicAnchors.back().second;
                 };
 
-                // 拍号（行首画在调号之后、非行首画在小节线右侧内部，绝不压过左侧小节线）
+                // 拍号（优先使用 Leland SMuFL 拍号字形 \xE080-\xE089）
                 if (showTimeSig) {
+                    const double tsCenterX = isFirstInSys ? (noteLeft - (m.startRepeat ? 23.0 : 12.0)) : (mLeft + 12.0);
+                    const std::wstring smuflNum = EncodeSmuflTimeSig(m.num);
+                    const std::wstring smuflDen = EncodeSmuflTimeSig(m.den);
                     const std::wstring wNum = std::to_wstring(m.num);
                     const std::wstring wDen = std::to_wstring(m.den);
-                    const double tx = isFirstInSys ? (noteLeft - 20.0) : (mLeft + 4.0);
                     for (const auto& sl : slots) {
                         auto drawTs = [&](double stY) {
-                            bucket.texts.push_back(TextItem{wNum, Z(tx), Z(stY - 2.0), Z(18.0), Z(16.0), 1, true, false, true, 0});
-                            bucket.texts.push_back(TextItem{wDen, Z(tx), Z(stY + kLineGap * 2.0 - 2.0), Z(18.0), Z(16.0), 1, true, false, true, 0});
+                            if (!smuflFont_.empty() && !smuflNum.empty() && !smuflDen.empty()) {
+                                bucket.glyphs.push_back(GlyphItem{smuflNum, Z(tsCenterX), Z(stY + kLineGap * 1.0), Z(kStaffH), false, true});
+                                bucket.glyphs.push_back(GlyphItem{smuflDen, Z(tsCenterX), Z(stY + kLineGap * 3.0), Z(kStaffH), false, true});
+                            } else {
+                                bucket.texts.push_back(TextItem{wNum, Z(tsCenterX - 9.0), Z(stY - 2.0), Z(18.0), Z(16.0), 1, true, false, true, 0});
+                                bucket.texts.push_back(TextItem{wDen, Z(tsCenterX - 9.0), Z(stY + kLineGap * 2.0 - 2.0), Z(18.0), Z(16.0), 1, true, false, true, 0});
+                            }
                         };
                         drawTs(curY + sl.staff0Off);
                         if (sl.track->isGrandStaff) drawTs(curY + sl.staff1Off);
                     }
                 }
 
-                // 段落标记（顶层，位于和弦之上且第 1 小节自动避让速度标记）
-                for (const auto* mk : markersByMeasure[static_cast<size_t>(mi)]) {
-                    const double mkX = (mi == 0) ? (std::max)(noteLeft, tempoRightLogicX + 8.0) : noteLeft;
-                    bucket.texts.push_back(TextItem{
-                        ReaperBridge::Utf8ToWide(mk->name),
-                        Z(mkX), Z(sysTopStaffY - markerAboveStaff - 1.5), Z(160.0), (std::max)(11.0f, Z(12.0)), 0, true, false, false, 0, false, nullptr,
-                    });
+                // 起始反复记号（粗线 + 细线 + 反复点）
+                if (m.startRepeat) {
+                    const double rx = noteLeft - 9.0;
+                    bucket.lines.push_back(LineItem{Z(rx), Z(sysTopStaffY), Z(rx), Z(sysBotStaffY), (std::max)(2.4f, Z(3.0)), false});
+                    bucket.lines.push_back(LineItem{Z(rx + 4.2), Z(sysTopStaffY), Z(rx + 4.2), Z(sysBotStaffY), (std::max)(1.0f, Z(1.1)), false});
+                    for (const auto& sl : slots) {
+                        auto emitRepDots = [&](double stY) {
+                            bucket.heads.push_back(NoteheadItem{Z(rx + 8.0), Z(stY + kLineGap * 1.5), Z(1.65), Z(1.65), false, -1, -1, true});
+                            bucket.heads.push_back(NoteheadItem{Z(rx + 8.0), Z(stY + kLineGap * 2.5), Z(1.65), Z(1.65), false, -1, -1, true});
+                        };
+                        emitRepDots(curY + sl.staff0Off);
+                        if (sl.track->isGrandStaff) emitRepDots(curY + sl.staff1Off);
+                    }
                 }
 
-                // 共享和弦轨和弦标注（动态抬高至所有上加线与向上符干/连杠之上，杜绝横穿遮挡）
+                // 方框段落标记（MuseScore 4 样式：[主歌 A]、[主歌 B]）
+                for (size_t mkIdx = 0; mkIdx < markersByMeasure[static_cast<size_t>(mi)].size(); ++mkIdx) {
+                    if (mi == 0 && mkIdx == 0 && bar0FirstMarkerEmitted) continue;
+                    const auto* mk = markersByMeasure[static_cast<size_t>(mi)][mkIdx];
+                    const double mkX = (mi == 0) ? (std::max)(noteLeft, tempoRightLogicX + 8.0) : (isFirstInSys ? sysLeft : (mLeft - 2.0));
+                    emitRehearsalBox(bucket, mk->name, mkX, sysTopStaffY - markerAboveStaff - 1.0);
+                }
+
+                // 和弦标注（MuseScore 4 出版 Edwin 衬线常规字重黑字）
                 if (prefs_.showChords) {
                     double lastChordRightX = -1e9;
                     const double maxChordRightX = pageRightX - 8.0;
                     for (const auto* ch : chordsByMeasure[static_cast<size_t>(mi)]) {
                         double cx = tickToLogicX(ch->tick);
                         if (cx < lastChordRightX + 6.0) cx = lastChordRightX + 6.0;
-                        const double estW = (std::max)(26.0, static_cast<double>(ch->symbol.size()) * 7.8);
+                        const double estW = (std::max)(26.0, static_cast<double>(ch->symbol.size()) * 7.6);
                         if (mi == sp.lastM && cx + estW > maxChordRightX) {
                             cx = (std::max)(noteLeft, maxChordRightX - estW);
                         }
                         lastChordRightX = cx + estW;
                         bucket.texts.push_back(TextItem{
                             ReaperBridge::Utf8ToWide(ch->symbol),
-                            Z(cx - 2.0), Z(sysTopStaffY - chordAboveStaff - 1.0), Z(104.0), (std::max)(11.5f, Z(12.5)), 0, true, false, false, 2, false, nullptr,
+                            Z(cx - 2.0), Z(sysTopStaffY - chordAboveStaff - 1.0), Z(104.0), (std::max)(11.5f, Z(12.6)), 0, false, false, true, 2, false, nullptr,
                         });
                     }
                 }
 
-                // 按拍号计算连杠分组周期（支持 3/8, 6/8, 9/8, 12/8 复拍子 3+3 分组）
+                // 按拍号计算连杠分组周期
                 const int beamGroupTicks = ComputeBeatTicks(m.num, m.den);
 
-                // 逐轨道、逐谱表绘制音符 / 休止符 / 符干 / 连杠 / 半连杠 / 临时升降号 / 加线 / 歌词
+                // 逐轨道、逐谱表绘制音符 / 休止符 / 符干 / 双声部连杠 / 临时升降号 / 加线 / 指法 / 歌词
                 for (size_t ti = 0; ti < slots.size(); ++ti) {
                     const auto& sl = slots[ti];
                     const auto& mSegs = segsByTrackMeasure[ti][static_cast<size_t>(mi)];
@@ -3367,6 +4010,15 @@ private:
                         const int bottomDia = ClefBottomDiatonic(clef);
                         const double midLineY = stY + kLineGap * 2.0;
 
+                        bool hasVoice0 = false;
+                        bool hasVoice1 = false;
+                        for (const auto& seg : mSegs) {
+                            if (seg.staff != stIdx || seg.isGrace) continue;
+                            if (seg.voiceSlot == 0) hasVoice0 = true;
+                            else hasVoice1 = true;
+                        }
+                        const bool hasTwoVoices = (hasVoice0 && hasVoice1);
+
                         struct SpelledNote {
                             const DisplayNoteSeg* seg = nullptr;
                             int dia = 0;
@@ -3378,6 +4030,7 @@ private:
                             int onsetTick = 0;
                             int maxEndTick = 0;
                             int voiceKind = 2; // 0=whole, 1=half, 2=filled
+                            int voiceSlot = 0;
                             int beamCount = 0;
                             bool isGrace = false;
                             double x = 0.0;
@@ -3394,18 +4047,24 @@ private:
                         for (const auto& seg : mSegs) {
                             if (seg.staff != stIdx) continue;
                             const int vk = seg.isGrace ? 2 : ((seg.nv.baseType == 1) ? 0 : (seg.nv.hollow ? 1 : 2));
-                            if (!cols.empty() &&
-                                cols.back().isGrace == seg.isGrace &&
-                                cols.back().voiceKind == vk &&
-                                std::abs(seg.onsetTick - cols.back().onsetTick) <= kTPQ / 32) {
-                                cols.back().segs.push_back(&seg);
-                                cols.back().maxEndTick = (std::max)(cols.back().maxEndTick, seg.onsetTick + seg.durTick);
-                                if (vk == 2) cols.back().beamCount = (std::max)(cols.back().beamCount, seg.nv.beamCount);
-                            } else {
+                            const int vs = hasTwoVoices ? seg.voiceSlot : 0;
+                            bool merged = false;
+                            for (auto it = cols.rbegin(); it != cols.rend(); ++it) {
+                                if (std::abs(seg.onsetTick - it->onsetTick) > kTPQ / 32) break;
+                                if (it->isGrace == seg.isGrace && it->voiceKind == vk && it->voiceSlot == vs) {
+                                    it->segs.push_back(&seg);
+                                    it->maxEndTick = (std::max)(it->maxEndTick, seg.onsetTick + seg.durTick);
+                                    if (vk == 2) it->beamCount = (std::max)(it->beamCount, seg.nv.beamCount);
+                                    merged = true;
+                                    break;
+                                }
+                            }
+                            if (!merged) {
                                 ChordCol cc;
                                 cc.onsetTick = seg.onsetTick;
                                 cc.maxEndTick = seg.onsetTick + seg.durTick;
                                 cc.voiceKind = vk;
+                                cc.voiceSlot = vs;
                                 cc.beamCount = (vk == 2) ? seg.nv.beamCount : 0;
                                 cc.isGrace = seg.isGrace;
                                 cc.x = tickToLogicX(seg.onsetTick) + (seg.isGrace ? -11.0 : 0.0);
@@ -3415,29 +4074,28 @@ private:
                         }
 
                         if (cols.empty()) {
-                            // 全小节休止符（居中悬挂于第 4 线下方）
                             const double rx = noteLeft + (mRight - noteLeft) * 0.5;
                             const double ry = stY + kLineGap * 1.0;
                             bucket.beams.push_back(BeamQuad{
-                                D2D1::Point2F(Z(rx - 5.5), Z(ry)),
-                                D2D1::Point2F(Z(rx + 5.5), Z(ry)),
-                                D2D1::Point2F(Z(rx + 5.5), Z(ry + kLineGap * 0.48)),
-                                D2D1::Point2F(Z(rx - 5.5), Z(ry + kLineGap * 0.48)),
+                                D2D1::Point2F(Z(rx - 4.8), Z(ry)),
+                                D2D1::Point2F(Z(rx + 4.8), Z(ry)),
+                                D2D1::Point2F(Z(rx + 4.8), Z(ry + kLineGap * 0.50)),
+                                D2D1::Point2F(Z(rx - 4.8), Z(ry + kLineGap * 0.50)),
                             });
                             continue;
                         }
 
-                        // 绘制本小节该谱表内的休止符（按节拍层级切分，避免跨拍错误合并）
+                        // 本小节休止符
                         const auto& staffRests = restsByTrackMeasureStaff[ti][static_cast<size_t>(mi)][static_cast<size_t>(stIdx)];
                         for (const auto& r : staffRests) {
                             const double rx = tickToLogicX(r.onsetTick);
                             if (r.baseType == 2) {
                                 const double ry = stY + kLineGap * 2.0;
                                 bucket.beams.push_back(BeamQuad{
-                                    D2D1::Point2F(Z(rx - 5.2), Z(ry - kLineGap * 0.48)),
-                                    D2D1::Point2F(Z(rx + 5.2), Z(ry - kLineGap * 0.48)),
-                                    D2D1::Point2F(Z(rx + 5.2), Z(ry)),
-                                    D2D1::Point2F(Z(rx - 5.2), Z(ry)),
+                                    D2D1::Point2F(Z(rx - 4.8), Z(ry - kLineGap * 0.50)),
+                                    D2D1::Point2F(Z(rx + 4.8), Z(ry - kLineGap * 0.50)),
+                                    D2D1::Point2F(Z(rx + 4.8), Z(ry)),
+                                    D2D1::Point2F(Z(rx - 4.8), Z(ry)),
                                 });
                             } else if (!smuflFont_.empty()) {
                                 const wchar_t* g = L"\xE4E5";
@@ -3454,20 +4112,22 @@ private:
                             }
                             if (r.dots > 0) {
                                 bucket.heads.push_back(NoteheadItem{
-                                    Z(rx + 7.2), Z(stY + kLineGap * 1.5), Z(1.55), Z(1.55), false, -1, -1
+                                    Z(rx + 7.2), Z(stY + kLineGap * 1.5), Z(1.55), Z(1.55), false, -1, -1, true
                                 });
                             }
                         }
 
                         std::unordered_map<int, int> activeAcc;
-                        const float headRx = Z(4.7);
+                        const float headRx = Z(4.8);
                         const float headRy = Z(3.55);
 
                         for (auto& cc : cols) {
                             const double hScale = cc.isGrace ? 0.68 : 1.0;
+                            const ChordSpellHint spellHint = BuildChordSpellHint(findActiveChordAt(mi, cc.onsetTick), doc_->keyFifths);
                             cc.spelled.reserve(cc.segs.size());
                             for (const auto* seg : cc.segs) {
-                                const auto [dia, alt] = SpellMidi(seg->midi, doc_->keyFifths);
+                                const auto [dia, alt] = SpellMidiContextual(
+                                    seg->midi, seg->spelledStep, seg->spelledAlter, doc_->keyFifths, spellHint);
                                 const double ny = (clef == "PERC")
                                                       ? (stY + kLineGap * (1.0 + (seg->midi % 5) * 0.5))
                                                       : DiatonicToStaffY(dia, clef, stY);
@@ -3478,17 +4138,22 @@ private:
                             }
 
                             const double avgY = cc.sumY / static_cast<double>(cc.spelled.size());
-                            cc.stemUp = cc.isGrace ? true : (avgY > midLineY + 0.5);
-                            cc.stemX = cc.stemUp ? (cc.x + 4.3 * hScale) : (cc.x - 4.3 * hScale);
+                            if (cc.isGrace) {
+                                cc.stemUp = true;
+                            } else if (hasTwoVoices) {
+                                cc.stemUp = (cc.voiceSlot == 0);
+                            } else {
+                                cc.stemUp = (avgY > midLineY + 0.5);
+                            }
+                            const double stemOff = (cc.voiceKind == 1 ? 4.55 : 4.48) * hScale;
+                            cc.stemX = cc.stemUp ? (cc.x + stemOff) : (cc.x - stemOff);
                             const double baseStemLen = cc.isGrace ? 18.0 : ((cc.beamCount >= 3) ? 31.0 : ((cc.beamCount == 2) ? 28.0 : 26.0));
                             cc.stemTipY = cc.stemUp ? (cc.minY - baseStemLen) : (cc.maxY + baseStemLen);
-                            if (!cc.isGrace) {
-                                // 极端高/低音单符干至少延伸至中线
+                            if (!cc.isGrace && !hasTwoVoices) {
                                 if (cc.stemUp && cc.stemTipY > midLineY) cc.stemTipY = midLineY;
                                 if (!cc.stemUp && cc.stemTipY < midLineY) cc.stemTipY = midLineY;
                             }
 
-                            // 二度音程符头防重叠水平错位（自下而上检测相邻 diatonic <= 1）
                             std::sort(cc.spelled.begin(), cc.spelled.end(), [](const SpelledNote& a, const SpelledNote& b) {
                                 return a.dia < b.dia;
                             });
@@ -3497,7 +4162,7 @@ private:
                             double minHeadLeftOff = 0.0;
                             for (size_t si = 1; si < cc.spelled.size(); ++si) {
                                 if (clef != "PERC" && (cc.spelled[si].dia - cc.spelled[si - 1].dia) <= 1 && !prevShifted) {
-                                    cc.spelled[si].xOff = (cc.stemUp ? 8.6 : -8.6) * hScale;
+                                    cc.spelled[si].xOff = (cc.stemUp ? 8.95 : -8.95) * hScale;
                                     prevShifted = true;
                                 } else {
                                     prevShifted = false;
@@ -3512,14 +4177,15 @@ private:
                                 const double hx = cc.x + sn.xOff;
                                 const bool isWhole = (seg->nv.baseType == 1);
                                 if (isWhole) anyWhole = true;
-                                const float rx = headRx * static_cast<float>((isWhole ? 1.18 : 1.0) * hScale);
+                                const float rx = headRx * static_cast<float>((isWhole ? 1.2 : 1.0) * hScale);
                                 const float ry = headRy * static_cast<float>(hScale);
+                                const uint8_t hk = isWhole ? 0u : (seg->nv.hollow ? 1u : 2u);
                                 bucket.heads.push_back(NoteheadItem{
                                     Z(hx), Z(sn.ny), rx, ry,
-                                    seg->nv.hollow, seg->onsetTick, seg->onsetTick + seg->durTick
+                                    seg->nv.hollow, seg->onsetTick, seg->onsetTick + seg->durTick,
+                                    false, hk, Z(kStaffH * hScale)
                                 });
 
-                                // 上/下加线（Ledger lines）
                                 if (clef != "PERC") {
                                     const double lw = 7.5 * hScale;
                                     for (double ly = stY - kLineGap; ly >= sn.ny - 0.5; ly -= kLineGap) {
@@ -3529,7 +4195,6 @@ private:
                                         bucket.lines.push_back(LineItem{Z(hx - lw), Z(ly), Z(hx + lw), Z(ly), (std::max)(0.9f, Z(1.0)), false});
                                     }
 
-                                    // 临时变音记号
                                     const int step = ((sn.dia % 7) + 7) % 7;
                                     const int curAlt = activeAcc.count(sn.dia) ? activeAcc[sn.dia] : KeyDefaultAlter(step, doc_->keyFifths);
                                     if (sn.alt != curAlt) {
@@ -3547,7 +4212,7 @@ private:
                                     }
                                 }
 
-                                // 歌词（居中对齐音符列 + 水平字距避让）
+                                // 歌词（MuseScore 4 宋体清晰排布 + 水平字距避让）
                                 if (prefs_.showLyrics && !seg->lyric.empty()) {
                                     const std::wstring wLyr = ReaperBridge::Utf8ToWide(seg->lyric);
                                     const double estW = EstimateLyricWidth(wLyr);
@@ -3560,12 +4225,11 @@ private:
                                     lastLyricRightByTrack[ti] = lyrX + estW;
                                     bucket.texts.push_back(TextItem{
                                         wLyr,
-                                        Z(lyrX), Z(curY + sl.lyricOff), Z(estW + 8.0), (std::max)(10.5f, Z(11.5)), 0, false, false, false, 3, false, nullptr,
+                                        Z(lyrX), Z(curY + sl.lyricOff), Z(estW + 8.0), (std::max)(10.8f, Z(11.8)), 0, false, false, true, 3, false, nullptr,
                                     });
                                 }
                             }
 
-                            // 附点（由统一 NoteValue.dots 驱动；自上而下放置，线上音符移入相邻间并避让二度碰撞）
                             if (!cc.isGrace) {
                                 std::unordered_set<int> usedDotSteps;
                                 const double dotBaseX = cc.x + maxHeadRightOff + (anyWhole ? 9.8 : 8.6);
@@ -3590,32 +4254,35 @@ private:
                                         bucket.heads.push_back(NoteheadItem{
                                             Z(dotBaseX + static_cast<double>(di) * 4.6), Z(dotY),
                                             Z(1.65), Z(1.65), false,
-                                            sn.seg->onsetTick, sn.seg->onsetTick + sn.seg->durTick
+                                            sn.seg->onsetTick, sn.seg->onsetTick + sn.seg->durTick, true
                                         });
                                     }
                                 }
                             }
                         }
 
-                        // 同拍空心/实心音符共存时反向符干，避免多声部符干重合
-                        for (size_t i = 0; i < cols.size(); ++i) {
-                            if (cols[i].voiceKind != 1 || cols[i].isGrace) continue;
-                            for (size_t j = 0; j < cols.size(); ++j) {
-                                if (cols[j].voiceKind == 2 && !cols[j].isGrace && cols[j].onsetTick == cols[i].onsetTick) {
-                                    cols[i].stemUp = (cols[i].sumY / cols[i].spelled.size()) < (cols[j].sumY / cols[j].spelled.size());
-                                    cols[i].stemX = cols[i].stemUp ? (cols[i].x + 4.3) : (cols[i].x - 4.3);
-                                    cols[i].stemTipY = cols[i].stemUp ? (cols[i].minY - 25.0) : (cols[i].maxY + 25.0);
-                                    break;
+                        // 单声部中同拍空心/实心共存时反向符干
+                        if (!hasTwoVoices) {
+                            for (size_t i = 0; i < cols.size(); ++i) {
+                                if (cols[i].voiceKind != 1 || cols[i].isGrace) continue;
+                                for (size_t j = 0; j < cols.size(); ++j) {
+                                    if (cols[j].voiceKind == 2 && !cols[j].isGrace && cols[j].onsetTick == cols[i].onsetTick) {
+                                        cols[i].stemUp = (cols[i].sumY / cols[i].spelled.size()) < (cols[j].sumY / cols[j].spelled.size());
+                                        cols[i].stemX = cols[i].stemUp ? (cols[i].x + 4.55) : (cols[i].x - 4.55);
+                                        cols[i].stemTipY = cols[i].stemUp ? (cols[i].minY - 25.0) : (cols[i].maxY + 25.0);
+                                        break;
+                                    }
                                 }
                             }
                         }
 
                         auto drawSingleStemAndFlag = [&](const ChordCol& c0) {
                             if (c0.voiceKind == 0) return;
-                            const double baseY = c0.stemUp ? c0.maxY : c0.minY;
+                            const double inset = 0.9 * (c0.isGrace ? 0.68 : 1.0);
+                            const double baseY = c0.stemUp ? (c0.maxY - inset) : (c0.minY + inset);
                             bucket.lines.push_back(LineItem{
                                 Z(c0.stemX), Z(baseY), Z(c0.stemX), Z(c0.stemTipY),
-                                (std::max)(0.95f, Z(c0.isGrace ? 0.9 : 1.15)), false
+                                (std::max)(0.95f, Z(c0.isGrace ? 0.85 : 1.05)), false
                             });
                             if (c0.beamCount <= 0) return;
                             if (!smuflFont_.empty()) {
@@ -3639,7 +4306,6 @@ private:
                             }
                         };
 
-                        // 二分音符与倚音独立绘符干；实心音符按拍分组自动连杠（含附点八分+十六分、半连杠、跨休止符断开）
                         std::vector<size_t> filledIdx;
                         filledIdx.reserve(cols.size());
                         for (size_t i = 0; i < cols.size(); ++i) {
@@ -3649,6 +4315,12 @@ private:
                             } else {
                                 filledIdx.push_back(i);
                             }
+                        }
+                        if (hasTwoVoices) {
+                            std::stable_sort(filledIdx.begin(), filledIdx.end(), [&](size_t a, size_t b) {
+                                if (cols[a].voiceSlot != cols[b].voiceSlot) return cols[a].voiceSlot < cols[b].voiceSlot;
+                                return cols[a].onsetTick < cols[b].onsetTick;
+                            });
                         }
 
                         size_t fi = 0;
@@ -3661,8 +4333,8 @@ private:
                                     const auto& prevC = cols[filledIdx[fj - 1]];
                                     const auto& curC = cols[filledIdx[fj]];
                                     if (curC.beamCount <= 0) break;
+                                    if (hasTwoVoices && curC.voiceSlot != c0.voiceSlot) break;
                                     if (((curC.onsetTick - m.startTick) / beamGroupTicks) != beatIdx) break;
-                                    // 遇休止符间隙时断开连杠
                                     if (curC.onsetTick > prevC.maxEndTick + kTPQ / 12) break;
                                     if ((curC.x - prevC.x) > 150.0) break;
                                     ++fj;
@@ -3680,12 +4352,16 @@ private:
                                         maxBelow = (std::max)(maxBelow, ck.maxY - midLineY);
                                     }
                                     bool grpUp = (upVotes >= 0);
-                                    if (maxAbove > maxBelow + 1.0) grpUp = false;
-                                    else if (maxBelow > maxAbove + 1.0) grpUp = true;
+                                    if (hasTwoVoices) {
+                                        grpUp = (c0.voiceSlot == 0);
+                                    } else {
+                                        if (maxAbove > maxBelow + 1.0) grpUp = false;
+                                        else if (maxBelow > maxAbove + 1.0) grpUp = true;
+                                    }
 
                                     const double minClear = (maxBeams >= 3) ? 31.0 : ((maxBeams == 2) ? 26.0 : 21.0);
-                                    const double xA = grpUp ? (cols[filledIdx[fi]].x + 4.3) : (cols[filledIdx[fi]].x - 4.3);
-                                    const double xB = grpUp ? (cols[filledIdx[fj - 1]].x + 4.3) : (cols[filledIdx[fj - 1]].x - 4.3);
+                                    const double xA = grpUp ? (cols[filledIdx[fi]].x + 4.48) : (cols[filledIdx[fi]].x - 4.48);
+                                    const double xB = grpUp ? (cols[filledIdx[fj - 1]].x + 4.48) : (cols[filledIdx[fj - 1]].x - 4.48);
                                     double yStart = grpUp ? (cols[filledIdx[fi]].minY - minClear - 3.5) : (cols[filledIdx[fi]].maxY + minClear + 3.5);
                                     double yEnd = grpUp ? (cols[filledIdx[fj - 1]].minY - minClear - 3.5) : (cols[filledIdx[fj - 1]].maxY + minClear + 3.5);
                                     const double maxSlope = (std::min)(10.0, (xB - xA) * 0.24);
@@ -3697,7 +4373,7 @@ private:
                                     }
                                     for (size_t k = fi; k < fj; ++k) {
                                         const auto& ck = cols[filledIdx[k]];
-                                        const double sx = grpUp ? (ck.x + 4.3) : (ck.x - 4.3);
+                                        const double sx = grpUp ? (ck.x + 4.48) : (ck.x - 4.48);
                                         const double u = (xB > xA + 0.1) ? ((sx - xA) / (xB - xA)) : 0.0;
                                         const double by = yStart + (yEnd - yStart) * u;
                                         if (grpUp && by > ck.minY - minClear) {
@@ -3708,12 +4384,14 @@ private:
                                             yStart += d; yEnd += d;
                                         }
                                     }
-                                    if (grpUp && (std::max)(yStart, yEnd) > midLineY) {
-                                        const double d = (std::max)(yStart, yEnd) - midLineY;
-                                        yStart -= d; yEnd -= d;
-                                    } else if (!grpUp && (std::min)(yStart, yEnd) < midLineY) {
-                                        const double d = midLineY - (std::min)(yStart, yEnd);
-                                        yStart += d; yEnd += d;
+                                    if (!hasTwoVoices) {
+                                        if (grpUp && (std::max)(yStart, yEnd) > midLineY) {
+                                            const double d = (std::max)(yStart, yEnd) - midLineY;
+                                            yStart -= d; yEnd -= d;
+                                        } else if (!grpUp && (std::min)(yStart, yEnd) < midLineY) {
+                                            const double d = midLineY - (std::min)(yStart, yEnd);
+                                            yStart += d; yEnd += d;
+                                        }
                                     }
 
                                     auto beamYAt = [&](double x) noexcept -> double {
@@ -3735,19 +4413,18 @@ private:
                                     for (size_t k = fi; k < fj; ++k) {
                                         auto& ck = cols[filledIdx[k]];
                                         ck.stemUp = grpUp;
-                                        const double sx = grpUp ? (ck.x + 4.3) : (ck.x - 4.3);
+                                        const double sx = grpUp ? (ck.x + 4.48) : (ck.x - 4.48);
                                         ck.stemX = sx;
                                         ck.stemTipY = beamYAt(sx);
-                                        const double baseY = grpUp ? ck.maxY : ck.minY;
-                                        bucket.lines.push_back(LineItem{Z(sx), Z(baseY), Z(sx), Z(ck.stemTipY), (std::max)(1.0f, Z(1.15)), false});
+                                        const double baseY = grpUp ? (ck.maxY - 0.9) : (ck.minY + 0.9);
+                                        bucket.lines.push_back(LineItem{Z(sx), Z(baseY), Z(sx), Z(ck.stemTipY), (std::max)(0.95f, Z(1.05)), false});
                                     }
 
-                                    const double stemHalf = 0.55;
-                                    emitBeamSeg(xA - stemHalf, xB + stemHalf, 0.0, 3.9);
+                                    const double stemHalf = 0.52;
+                                    emitBeamSeg(xA - stemHalf, xB + stemHalf, 0.0, 3.65);
 
-                                    // 十六分/三十二分副连杠与孤立音符半连杠（beamlet）
                                     for (int lvl = 1; lvl < maxBeams && lvl <= 2; ++lvl) {
-                                        const double yOff = static_cast<double>(lvl) * 6.4;
+                                        const double yOff = static_cast<double>(lvl) * 6.0;
                                         const double subThick = 3.1;
                                         size_t k = fi;
                                         while (k < fj) {
@@ -3758,12 +4435,12 @@ private:
                                             size_t rEnd = k + 1;
                                             while (rEnd < fj && cols[filledIdx[rEnd]].beamCount > lvl) ++rEnd;
                                             if (rEnd - k >= 2) {
-                                                const double sx1 = grpUp ? (cols[filledIdx[k]].x + 4.3) : (cols[filledIdx[k]].x - 4.3);
-                                                const double sx2 = grpUp ? (cols[filledIdx[rEnd - 1]].x + 4.3) : (cols[filledIdx[rEnd - 1]].x - 4.3);
+                                                const double sx1 = grpUp ? (cols[filledIdx[k]].x + 4.48) : (cols[filledIdx[k]].x - 4.48);
+                                                const double sx2 = grpUp ? (cols[filledIdx[rEnd - 1]].x + 4.48) : (cols[filledIdx[rEnd - 1]].x - 4.48);
                                                 emitBeamSeg(sx1 - stemHalf, sx2 + stemHalf, yOff, subThick);
                                             } else {
                                                 const auto& ck = cols[filledIdx[k]];
-                                                const double sx = grpUp ? (ck.x + 4.3) : (ck.x - 4.3);
+                                                const double sx = grpUp ? (ck.x + 4.48) : (ck.x - 4.48);
                                                 bool pointRight = false;
                                                 if (k == fi) {
                                                     pointRight = true;
@@ -3800,13 +4477,52 @@ private:
                             ++fi;
                         }
 
-                        // 记录跨小节/复合时值延音线端点（使用最终确定后的符干方向）
+                        // MuseScore 4 钢琴指法紧密堆叠标注（Edwin 衬线小号黑字，右手贴近谱表上方，左手贴近谱表下方）
+                        if (prefs_.showFingerings) {
+                            for (const auto& cc : cols) {
+                                std::vector<std::wstring> fingers;
+                                for (const auto& sn : cc.spelled) {
+                                    if (!sn.seg->finger.empty()) {
+                                        fingers.push_back(ReaperBridge::Utf8ToWide(sn.seg->finger));
+                                    }
+                                }
+                                if (fingers.empty()) continue;
+                                if (stIdx == 0) {
+                                    double baseY = (std::min)(stY - 10.5, cc.minY - 12.5);
+                                    if (cc.stemUp && cc.voiceKind != 0) {
+                                        baseY = (std::min)(baseY, cc.stemTipY - 10.5);
+                                    }
+                                    for (size_t fiIdx = 0; fiIdx < fingers.size(); ++fiIdx) {
+                                        const double fy = baseY - static_cast<double>(fiIdx) * 7.5;
+                                        bucket.texts.push_back(TextItem{
+                                            fingers[fiIdx], Z(cc.x - 7.5), Z(fy), Z(15.0),
+                                            (std::max)(8.4f, Z(9.1)), 1, false, false, true, 0, false, nullptr,
+                                        });
+                                    }
+                                } else {
+                                    double baseY = (std::max)(stY + kStaffH + 2.0, cc.maxY + 4.5);
+                                    if (!cc.stemUp && cc.voiceKind != 0) {
+                                        baseY = (std::max)(baseY, cc.stemTipY + 2.0);
+                                    }
+                                    for (size_t ri = fingers.size(); ri-- > 0;) {
+                                        const size_t stepIdx = (fingers.size() - 1) - ri;
+                                        const double fy = baseY + static_cast<double>(stepIdx) * 7.5;
+                                        bucket.texts.push_back(TextItem{
+                                            fingers[ri], Z(cc.x - 7.5), Z(fy), Z(15.0),
+                                            (std::max)(8.4f, Z(9.1)), 1, false, false, true, 0, false, nullptr,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        // 记录跨小节/复合时值延音线端点
                         for (const auto& cc : cols) {
                             if (cc.isGrace) continue;
                             for (const auto& sn : cc.spelled) {
                                 if (!sn.seg->tieLeft && !sn.seg->tieRight) continue;
                                 sysTieEndpoints.push_back(TieEndpoint{
-                                    ti, stIdx, sn.seg->midi,
+                                    ti, stIdx, cc.voiceSlot, sn.seg->midi,
                                     sn.seg->onsetTick, sn.seg->onsetTick + sn.seg->durTick,
                                     cc.x + sn.xOff, sn.ny, cc.stemUp,
                                     noteLeft, mRight,
@@ -3814,7 +4530,6 @@ private:
                                 });
                             }
                         }
-                        // 记录本谱表音符列外包盒，供力度记号做局部避让
                         if (stIdx < 2) {
                             staffNoteBoxes[stIdx].reserve(cols.size());
                             for (const auto& cc : cols) {
@@ -3831,7 +4546,7 @@ private:
                         }
                     }
 
-                    // 表达映射演奏法标注（来自共享 ArticulationContext，位于本轨顶谱表上方）
+                    // 表达映射演奏法标注
                     for (const auto& [atk, atxt] : sl.track->articulations) {
                         if (atk < m.startTick || atk >= m.endTick) continue;
                         bucket.texts.push_back(TextItem{
@@ -3840,7 +4555,7 @@ private:
                         });
                     }
 
-                    // 力度与踏板标注（钢琴力度居中于高低音谱表之间并避让邻近音符/加线/符干，Ped. 位于动态低音避让线之下）
+                    // 力度标注（优先使用 Leland SMuFL 出版力度字形 \xE520-\xE53D）
                     if (prefs_.showDynamics) {
                         constexpr double kDynH = 13.5;
                         for (const auto& [dtk, dtxt] : sl.track->dynamics) {
@@ -3873,31 +4588,115 @@ private:
                                     }
                                 }
                             }
-                            bucket.texts.push_back(TextItem{
-                                ReaperBridge::Utf8ToWide(dtxt),
-                                Z(dx), Z(dy), Z(48.0), (std::max)(11.5f, Z(12.5)), 0, true, true, true, 0, false, nullptr,
-                            });
-                        }
-                    }
-                    if (prefs_.showPedals) {
-                        for (const auto& [ps, pe] : sl.track->pedals) {
-                            if (ps >= m.startTick && ps < m.endTick) {
+                            const std::wstring smuflDyn = MapDynamicToSmufl(dtxt);
+                            if (!smuflFont_.empty() && !smuflDyn.empty()) {
+                                bucket.glyphs.push_back(GlyphItem{
+                                    smuflDyn, Z(dx), Z(dy + 11.5), Z(kStaffH * 0.94), false, true
+                                });
+                            } else {
                                 bucket.texts.push_back(TextItem{
-                                    L"Ped.", Z(tickToLogicX(ps)), Z(curY + sl.pedalOff), Z(44.0), (std::max)(10.5f, Z(11.5)), 0, false, true, true, 1, false, nullptr,
+                                    ReaperBridge::Utf8ToWide(dtxt),
+                                    Z(dx), Z(dy), Z(48.0), (std::max)(11.5f, Z(12.5)), 0, true, true, true, 0, false, nullptr,
                                 });
                             }
                         }
                     }
                 }
 
-                // 贯通全部谱表的小节线（终小节画双粗终线）
+                // 贯通全部谱表的小节线（反复结束线 / 段落双小节线 / 终止双粗线 / 普通小节线）
                 const bool isLastMeasure = (mi + 1 == numMeasures);
                 const float bx = Z(mRight);
-                if (isLastMeasure) {
-                    bucket.lines.push_back(LineItem{bx - Z(4.5), Z(sysTopStaffY), bx - Z(4.5), Z(sysBotStaffY), (std::max)(1.0f, Z(1.1)), false});
+                if (m.endRepeat) {
+                    bucket.lines.push_back(LineItem{bx - Z(4.8), Z(sysTopStaffY), bx - Z(4.8), Z(sysBotStaffY), (std::max)(1.0f, Z(1.1)), false});
                     bucket.lines.push_back(LineItem{bx, Z(sysTopStaffY), bx, Z(sysBotStaffY), (std::max)(2.8f, Z(3.2)), false});
+                    for (const auto& sl : slots) {
+                        auto emitEndDots = [&](double stY) {
+                            bucket.heads.push_back(NoteheadItem{bx - Z(8.5), Z(stY + kLineGap * 1.5), Z(1.65), Z(1.65), false, -1, -1, true});
+                            bucket.heads.push_back(NoteheadItem{bx - Z(8.5), Z(stY + kLineGap * 2.5), Z(1.65), Z(1.65), false, -1, -1, true});
+                        };
+                        emitEndDots(curY + sl.staff0Off);
+                        if (sl.track->isGrandStaff) emitEndDots(curY + sl.staff1Off);
+                    }
+                } else if (isLastMeasure) {
+                    bucket.lines.push_back(LineItem{bx - Z(4.8), Z(sysTopStaffY), bx - Z(4.8), Z(sysBotStaffY), (std::max)(1.0f, Z(1.1)), false});
+                    bucket.lines.push_back(LineItem{bx, Z(sysTopStaffY), bx, Z(sysBotStaffY), (std::max)(2.8f, Z(3.2)), false});
+                } else if (m.endDoubleBarline) {
+                    bucket.lines.push_back(LineItem{bx - Z(3.6), Z(sysTopStaffY), bx - Z(3.6), Z(sysBotStaffY), (std::max)(1.0f, Z(1.1)), false});
+                    bucket.lines.push_back(LineItem{bx, Z(sysTopStaffY), bx, Z(sysBotStaffY), (std::max)(1.0f, Z(1.1)), false});
                 } else {
                     bucket.lines.push_back(LineItem{bx, Z(sysTopStaffY), bx, Z(sysBotStaffY), (std::max)(1.0f, Z(1.1)), false});
+                }
+            }
+
+            // MuseScore 4 延音踏板括号线（首段 Ped. ────┘，后续各段独立方钩 └────────┘ 留清晰换踏板间隙）
+            if (prefs_.showPedals && !sysTickAnchors.empty()) {
+                const int sysStartTick = doc_->measures[static_cast<size_t>(sp.firstM)].startTick;
+                const int sysEndTick = doc_->measures[static_cast<size_t>(sp.lastM)].endTick;
+                auto sysTickToLogicX = [&](int tk) noexcept -> double {
+                    if (tk <= sysTickAnchors.front().first) return sysTickAnchors.front().second;
+                    if (tk >= sysTickAnchors.back().first) return sysTickAnchors.back().second;
+                    auto it = std::lower_bound(
+                        sysTickAnchors.begin(), sysTickAnchors.end(), tk,
+                        [](const std::pair<int, double>& a, int t) { return a.first < t; });
+                    if (it != sysTickAnchors.end() && it->first == tk) return it->second;
+                    if (it != sysTickAnchors.begin() && it != sysTickAnchors.end()) {
+                        const auto& p0 = *(it - 1);
+                        const auto& p1 = *it;
+                        const double u = static_cast<double>(tk - p0.first) / static_cast<double>((std::max)(1, p1.first - p0.first));
+                        return p0.second + (p1.second - p0.second) * u;
+                    }
+                    return sysTickAnchors.back().second;
+                };
+
+                for (const auto& sl : slots) {
+                    const auto& peds = sl.track->pedals;
+                    if (peds.empty()) continue;
+                    const double pedY = curY + sl.pedalOff + 8.5;
+                    const double hookH = 5.4;
+                    const float pedStroke = (std::max)(0.85f, Z(0.88));
+
+                    for (size_t pi = 0; pi < peds.size(); ++pi) {
+                        const int ps = peds[pi].first;
+                        const int pe = peds[pi].second;
+                        if (pe <= sysStartTick || ps >= sysEndTick) continue;
+
+                        const bool startsInSys = (ps >= sysStartTick);
+                        const bool endsInSys = (pe <= sysEndTick);
+                        const bool prevRetake = (pi > 0 && startsInSys &&
+                                                 std::abs(ps - peds[pi - 1].second) <= kTPQ / 2 &&
+                                                 peds[pi - 1].second > sysStartTick);
+                        const bool nextRetake = (pi + 1 < peds.size() && endsInSys &&
+                                                 std::abs(peds[pi + 1].first - pe) <= kTPQ / 2 &&
+                                                 peds[pi + 1].first < sysEndTick);
+
+                        const double xStart = startsInSys ? sysTickToLogicX(ps) : sysFirstNoteLeft;
+                        const double xEnd = endsInSys ? sysTickToLogicX(pe) : (sysRight - 1.5);
+                        double lineX1 = xStart + (prevRetake ? 2.2 : 0.0);
+                        double lineX2 = xEnd - (nextRetake ? 2.2 : 0.0);
+
+                        if (startsInSys) {
+                            const bool showPedGlyph = (pi == 0);
+                            if (showPedGlyph) {
+                                if (!smuflFont_.empty()) {
+                                    bucket.glyphs.push_back(GlyphItem{L"\xE650", Z(xStart - 2.0), Z(pedY + 0.5), Z(kStaffH * 0.80), false, false});
+                                } else {
+                                    bucket.texts.push_back(TextItem{
+                                        L"Ped.", Z(xStart - 2.0), Z(pedY - 11.5), Z(26.0), (std::max)(10.0f, Z(11.0)), 0, false, true, true, 0, false, nullptr,
+                                    });
+                                }
+                                lineX1 = xStart + 21.0;
+                            } else {
+                                bucket.lines.push_back(LineItem{Z(lineX1), Z(pedY - hookH), Z(lineX1), Z(pedY), pedStroke, false});
+                            }
+                        }
+
+                        if (lineX2 > lineX1 + 1.5) {
+                            bucket.lines.push_back(LineItem{Z(lineX1), Z(pedY), Z(lineX2), Z(pedY), pedStroke, false});
+                        }
+                        if (endsInSys && lineX2 > lineX1 + 1.5) {
+                            bucket.lines.push_back(LineItem{Z(lineX2), Z(pedY), Z(lineX2), Z(pedY - hookH), pedStroke, false});
+                        }
+                    }
                 }
             }
 
@@ -3908,11 +4707,12 @@ private:
                     const auto& src = sysTieEndpoints[i];
                     if (!src.tieRight) continue;
                     size_t bestJ = sysTieEndpoints.size();
-                    int bestDiff = 17;
+                    int bestDiff = kTPQ / 8 + 1;
                     for (size_t j = 0; j < sysTieEndpoints.size(); ++j) {
                         if (j == i || matchedLeft[j]) continue;
                         const auto& dst = sysTieEndpoints[j];
-                        if (!dst.tieLeft || dst.ti != src.ti || dst.stIdx != src.stIdx || dst.midi != src.midi) continue;
+                        if (!dst.tieLeft || dst.ti != src.ti || dst.stIdx != src.stIdx ||
+                            dst.voiceSlot != src.voiceSlot || dst.midi != src.midi) continue;
                         const int diff = std::abs(dst.tick - src.endTick);
                         if (diff < bestDiff) {
                             bestDiff = diff;
@@ -3951,33 +4751,46 @@ private:
             curY += sysTotalH + kSystemGap;
         }
 
-        // 收尾最后一页并预编译标题与页码文本布局
+        // 收尾最后一页并预编译 MuseScore 4 出版级标题、副标题、作曲与页码布局
         const double finalPageBot = (prefs_.layout == VerticalScoreLayout::PagedDorico)
                                         ? (pageTopY + pageLogicH)
                                         : (curY + kPageMarginBottom);
         finishPage(finalPageBot);
 
         const float sc = static_cast<float>(scale_);
-        if (!titleW_.empty() && !pages_.empty()) {
-            const float titleW = (std::max)(40.0f, (pages_.front().right - pages_.front().left) - 40.0f * sc);
-            titleLayout_ = CreateLayoutForText(titleW_, titleW, 38.0f * sc, (std::max)(16.0f, 22.0f * sc),
-                                               1, true, false, true, true);
+        if (!pages_.empty()) {
+            const float hdrW = (std::max)(40.0f, (pages_.front().right - pages_.front().left) - 48.0f * sc);
+            if (!titleW_.empty()) {
+                titleLayout_ = CreateLayoutForText(titleW_, hdrW, 42.0f * sc, (std::max)(20.0f, 26.0f * sc),
+                                                   1, false, false, true, true);
+            }
+            if (!subtitleW_.empty()) {
+                subtitleLayout_ = CreateLayoutForText(subtitleW_, hdrW, 26.0f * sc, (std::max)(11.5f, 13.5f * sc),
+                                                      1, false, false, true, true);
+            }
+            if (!creditsW_.empty()) {
+                const float crW = (std::max)(40.0f, (pages_.front().right - pages_.front().left) - static_cast<float>((kPageMarginRight + 24.0) * scale_));
+                creditsLayout_ = CreateLayoutForText(creditsW_, crW, 24.0f * sc, (std::max)(10.5f, 11.5f * sc),
+                                                     2, false, false, true, true);
+            }
         }
         if (prefs_.layout == VerticalScoreLayout::PagedDorico) {
-            const int totalPages = static_cast<int>(pages_.size());
             for (auto& pg : pages_) {
-                wchar_t pnum[32] = {};
-                std::swprintf(pnum, 32, L"%d / %d", pg.pageNum, totalPages);
-                const float boxW = (std::max)(40.0f, (pg.right - pg.left) - 24.0f * sc);
-                pg.numLayout = CreateLayoutForText(pnum, boxW, 24.0f * sc, (std::max)(10.5f, 11.5f * sc),
-                                                   2, false, false, false, false);
+                if (pg.pageNum <= 1) continue;
+                wchar_t pnum[16] = {};
+                std::swprintf(pnum, 16, L"%d", pg.pageNum);
+                const bool evenPage = (pg.pageNum % 2 == 0);
+                const float boxW = evenPage
+                                       ? (std::max)(40.0f, 60.0f * sc)
+                                       : (std::max)(40.0f, (pg.right - pg.left) - static_cast<float>(kPageMarginRight * scale_));
+                pg.numLayout = CreateLayoutForText(pnum, boxW, 24.0f * sc, (std::max)(10.5f, 12.2f * sc),
+                                                   evenPage ? 0 : 2, true, false, true, false);
             }
         }
 
         docW_ = Z(pageLogicW + kPageDeskPad * 2.0);
         docH_ = Z(finalPageBot + kPageDeskPad);
         ++layoutVersion_;
-        // 布局重建后立即重算播放头与当前小节高亮，避免缩放/重开后消失
         if (playheadValid_ || playPosSec_ >= 0.0) {
             UpdatePlayhead(playPosSec_, isPlaying_);
         }
@@ -3993,14 +4806,20 @@ private:
     ID2D1HwndRenderTarget* rt_ = nullptr;
     ID2D1SolidColorBrush* brush_ = nullptr;
     IDWriteTextLayout* titleLayout_ = nullptr;
+    IDWriteTextLayout* subtitleLayout_ = nullptr;
+    IDWriteTextLayout* creditsLayout_ = nullptr;
     IDWriteTextLayout* emptyLayout_ = nullptr;
     std::map<FmtKey, IDWriteTextFormat*> fmtCache_;
     std::map<GlyphLayoutKey, GlyphLayoutEntry> glyphLayoutCache_;
     std::wstring smuflFont_;
+    std::wstring serifFont_ = L"Georgia";
+    std::wstring cjkSerifFont_ = L"Microsoft YaHei UI";
 
     const LiveScoreSnapshot* doc_ = nullptr;
     VerticalScorePrefs prefs_;
     std::wstring titleW_;
+    std::wstring subtitleW_;
+    std::wstring creditsW_;
     double zoom_ = 1.0;
     double dpiScale_ = 1.0;
     double scale_ = 1.0;
@@ -4030,8 +4849,6 @@ private:
     float playheadBot_ = 0.0f;
     double loopStartSec_ = 0.0;
     double loopEndSec_ = 0.0;
-    bool builtinLayoutDirty_ = true;
-    PdfScoreRenderer pdfRenderer_;
 };
 
 // ============================================================================
@@ -4081,19 +4898,17 @@ struct VerticalHookState {
     ULONGLONG lastAutoScrollTickMs = 0;
     uint64_t lastAutoScrollLayoutVer = 0;
     bool lastTickPlaying = false;
-    bool lastPdfBusyBarDrawn = false;
-    ULONGLONG lastBusyBarPaintMs = 0;
-    bool liveDocIsFull = false;
-    std::atomic<bool> pdfPageInvalidatePosted{false};
 
-    ReaProject* pdfSyncedProject = nullptr;
-    std::string activePdfCacheKey;
-    std::wstring activePdfSourcePath;
-    std::string activePdfSourceMode; // "file" | "reaper_midi"
-    uint64_t activePdfReqId = 0;
-    bool pdfAutoTriggeredForProject = false;
-    bool hasPendingPdfResult = false;
-    MuseScoreRenderResult pendingPdfResult;
+    // 原谱直读内存缓存（按路径 + 文件大小/修改时间命中，避免重复解析，0ms 秒开）
+    std::wstring activeSourcePath;
+    bool sourceLinkExplicitlyCleared = false;
+    bool harmonyEditedSinceSourceLoad = false;
+    std::wstring cachedSourcePath;
+    uintmax_t cachedSourceSize = 0;
+    int64_t cachedSourceMtime = 0;
+    ScoreDocument cachedSourceDoc;
+    bool localLinksLoaded = false;
+    std::vector<std::pair<std::string, std::wstring>> localProjectLinks;
 
     uint64_t timerToken = 0;
     EventBus::Token modeEvtToken = 0;
@@ -4566,6 +5381,8 @@ bool OnScorePreCommand2(KbdSectionInfo* sec, int command, int /*val*/, int /*val
                 }
                 g_vh.scorePollutedEditor = true;
             }
+            MidiEditorContext::RefreshNow();
+            NativeNotationVerticalHook::SyncNow();
             if (PreventUIRefresh) PreventUIRefresh(-1);
             s_inOpenCmd = false;
             return true;
@@ -4662,7 +5479,6 @@ MediaItem* ResolveTrackItemAtSec(MediaTrack* tr, MediaItem* fallbackItem, double
 
 void SavePrefsToStore(const VerticalScorePrefs& p) {
     StateStore::SetBool("score_vertical_hook_enabled", p.enabled, false);
-    StateStore::SetInt("score_vertical_engine", static_cast<int>(p.renderEngine), false);
     StateStore::SetInt("score_vertical_layout", static_cast<int>(p.layout), false);
     StateStore::SetInt("score_vertical_theme", static_cast<int>(p.theme), false);
     StateStore::SetBool("score_vertical_follow_tracklist", p.followEditorTrackList, false);
@@ -4671,15 +5487,13 @@ void SavePrefsToStore(const VerticalScorePrefs& p) {
     StateStore::SetBool("score_vertical_lyrics", p.showLyrics, false);
     StateStore::SetBool("score_vertical_dynamics", p.showDynamics, false);
     StateStore::SetBool("score_vertical_pedals", p.showPedals, false);
+    StateStore::SetBool("score_vertical_fingerings", p.showFingerings, false);
     StateStore::SetInt("score_vertical_zoom_pct", static_cast<int>(std::lround(p.zoom * 100.0)), true);
 }
 
 VerticalScorePrefs LoadPrefsFromStore() {
     VerticalScorePrefs p;
     p.enabled = StateStore::GetBool("score_vertical_hook_enabled", true);
-    p.renderEngine = (StateStore::GetInt("score_vertical_engine", 0, 1, 0) == 1)
-                         ? ScoreRenderEngine::BuiltinLive
-                         : ScoreRenderEngine::MuseScorePdf;
     p.layout = (StateStore::GetInt("score_vertical_layout", 0, 1, 0) == 1)
                    ? VerticalScoreLayout::ContinuousFlow
                    : VerticalScoreLayout::PagedDorico;
@@ -4692,170 +5506,156 @@ VerticalScorePrefs LoadPrefsFromStore() {
     p.showLyrics = StateStore::GetBool("score_vertical_lyrics", true);
     p.showDynamics = StateStore::GetBool("score_vertical_dynamics", true);
     p.showPedals = StateStore::GetBool("score_vertical_pedals", true);
+    p.showFingerings = StateStore::GetBool("score_vertical_fingerings", true);
     p.zoom = static_cast<double>(StateStore::GetInt("score_vertical_zoom_pct", 55, 185, 100)) / 100.0;
     return p;
 }
 
 void ClampScroll();
 
-void ApplyPdfResultToRenderer(MuseScoreRenderResult res, bool persistToProject) {
-    if (!res.ok || res.pdfPath.empty()) return;
-
-    g_vh.activePdfCacheKey = res.cacheKey;
-    g_vh.activePdfSourceMode = res.sourceMode;
-    if (res.sourceMode == "file" && !res.sourcePath.empty()) {
-        g_vh.activePdfSourcePath = res.sourcePath;
+std::wstring GetProjectFilePathW(ReaProject* proj) {
+    if (!EnumProjects) return {};
+    char buf[2048] = {};
+    ReaProject* cur = EnumProjects(-1, buf, static_cast<int>(sizeof(buf)));
+    if (!proj || cur == proj) {
+        return buf[0] ? ReaperBridge::Utf8ToWide(buf) : std::wstring();
     }
-
-    if (persistToProject) {
-        ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
-        ReaperBridge::SetProjectExt("score_sync_source_mode", res.sourceMode, proj);
-        if (!res.pdfOnlyPreview) {
-            ReaperBridge::SetProjectExt("score_sync_pdf_cache_key", res.cacheKey, proj);
-        }
-        if (res.sourceMode == "file" && !res.sourcePath.empty()) {
-            ReaperBridge::SetProjectExt("score_sync_source_path", ReaperBridge::WideToUtf8(res.sourcePath), proj);
+    for (int i = 0; i < 64; ++i) {
+        buf[0] = '\0';
+        ReaProject* p = EnumProjects(i, buf, static_cast<int>(sizeof(buf)));
+        if (!p) break;
+        if (p == proj) {
+            return buf[0] ? ReaperBridge::Utf8ToWide(buf) : std::wstring();
         }
     }
+    return {};
+}
 
-    if (g_vh.renderer) {
-        g_vh.renderer->LoadPdfScoreAsync(res.pdfPath, std::move(res.posMap), [](bool ok) {
-            if (!ok || !g_vh.renderer) return;
-            const ProjectSnapshot ps = ProjectContext::Snapshot();
-            const bool transportActive = ps.isPlaying || ps.isPaused;
-            const double curSec = transportActive ? ps.playPosSec : ps.editCursorSec;
-            g_vh.renderer->UpdatePlayhead(curSec, transportActive);
-            ClampScroll();
-            if (g_vh.canvasHwnd && g_vh.canvasVisible) {
-                InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
-            }
-        });
-    } else {
-        g_vh.pendingPdfResult = std::move(res);
-        g_vh.hasPendingPdfResult = true;
+std::filesystem::path LocalScoreLinksFilePath() {
+    wchar_t buf[32768] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
+    std::filesystem::path base = (n > 0 && n < std::size(buf))
+                                     ? (std::filesystem::path(std::wstring(buf, n)) / L"ReaperModFramework")
+                                     : (std::filesystem::temp_directory_path() / L"ReaperModFramework");
+    std::error_code ec;
+    std::filesystem::create_directories(base, ec);
+    return base / L"score_links.tsv";
+}
+
+std::string NormalizeProjPathKey(const std::wstring& path) {
+    if (path.empty()) return {};
+    std::string u = ReaperBridge::WideToUtf8(path);
+    for (char& c : u) {
+        if (c == '/') c = '\\';
+        else if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        else if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+    }
+    return u;
+}
+
+void EnsureLocalProjectLinksLoaded() {
+    if (g_vh.localLinksLoaded) return;
+    g_vh.localLinksLoaded = true;
+    std::ifstream ifs(LocalScoreLinksFilePath(), std::ios::binary);
+    if (!ifs.is_open()) return;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t tab = line.find('\t');
+        if (tab == std::string::npos || tab == 0) continue;
+        std::string key = line.substr(0, tab);
+        std::wstring val = ReaperBridge::Utf8ToWide(line.substr(tab + 1));
+        if (IsDirectScoreFilePath(val)) {
+            g_vh.localProjectLinks.emplace_back(std::move(key), std::move(val));
+        }
     }
 }
 
-void StartMuseScoreFileRender(const std::wstring& sourcePath, bool forceRerender) {
-    if (sourcePath.empty()) return;
-    if (!forceRerender) {
-        MuseScoreRenderResult cached;
-        if (MuseScoreBackend::TryLoadCachedFile(sourcePath, cached)) {
-            ApplyPdfResultToRenderer(std::move(cached), true);
-            return;
+void SaveLocalProjectScoreLink(const std::wstring& projectPath, const std::wstring& scorePath) {
+    const std::string key = NormalizeProjPathKey(projectPath);
+    if (key.empty()) return;
+    EnsureLocalProjectLinksLoaded();
+    for (auto it = g_vh.localProjectLinks.begin(); it != g_vh.localProjectLinks.end(); ++it) {
+        if (it->first == key) {
+            g_vh.localProjectLinks.erase(it);
+            break;
         }
     }
-    const bool hasCompanionPdf = !forceRerender && !MuseScoreBackend::FindMatchingCompanionPdf(sourcePath).empty();
-    if (!MuseScoreBackend::IsAvailable() && !hasCompanionPdf) return;
-
-    g_vh.activePdfSourcePath = sourcePath;
-    g_vh.activePdfSourceMode = "file";
-    g_vh.activePdfReqId = MuseScoreBackend::RequestRenderFile(
-        sourcePath, forceRerender, [](MuseScoreRenderResult res) {
-            if (res.requestId != g_vh.activePdfReqId) return;
-            if (res.ok) {
-                ApplyPdfResultToRenderer(std::move(res), true);
-            } else if (g_vh.canvasHwnd && g_vh.canvasVisible) {
-                InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
-            }
-        });
-    if (g_vh.canvasHwnd && g_vh.canvasVisible) {
-        InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
+    if (IsDirectScoreFilePath(scorePath)) {
+        g_vh.localProjectLinks.emplace_back(key, scorePath);
+        if (g_vh.localProjectLinks.size() > 64) {
+            g_vh.localProjectLinks.erase(g_vh.localProjectLinks.begin());
+        }
+    }
+    std::ostringstream os;
+    for (const auto& [k, v] : g_vh.localProjectLinks) {
+        std::string vu = ReaperBridge::WideToUtf8(v);
+        for (char& c : vu) if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+        os << k << '\t' << vu << '\n';
+    }
+    const auto dst = LocalScoreLinksFilePath();
+    const auto tmp = dst.parent_path() / L"score_links.tsv.tmp";
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (ofs.is_open()) {
+        const std::string data = os.str();
+        ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+        ofs.close();
+        if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+        }
     }
 }
 
-void StartMuseScoreMidiRender(bool forceRerender) {
-    if (!MuseScoreBackend::IsAvailable()) return;
-    VerticalScorePrefs prefs = NativeNotationVerticalHook::GetPrefs();
-    if (g_vh.liveDoc.Empty() || !g_vh.liveDocIsFull) {
-        const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
-        HWND refEd = (ms.editorHwnd && IsWindow(ms.editorHwnd))
-                         ? ms.editorHwnd
-                         : ((g_vh.hookedEditor && IsWindow(g_vh.hookedEditor)) ? g_vh.hookedEditor : nullptr);
-        std::vector<MediaItem_Take*> visTakes;
-        if (prefs.followEditorTrackList) visTakes = CollectEditorVisibleTakes(refEd);
-        g_vh.liveDoc = BuildLiveScoreFromReaper(prefs.followEditorTrackList, visTakes, g_vh.hiddenTrackGuids, false);
-        g_vh.liveDocIsFull = true;
+std::wstring ResolveProjectSourceScorePath(ReaProject* proj) {
+    if (g_vh.sourceLinkExplicitlyCleared) return {};
+    const std::string extPath = ReaperBridge::GetProjectExt("score_sync_source_path", proj);
+    const std::string extMode = ReaperBridge::GetProjectExt("score_sync_source_mode", proj);
+    if (extMode == "reaper_midi") return {};
+    if (!extPath.empty()) {
+        std::wstring w = ReaperBridge::Utf8ToWide(extPath);
+        if (IsDirectScoreFilePath(w)) return w;
     }
-    if (g_vh.liveDoc.Empty()) return;
-
-    MusicXmlExportDoc xmlDoc = ConvertSnapshotToMusicXmlDoc(g_vh.liveDoc, prefs);
-    if (xmlDoc.Empty()) return;
-
-    g_vh.activePdfSourceMode = "reaper_midi";
-    g_vh.activePdfReqId = MuseScoreBackend::RequestRenderSnapshot(
-        std::move(xmlDoc), forceRerender, [](MuseScoreRenderResult res) {
-            if (res.requestId != g_vh.activePdfReqId) return;
-            if (res.ok) {
-                ApplyPdfResultToRenderer(std::move(res), true);
-            } else if (g_vh.canvasHwnd && g_vh.canvasVisible) {
-                InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
+    const std::wstring projPath = GetProjectFilePathW(proj);
+    const std::string key = NormalizeProjPathKey(projPath);
+    if (!key.empty()) {
+        EnsureLocalProjectLinksLoaded();
+        for (auto it = g_vh.localProjectLinks.rbegin(); it != g_vh.localProjectLinks.rend(); ++it) {
+            if (it->first == key && IsDirectScoreFilePath(it->second)) {
+                return it->second;
             }
-        });
-    if (g_vh.canvasHwnd && g_vh.canvasVisible) {
-        InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
+        }
     }
+    return {};
 }
 
-void SyncPdfSourceForCurrentProject(bool allowAutoExportMidi) {
-    VerticalScorePrefs prefs = NativeNotationVerticalHook::GetPrefs();
-    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+const ScoreDocument* LoadCachedSourceScore(const std::wstring& sourcePath) {
+    if (!IsDirectScoreFilePath(sourcePath)) return nullptr;
+    std::error_code ec;
+    const std::filesystem::path p(sourcePath);
+    if (!std::filesystem::is_regular_file(p, ec)) return nullptr;
+    const uintmax_t sz = std::filesystem::file_size(p, ec);
+    if (ec || sz == 0) return nullptr;
+    const int64_t mt = std::filesystem::last_write_time(p, ec).time_since_epoch().count();
 
-    if (proj != g_vh.pdfSyncedProject) {
-        g_vh.pdfSyncedProject = proj;
-        g_vh.pdfAutoTriggeredForProject = false;
-        g_vh.activePdfCacheKey.clear();
-        g_vh.activePdfSourcePath.clear();
-        g_vh.activePdfSourceMode.clear();
-        g_vh.hasPendingPdfResult = false;
-        MuseScoreBackend::CancelPending();
-        if (g_vh.renderer) g_vh.renderer->UnloadPdfScore();
+    if (g_vh.cachedSourcePath == sourcePath &&
+        g_vh.cachedSourceSize == sz &&
+        g_vh.cachedSourceMtime == mt &&
+        !g_vh.cachedSourceDoc.Empty()) {
+        return &g_vh.cachedSourceDoc;
     }
 
-    if (prefs.renderEngine != ScoreRenderEngine::MuseScorePdf) return;
-    if (g_vh.renderer && !g_vh.renderer->IsPdfBackendAvailable()) return;
-    if (g_vh.renderer && g_vh.renderer->HasPdfScore()) return;
-    if (MuseScoreBackend::IsRendering()) return;
-
-    const std::string savedPathUtf8 = ReaperBridge::GetProjectExt("score_sync_source_path", proj);
-    const std::string savedMode = ReaperBridge::GetProjectExt("score_sync_source_mode", proj);
-    const std::string savedCacheKey = ReaperBridge::GetProjectExt("score_sync_pdf_cache_key", proj);
-    const std::wstring savedPathW = ReaperBridge::Utf8ToWide(savedPathUtf8);
-
-    if (!savedPathW.empty()) g_vh.activePdfSourcePath = savedPathW;
-    if (!savedMode.empty()) g_vh.activePdfSourceMode = savedMode;
-
-    // 1. 优先尝试直接命中已关联原谱的缓存（或源文件改动后自动后台刷新）
-    if ((savedMode.empty() || savedMode == "file") && !savedPathW.empty()) {
-        MuseScoreRenderResult cached;
-        if (MuseScoreBackend::TryLoadCachedFile(savedPathW, cached)) {
-            ApplyPdfResultToRenderer(std::move(cached), false);
-            return;
-        }
-        if (!g_vh.pdfAutoTriggeredForProject &&
-            (MuseScoreBackend::IsAvailable() || !MuseScoreBackend::FindMatchingCompanionPdf(savedPathW).empty())) {
-            g_vh.pdfAutoTriggeredForProject = true;
-            StartMuseScoreFileRender(savedPathW, false);
-            return;
-        }
+    ScoreDocument parsed;
+    std::string err;
+    if (!ParseScoreFile(sourcePath, parsed, err) || parsed.Empty()) {
+        return nullptr;
     }
-
-    // 2. 尝试命中上次 REAPER MIDI 反导出重排的缓存
-    if (!savedCacheKey.empty()) {
-        MuseScoreRenderResult cached;
-        if (MuseScoreBackend::TryLoadCachedByKey(savedCacheKey, savedPathW,
-                                                 savedMode.empty() ? "reaper_midi" : savedMode, cached)) {
-            ApplyPdfResultToRenderer(std::move(cached), false);
-            return;
-        }
-    }
-
-    // 3. 尚未关联原谱的既有/纯 MIDI 工程：首次打开自动从当前 REAPER 轨道反导出 MusicXML 交由 MuseScore 4 排版
-    if (allowAutoExportMidi && !g_vh.pdfAutoTriggeredForProject && !g_vh.liveDoc.Empty() &&
-        MuseScoreBackend::IsAvailable()) {
-        g_vh.pdfAutoTriggeredForProject = true;
-        StartMuseScoreMidiRender(false);
-    }
+    g_vh.cachedSourcePath = sourcePath;
+    g_vh.cachedSourceSize = sz;
+    g_vh.cachedSourceMtime = mt;
+    g_vh.cachedSourceDoc = std::move(parsed);
+    g_vh.harmonyEditedSinceSourceLoad = false;
+    return &g_vh.cachedSourceDoc;
 }
 
 void ClampScroll() {
@@ -4900,24 +5700,15 @@ void RebuildLiveScoreIfNeeded(bool force) {
                             (hs.timelineVersion != g_vh.lastHarmonyTimelineVer) ||
                             (artVer != g_vh.lastArtVer);
 
-    // 打开已缓存工程时先尝试零耗时命中 PDF 缓存，命中后直接走轻量时间轴快路径，免去一次全量 MIDI 扫描与内置排版
-    if (projectSwitched || (g_vh.renderer && !g_vh.renderer->HasPdfScore() &&
-                            prefs.renderEngine == ScoreRenderEngine::MuseScorePdf)) {
-        SyncPdfSourceForCurrentProject(false);
+    if (projectSwitched) {
+        g_vh.sourceLinkExplicitlyCleared = false;
+        g_vh.harmonyEditedSinceSourceLoad = false;
+        g_vh.activeSourcePath.clear();
     }
 
-    const bool pdfActiveNow = (prefs.renderEngine == ScoreRenderEngine::MuseScorePdf &&
-                               g_vh.renderer && g_vh.renderer->HasPdfScore());
-    const bool needFullNotes = !pdfActiveNow;
-    const bool missingFullNotes = needFullNotes && !g_vh.liveDocIsFull;
-
-    // 轨道/Item 眼睛开关与模式切换即时生效；PDF 模式下提高防抖间隔且播放中忽略无关工程脏标记
-    if (!force && !g_vh.forceRebuild && !projectSwitched && !followChanged && !takesChanged && !missingFullNotes) {
+    if (!force && !g_vh.forceRebuild && !projectSwitched && !followChanged && !takesChanged) {
         if (!stateDirty) {
             g_vh.pendingRebuildSinceMs = 0;
-            return;
-        }
-        if (pdfActiveNow && ps.isPlaying) {
             return;
         }
         const ULONGLONG now = GetTickCount64();
@@ -4925,8 +5716,7 @@ void RebuildLiveScoreIfNeeded(bool force) {
             g_vh.pendingRebuildSinceMs = now;
             return;
         }
-        const ULONGLONG debounceMs = pdfActiveNow ? 220ULL : 120ULL;
-        if (now - g_vh.pendingRebuildSinceMs < debounceMs) {
+        if (now - g_vh.pendingRebuildSinceMs < 120ULL) {
             return;
         }
     }
@@ -4940,13 +5730,58 @@ void RebuildLiveScoreIfNeeded(bool force) {
     g_vh.lastArtVer = artVer;
     g_vh.lastFollowTrackList = prefs.followEditorTrackList;
     g_vh.lastVisibleTakes = visTakes;
-    const bool useTimelineOnly = pdfActiveNow;
-    g_vh.liveDoc = BuildLiveScoreFromReaper(prefs.followEditorTrackList, visTakes, g_vh.hiddenTrackGuids, useTimelineOnly);
-    g_vh.liveDocIsFull = !useTimelineOnly;
+
+    const std::wstring srcPath = ResolveProjectSourceScorePath(ps.project);
+    g_vh.activeSourcePath = srcPath;
+    const ScoreDocument* srcDoc = !srcPath.empty() ? LoadCachedSourceScore(srcPath) : nullptr;
+
+    if (srcDoc) {
+        // 若存在未标记导入轨的普通 MIDI 轨可见，则同步扫描其实时音符以便混合多轨总谱完整呈现
+        bool anyNonScoreMidiTrack = false;
+        if (prefs.followEditorTrackList) {
+            for (MediaItem_Take* tk : visTakes) {
+                if (!tk) continue;
+                if (TakeIsMIDI && !TakeIsMIDI(tk)) continue;
+                MediaTrack* tr = GetMediaItemTake_Track ? GetMediaItemTake_Track(tk) : nullptr;
+                if (!tr) continue;
+                char nbuf[256] = {};
+                if (GetSetMediaTrackInfo_String) GetSetMediaTrackInfo_String(tr, "P_NAME", nbuf, false);
+                if (!IsChordOrLyricHelperTrack(tr, nbuf) && !IsScoreImportedTrack(tr)) {
+                    anyNonScoreMidiTrack = true;
+                    break;
+                }
+            }
+        } else if (CountTracks && GetTrack) {
+            const int tc = CountTracks(ps.project);
+            for (int ti = 0; ti < tc && !anyNonScoreMidiTrack; ++ti) {
+                MediaTrack* tr = GetTrack(ps.project, ti);
+                if (!tr || IsScoreImportedTrack(tr)) continue;
+                char nbuf[256] = {};
+                if (GetSetMediaTrackInfo_String) GetSetMediaTrackInfo_String(tr, "P_NAME", nbuf, false);
+                if (IsChordOrLyricHelperTrack(tr, nbuf)) continue;
+                const int ic = CountTrackMediaItems ? CountTrackMediaItems(tr) : 0;
+                for (int ii = 0; ii < ic; ++ii) {
+                    MediaItem* it = GetTrackMediaItem ? GetTrackMediaItem(tr, ii) : nullptr;
+                    MediaItem_Take* tk = (it && GetActiveTake) ? GetActiveTake(it) : nullptr;
+                    if (tk && (!TakeIsMIDI || TakeIsMIDI(tk))) {
+                        anyNonScoreMidiTrack = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const bool timelineOnly = (!g_vh.harmonyEditedSinceSourceLoad && !anyNonScoreMidiTrack);
+        LiveScoreSnapshot reaperRef = BuildLiveScoreFromReaper(
+            prefs.followEditorTrackList, visTakes, g_vh.hiddenTrackGuids, timelineOnly);
+        g_vh.liveDoc = BuildLiveScoreFromSourceDoc(
+            *srcDoc, reaperRef, prefs.followEditorTrackList, g_vh.hiddenTrackGuids, g_vh.harmonyEditedSinceSourceLoad);
+    } else {
+        g_vh.liveDoc = BuildLiveScoreFromReaper(prefs.followEditorTrackList, visTakes, g_vh.hiddenTrackGuids, false);
+    }
 
     if (g_vh.renderer) {
         g_vh.renderer->SetData(&g_vh.liveDoc, prefs);
-        SyncPdfSourceForCurrentProject(true);
         const bool transportActive = ps.isPlaying || ps.isPaused;
         const double curSec = transportActive ? ps.playPosSec : ps.editCursorSec;
         g_vh.renderer->UpdatePlayhead(curSec, transportActive);
@@ -4996,19 +5831,13 @@ void ApplyPrefsUpdate(const VerticalScorePrefs& nextPrefs, bool deferDiskSave) {
     }
 
     const bool enabledChanged = (prevPrefs.enabled != nextPrefs.enabled);
-    const bool engineChanged = (prevPrefs.renderEngine != nextPrefs.renderEngine);
     const bool sourceChanged = (prevPrefs.followEditorTrackList != nextPrefs.followEditorTrackList);
-    const bool zoomOnlyChanged = (std::abs(prevPrefs.zoom - nextPrefs.zoom) > 1e-4) &&
-                                 (prevPrefs.layout == nextPrefs.layout) &&
-                                 (prevPrefs.showChords == nextPrefs.showChords) &&
-                                 (prevPrefs.showLyrics == nextPrefs.showLyrics) &&
-                                 (prevPrefs.showDynamics == nextPrefs.showDynamics) &&
-                                 (prevPrefs.showPedals == nextPrefs.showPedals);
     const bool layoutChanged = (prevPrefs.layout != nextPrefs.layout) ||
                                (prevPrefs.showChords != nextPrefs.showChords) ||
                                (prevPrefs.showLyrics != nextPrefs.showLyrics) ||
                                (prevPrefs.showDynamics != nextPrefs.showDynamics) ||
                                (prevPrefs.showPedals != nextPrefs.showPedals) ||
+                               (prevPrefs.showFingerings != nextPrefs.showFingerings) ||
                                (std::abs(prevPrefs.zoom - nextPrefs.zoom) > 1e-4);
     const bool visualChanged = (prevPrefs.theme != nextPrefs.theme) ||
                                (prevPrefs.followPlayback != nextPrefs.followPlayback);
@@ -5022,31 +5851,11 @@ void ApplyPrefsUpdate(const VerticalScorePrefs& nextPrefs, bool deferDiskSave) {
         return;
     }
 
-    if (deferDiskSave && zoomOnlyChanged && !sourceChanged && !engineChanged && g_vh.renderer->IsPdfActive()) {
-        // 出版级 PDF 模式下 Ctrl+滚轮缩放走交互快路径，滚轮停稳 120ms 后自动高清重绘
-        g_vh.renderer->UpdatePdfZoomInteractive(nextPrefs);
-        ClampScroll();
-        if (g_vh.canvasHwnd) InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
-        return;
-    }
-
     if (sourceChanged) {
         RebuildLiveScoreIfNeeded(true);
-    } else if (engineChanged) {
-        g_vh.renderer->UpdateVisualPrefs(nextPrefs);
-        if (nextPrefs.renderEngine == ScoreRenderEngine::MuseScorePdf) {
-            SyncPdfSourceForCurrentProject(true);
-            ApplyLayoutOnlyRefresh();
-        } else if (!g_vh.liveDocIsFull) {
-            RebuildLiveScoreIfNeeded(true);
-        } else {
-            ApplyLayoutOnlyRefresh();
-        }
     } else if (layoutChanged) {
-        // 仅变更缩放/分页/标注开关时直接重排，不重扫工程 MIDI
         ApplyLayoutOnlyRefresh();
     } else if (visualChanged) {
-        // 仅变更主题或跟随翻页时直接重绘，不重扫 MIDI 也不重建布局
         g_vh.renderer->UpdateVisualPrefs(nextPrefs);
         if (g_vh.canvasHwnd) {
             InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
@@ -5069,16 +5878,6 @@ void ShowCanvasContextMenu(HWND hwnd, POINT screenPt) {
         p = g_vh.prefs;
     }
 
-    const bool msAvail = MuseScoreBackend::IsAvailable();
-    const bool pdfReady = g_vh.renderer && g_vh.renderer->HasPdfScore();
-    const UINT pubFlags = MF_STRING |
-                          (p.renderEngine == ScoreRenderEngine::MuseScorePdf ? MF_CHECKED : 0) |
-                          ((!msAvail && !pdfReady) ? MF_GRAYED : 0);
-    AppendMenuW(menu, pubFlags, 151, L"🏛️  出版级视图");
-    AppendMenuW(menu, MF_STRING | (p.renderEngine == ScoreRenderEngine::BuiltinLive ? MF_CHECKED : 0),
-                152, L"✏️  实时视图");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-
     AppendMenuW(menu, MF_STRING | (p.layout == VerticalScoreLayout::PagedDorico ? MF_CHECKED : 0),
                 101, L"📄  分页总谱");
     AppendMenuW(menu, MF_STRING | (p.layout == VerticalScoreLayout::ContinuousFlow ? MF_CHECKED : 0),
@@ -5092,7 +5891,6 @@ void ShowCanvasContextMenu(HWND hwnd, POINT screenPt) {
                 112, L"🌙  暗色主题");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-    // 多轨乐器筛选子菜单（默认与右侧原生轨道/对象列表实时联动）
     AppendMenuW(trkSub, MF_STRING | (p.followEditorTrackList ? MF_CHECKED : 0), 500, L"👁️  跟随轨道列表");
     AppendMenuW(trkSub, MF_STRING | ((!p.followEditorTrackList && g_vh.hiddenTrackGuids.empty()) ? MF_CHECKED : 0),
                 501, L"☑️  显示全部轨道");
@@ -5112,6 +5910,7 @@ void ShowCanvasContextMenu(HWND hwnd, POINT screenPt) {
     AppendMenuW(menu, MF_STRING | (p.showLyrics ? MF_CHECKED : 0), 122, L"📝  歌词");
     AppendMenuW(menu, MF_STRING | (p.showDynamics ? MF_CHECKED : 0), 123, L"🎚️  力度");
     AppendMenuW(menu, MF_STRING | (p.showPedals ? MF_CHECKED : 0), 124, L"🦶  踏板");
+    AppendMenuW(menu, MF_STRING | (p.showFingerings ? MF_CHECKED : 0), 126, L"🖐️  指法");
     AppendMenuW(menu, MF_STRING | (p.followPlayback ? MF_CHECKED : 0), 125, L"🔄  跟随播放自动滚动");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
@@ -5120,8 +5919,9 @@ void ShowCanvasContextMenu(HWND hwnd, POINT screenPt) {
     AppendMenuW(menu, MF_STRING, 133, L"🎯  重置缩放");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 153, L"📎  关联原谱...");
-    AppendMenuW(menu, MF_STRING | (!msAvail ? MF_GRAYED : 0), 154, L"🎹  从当前轨道重排");
-    AppendMenuW(menu, MF_STRING | (!msAvail ? MF_GRAYED : 0), 155, L"🔄  刷新出版级总谱");
+    if (g_vh.liveDoc.fromSourceFile) {
+        AppendMenuW(menu, MF_STRING, 154, L"🎹  使用实时轨道 MIDI");
+    }
     if (g_vh.onImportCb) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, 141, L"📂  导入乐谱...");
@@ -5146,14 +5946,12 @@ void ShowCanvasContextMenu(HWND hwnd, POINT screenPt) {
     else if (cmd == 123) { p.showDynamics = !p.showDynamics; changed = true; }
     else if (cmd == 124) { p.showPedals = !p.showPedals; changed = true; }
     else if (cmd == 125) { p.followPlayback = !p.followPlayback; changed = true; }
+    else if (cmd == 126) { p.showFingerings = !p.showFingerings; changed = true; }
     else if (cmd == 131) { p.zoom = std::clamp(p.zoom + 0.12, 0.55, 1.85); changed = true; }
     else if (cmd == 132) { p.zoom = std::clamp(p.zoom - 0.12, 0.55, 1.85); changed = true; }
     else if (cmd == 133) { p.zoom = 1.0; changed = true; }
-    else if (cmd == 151) { p.renderEngine = ScoreRenderEngine::MuseScorePdf; changed = true; }
-    else if (cmd == 152) { p.renderEngine = ScoreRenderEngine::BuiltinLive; changed = true; }
     else if (cmd == 153) { NativeNotationVerticalHook::PickAndLinkSourceScoreFile(); return; }
-    else if (cmd == 154) { NativeNotationVerticalHook::RerenderFromReaperMidi(true); return; }
-    else if (cmd == 155) { NativeNotationVerticalHook::RefreshPublicationScore(true); return; }
+    else if (cmd == 154) { NativeNotationVerticalHook::ClearSourceScoreLink(); return; }
     else if (cmd == 141 && g_vh.onImportCb) { g_vh.onImportCb(); return; }
     else if (cmd == 500) {
         p.followEditorTrackList = true;
@@ -5381,7 +6179,11 @@ LRESULT CALLBACK VerticalCanvasWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
                     if (hit.trackPtr && SetOnlyTrackSelected) {
                         SetOnlyTrackSelected(hit.trackPtr);
                     }
-                    g_vh.lastScoreModeCmd = kMidiCmdModePianoRoll;
+                    if (IsScoreImportedTrack(hit.trackPtr)) {
+                        g_vh.lastScoreModeCmd = kMidiCmdModePianoRoll;
+                    } else if (hit.trackPtr) {
+                        g_vh.lastNormalModeCmd = kMidiCmdModePianoRoll;
+                    }
                     if (targetItem && Main_OnCommandEx && SetMediaItemSelected) {
                         Main_OnCommandEx(kMainCmdUnselectAllItems, 0, nullptr);
                         SetMediaItemSelected(targetItem, true);
@@ -5575,16 +6377,13 @@ LRESULT CALLBACK MidiViewSizeSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
         return DefSubclassProc(hwnd, msg, wp, lp);
     }
-    const bool ownerIsScoreTrack = IsScoreImportedTrack(GetEditorActiveTrack(ownerEditor));
     if (msg == WM_SHOWWINDOW && wp == TRUE) {
-        if (ownerIsScoreTrack && NativeNotationVerticalHook::IsEnabled() && !g_vh.canvasVisible) {
+        if (NativeNotationVerticalHook::IsEnabled() && !g_vh.canvasVisible) {
             ActivateCanvasOverlayOnHost(hwnd);
-        } else if (!ownerIsScoreTrack && g_vh.canvasVisible) {
-            HideCanvasOverlay();
         }
     } else if (msg == WM_WINDOWPOSCHANGING && lp != 0) {
         auto* pos = reinterpret_cast<const WINDOWPOS*>(lp);
-        if ((pos->flags & SWP_SHOWWINDOW) != 0 && ownerIsScoreTrack &&
+        if ((pos->flags & SWP_SHOWWINDOW) != 0 &&
             NativeNotationVerticalHook::IsEnabled() && !g_vh.canvasVisible) {
             ActivateCanvasOverlayOnHost(hwnd);
         } else if ((pos->flags & SWP_HIDEWINDOW) != 0 && g_vh.canvasVisible) {
@@ -5709,7 +6508,7 @@ bool EnsureCanvasAttached(HWND editorHwnd, HWND midiViewHwnd) {
     }
 
     auto renderer = std::make_unique<VerticalScoreRenderer>();
-    if (!renderer->Initialize(cv)) {
+    if (!renderer->Initialize(cv, NativeNotationVerticalHook::GetPrefs())) {
         // D2D 初始化失败时立即安全回退，绝不留下空白子窗口遮死原生乐谱视图
         DestroyWindow(cv);
         RemoveWindowSubclass(midiViewHwnd, MidiViewSizeSubclassProc, kMidiViewHookSubclassId);
@@ -5719,36 +6518,8 @@ bool EnsureCanvasAttached(HWND editorHwnd, HWND midiViewHwnd) {
     g_vh.hookedEditor = editorHwnd;
     g_vh.hookedMidiView = midiViewHwnd;
     g_vh.canvasHwnd = cv;
-    renderer->SetPdfPageReadyCallback([]() {
-        if (!g_vh.pdfPageInvalidatePosted.exchange(true, std::memory_order_acq_rel)) {
-            ReaperBridge::PostUiTask([]() {
-                g_vh.pdfPageInvalidatePosted.store(false, std::memory_order_release);
-                if (g_vh.renderer) {
-                    g_vh.renderer->CommitPendingPdfLoad();
-                }
-                if (g_vh.canvasHwnd && g_vh.canvasVisible && IsWindow(g_vh.canvasHwnd)) {
-                    InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
-                }
-            });
-        }
-    });
     g_vh.renderer = std::move(renderer);
     g_vh.renderer->Resize(w, h);
-    if (g_vh.hasPendingPdfResult) {
-        MuseScoreRenderResult pending = std::move(g_vh.pendingPdfResult);
-        g_vh.hasPendingPdfResult = false;
-        g_vh.renderer->LoadPdfScoreAsync(pending.pdfPath, std::move(pending.posMap), [](bool ok) {
-            if (!ok || !g_vh.renderer) return;
-            const ProjectSnapshot ps = ProjectContext::Snapshot();
-            const bool transportActive = ps.isPlaying || ps.isPaused;
-            const double curSec = transportActive ? ps.playPosSec : ps.editCursorSec;
-            g_vh.renderer->UpdatePlayhead(curSec, transportActive);
-            ClampScroll();
-            if (g_vh.canvasHwnd && g_vh.canvasVisible) {
-                InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
-            }
-        });
-    }
     g_vh.lastDrawnSec = -1.0;
     g_vh.forceRebuild = true;
     return true;
@@ -5774,10 +6545,9 @@ void SyncVerticalScoreOverlayTick() {
         }
     }
 
-    // 只要 MIDI 编辑器存在 midiscoreview（哪怕当前还在钢琴卷帘模式），提前预挂载隐藏画布与子类化，
+    // 只要 MIDI 编辑器存在 midiscoreview（无论导入谱轨还是普通多轨），提前预挂载隐藏画布与子类化，
     // 确保切入乐谱模式收到 WM_SHOWWINDOW 的同一毫秒即刻接管，彻底消除先闪一帧原生视图。
     if (p.enabled && ms.editorHwnd && !ShouldSuppressNotationOverlay(ms.editorHwnd) &&
-        IsScoreImportedTrack(ms.activeTrack ? ms.activeTrack : GetEditorActiveTrack(ms.editorHwnd)) &&
         ms.scoreViewHwnd && IsWindow(ms.scoreViewHwnd) &&
         g_vh.hookedMidiView != ms.scoreViewHwnd) {
         EnsureCanvasAttached(ms.editorHwnd, ms.scoreViewHwnd);
@@ -5798,9 +6568,9 @@ void SyncVerticalScoreOverlayTick() {
         targetHost = g_vh.hookedMidiView;
     }
 
-    const bool activeIsScore = IsScoreImportedTrack(
-        ms.activeTrack ? ms.activeTrack : GetEditorActiveTrack(targetEditor));
-    const bool wantOverlay = p.enabled && activeIsScore && targetEditor != nullptr && targetHost != nullptr;
+    // 默认打开模式隔离由 SyncEditorTrackMode 负责；一旦处于乐谱模式，所有普通多轨与导入轨均启用 MuseScore 纵向渲染
+    const bool wantOverlay = p.enabled && targetEditor != nullptr && targetHost != nullptr &&
+                             !ShouldSuppressNotationOverlay(targetEditor);
 
     if (!wantOverlay) {
         HideCanvasOverlay();
@@ -5882,24 +6652,7 @@ void SyncVerticalScoreOverlayTick() {
             g_vh.lastAutoScrollTickMs = 0;
         }
 
-        const bool busyRendering = (p.renderEngine == ScoreRenderEngine::MuseScorePdf && MuseScoreBackend::IsRendering());
-        bool needCrispZoom = false;
-        if (g_vh.renderer->NeedsDeferredPdfCrispRedraw()) {
-            g_vh.renderer->MarkPdfZoomSettled();
-            needCrispZoom = true;
-        }
-        bool needBusyAnim = false;
-        if (busyRendering) {
-            if (nowMs - g_vh.lastBusyBarPaintMs >= 48) {
-                g_vh.lastBusyBarPaintMs = nowMs;
-                needBusyAnim = true;
-            }
-        } else if (g_vh.lastPdfBusyBarDrawn) {
-            needBusyAnim = true;
-        }
-        g_vh.lastPdfBusyBarDrawn = busyRendering;
-
-        if (needPlayheadRedraw || scrolled || needCrispZoom || needBusyAnim) {
+        if (needPlayheadRedraw || scrolled) {
             InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
         }
     }
@@ -5921,6 +6674,9 @@ void NativeNotationVerticalHook::Initialize() {
         ReaperBridge::PostUiTask([]() { SyncVerticalScoreOverlayTick(); });
     });
     g_vh.harmEvtToken = EventBus::Subscribe("harmony.timeline_changed", [](const EventPayload&) {
+        if (g_vh.canvasVisible && g_vh.liveDoc.fromSourceFile) {
+            g_vh.harmonyEditedSinceSourceLoad = true;
+        }
         g_vh.forceRebuild = true;
     });
     g_vh.harmScaleEvtToken = EventBus::Subscribe("harmony.scale_changed", [](const EventPayload&) {
@@ -5947,7 +6703,6 @@ void NativeNotationVerticalHook::Initialize() {
 }
 
 void NativeNotationVerticalHook::Shutdown(bool isProcessTerminating) {
-    MuseScoreBackend::Shutdown();
     if (g_vh.cbtHook) {
         UnhookWindowsHookEx(g_vh.cbtHook);
         g_vh.cbtHook = nullptr;
@@ -6048,36 +6803,30 @@ void NativeNotationVerticalHook::SetImportCallback(std::function<void()> cb) {
 }
 
 void NativeNotationVerticalHook::NotifyScoreImported(const std::wstring& sourcePath) {
-    if (sourcePath.empty()) return;
+    if (!IsDirectScoreFilePath(sourcePath)) return;
     ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
-    g_vh.pdfSyncedProject = proj;
-    g_vh.pdfAutoTriggeredForProject = true;
-    g_vh.activePdfSourcePath = sourcePath;
-    g_vh.activePdfSourceMode = "file";
+    g_vh.sourceLinkExplicitlyCleared = false;
+    g_vh.harmonyEditedSinceSourceLoad = false;
+    g_vh.activeSourcePath = sourcePath;
     ReaperBridge::SetProjectExt("score_sync_source_path", ReaperBridge::WideToUtf8(sourcePath), proj);
     ReaperBridge::SetProjectExt("score_sync_source_mode", "file", proj);
-
-    const VerticalScorePrefs p = GetPrefs();
-    if (p.renderEngine == ScoreRenderEngine::MuseScorePdf) {
-        StartMuseScoreFileRender(sourcePath, false);
+    SaveLocalProjectScoreLink(GetProjectFilePathW(proj), sourcePath);
+    LoadCachedSourceScore(sourcePath);
+    g_vh.forceRebuild = true;
+    if (g_vh.canvasHwnd && g_vh.canvasVisible) {
+        RebuildLiveScoreIfNeeded(true);
     }
 }
 
 void NativeNotationVerticalHook::LinkSourceScoreFile(const std::wstring& sourcePath) {
-    if (sourcePath.empty()) return;
-    VerticalScorePrefs p = GetPrefs();
-    if (p.renderEngine != ScoreRenderEngine::MuseScorePdf) {
-        p.renderEngine = ScoreRenderEngine::MuseScorePdf;
-        ApplyPrefsUpdate(p, false);
-    }
     NotifyScoreImported(sourcePath);
 }
 
 void NativeNotationVerticalHook::PickAndLinkSourceScoreFile() {
     std::wstring initDir;
-    if (!g_vh.activePdfSourcePath.empty()) {
-        const size_t slash = g_vh.activePdfSourcePath.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) initDir = g_vh.activePdfSourcePath.substr(0, slash);
+    if (!g_vh.activeSourcePath.empty()) {
+        const size_t slash = g_vh.activeSourcePath.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) initDir = g_vh.activeSourcePath.substr(0, slash);
     }
     if (initDir.empty()) {
         initDir = ReaperBridge::Utf8ToWide(StateStore::GetString("score_last_dir"));
@@ -6091,10 +6840,9 @@ void NativeNotationVerticalHook::PickAndLinkSourceScoreFile() {
     ofn.nMaxFile = static_cast<DWORD>(std::size(buf));
     if (!initDir.empty()) ofn.lpstrInitialDir = initDir.c_str();
     ofn.lpstrFilter =
-        L"乐谱与 PDF (*.mscz; *.mscx; *.musicxml; *.xml; *.mxl; *.pdf)\0*.mscz;*.mscx;*.musicxml;*.xml;*.mxl;*.pdf\0"
+        L"MuseScore / MusicXML (*.mscz; *.mscx; *.musicxml; *.xml; *.mxl)\0*.mscz;*.mscx;*.musicxml;*.xml;*.mxl\0"
         L"MuseScore (*.mscz; *.mscx)\0*.mscz;*.mscx\0"
         L"MusicXML (*.musicxml; *.xml; *.mxl)\0*.musicxml;*.xml;*.mxl\0"
-        L"PDF 乐谱 (*.pdf)\0*.pdf\0"
         L"所有文件 (*.*)\0*.*\0";
     ofn.nFilterIndex = 1;
     ofn.lpstrTitle = L"关联原谱";
@@ -6109,49 +6857,16 @@ void NativeNotationVerticalHook::PickAndLinkSourceScoreFile() {
     LinkSourceScoreFile(chosen);
 }
 
-void NativeNotationVerticalHook::RerenderFromReaperMidi(bool forceRerender) {
-    if (!MuseScoreBackend::IsAvailable()) return;
-    VerticalScorePrefs p = GetPrefs();
-    if (p.renderEngine != ScoreRenderEngine::MuseScorePdf) {
-        p.renderEngine = ScoreRenderEngine::MuseScorePdf;
-        ApplyPrefsUpdate(p, false);
-    }
+void NativeNotationVerticalHook::ClearSourceScoreLink() {
     ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
-    g_vh.pdfSyncedProject = proj;
-    g_vh.pdfAutoTriggeredForProject = true;
-    // 先刷新实时工程快照，再将其反导出为 MusicXML 交由 MuseScore 4 重排
-    const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
-    HWND refEd = (ms.editorHwnd && IsWindow(ms.editorHwnd))
-                     ? ms.editorHwnd
-                     : ((g_vh.hookedEditor && IsWindow(g_vh.hookedEditor)) ? g_vh.hookedEditor : nullptr);
-    std::vector<MediaItem_Take*> visTakes;
-    if (p.followEditorTrackList) visTakes = CollectEditorVisibleTakes(refEd);
-    g_vh.liveDoc = BuildLiveScoreFromReaper(p.followEditorTrackList, visTakes, g_vh.hiddenTrackGuids, false);
-    g_vh.liveDocIsFull = true;
-    if (g_vh.renderer) {
-        g_vh.renderer->SetData(&g_vh.liveDoc, p);
-    }
-    StartMuseScoreMidiRender(forceRerender);
-}
-
-void NativeNotationVerticalHook::RefreshPublicationScore(bool forceRerender) {
-    if (!MuseScoreBackend::IsAvailable()) return;
-    VerticalScorePrefs p = GetPrefs();
-    if (p.renderEngine != ScoreRenderEngine::MuseScorePdf) {
-        p.renderEngine = ScoreRenderEngine::MuseScorePdf;
-        ApplyPrefsUpdate(p, false);
-    }
-    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
-    const std::string mode = !g_vh.activePdfSourceMode.empty()
-                                 ? g_vh.activePdfSourceMode
-                                 : ReaperBridge::GetProjectExt("score_sync_source_mode", proj);
-    const std::wstring srcW = !g_vh.activePdfSourcePath.empty()
-                                  ? g_vh.activePdfSourcePath
-                                  : ReaperBridge::Utf8ToWide(ReaperBridge::GetProjectExt("score_sync_source_path", proj));
-    if (mode == "file" && !srcW.empty()) {
-        StartMuseScoreFileRender(srcW, forceRerender);
-    } else {
-        RerenderFromReaperMidi(forceRerender);
+    g_vh.sourceLinkExplicitlyCleared = true;
+    g_vh.activeSourcePath.clear();
+    ReaperBridge::SetProjectExt("score_sync_source_mode", "reaper_midi", proj);
+    ReaperBridge::SetProjectExt("score_sync_source_path", "", proj);
+    SaveLocalProjectScoreLink(GetProjectFilePathW(proj), L"");
+    g_vh.forceRebuild = true;
+    if (g_vh.canvasHwnd && g_vh.canvasVisible) {
+        RebuildLiveScoreIfNeeded(true);
     }
 }
 

@@ -502,6 +502,7 @@ private:
 struct XmlNode {
     std::string tag; // 本地标签名（自动去除命名空间前缀）
     std::string text;
+    std::vector<std::pair<size_t, std::string>> mixedText; // 仅对富文本节点记录混合文本在 children 间的精确顺序
     std::vector<std::pair<std::string, std::string>> attrs;
     std::vector<XmlNode> children;
 
@@ -587,11 +588,20 @@ bool ParseXmlSafe(const std::string& xml, XmlNode& rootOut) {
         while (i < n && std::isspace(static_cast<unsigned char>(xml[i]))) ++i;
     };
 
+    auto appendTextToCurrent = [&](std::string_view rawSeg) {
+        XmlNode& cur = currentNode();
+        const std::string unesc = XmlUnescape(rawSeg);
+        cur.text += unesc;
+        if (cur.tag == "text" || cur.tag == "words" || cur.tag == "b" || cur.tag == "i" || cur.tag == "font") {
+            cur.mixedText.emplace_back(cur.children.size(), unesc);
+        }
+    };
+
     while (i < n) {
         const size_t lt = xml.find('<', i);
         if (lt == std::string::npos) {
             if (i < n) {
-                currentNode().text += XmlUnescape(std::string_view(xml).substr(i));
+                appendTextToCurrent(std::string_view(xml).substr(i));
             }
             break;
         }
@@ -605,7 +615,7 @@ bool ParseXmlSafe(const std::string& xml, XmlNode& rootOut) {
                 }
             }
             if (anyNonWs) {
-                currentNode().text += XmlUnescape(seg);
+                appendTextToCurrent(seg);
             }
         }
         i = lt + 1;
@@ -800,6 +810,19 @@ void CollectCleanMuseScoreRichText(const XmlNode& node, std::string& out) {
         else if (sym == "metNoteHalfUp") out += "𝅗𝅥";
         else if (sym == "metNote8thUp") out += "♪";
         else if (sym == "metAugmentationDot") out += ".";
+        return;
+    }
+    if (!node.mixedText.empty()) {
+        size_t mtIdx = 0;
+        for (size_t ci = 0; ci < node.children.size(); ++ci) {
+            while (mtIdx < node.mixedText.size() && node.mixedText[mtIdx].first <= ci) {
+                out += node.mixedText[mtIdx++].second;
+            }
+            CollectCleanMuseScoreRichText(node.children[ci], out);
+        }
+        while (mtIdx < node.mixedText.size()) {
+            out += node.mixedText[mtIdx++].second;
+        }
         return;
     }
     if (!node.text.empty()) {
@@ -1060,6 +1083,16 @@ void ExtractMuseScoreStaffNotes(
                         if (!noteEl.ChildInt("pitch", midi)) continue;
                         midi = std::clamp(midi, 0, 127);
 
+                        int8_t spelledStep = -1;
+                        int8_t spelledAlter = 0;
+                        int tpc = 0;
+                        if (noteEl.ChildInt("tpc", tpc) && tpc >= -1 && tpc <= 33) {
+                            static constexpr int8_t kTpcToStep[7] = {3, 0, 4, 1, 5, 2, 6}; // F C G D A E B
+                            const int rel = tpc - 13;
+                            spelledAlter = static_cast<int8_t>(std::clamp(static_cast<int>(std::floor(static_cast<double>(rel) / 7.0)), -2, 2));
+                            spelledStep = kTpcToStep[((rel % 7) + 7) % 7];
+                        }
+
                         bool isTieStart = false;
                         bool isTieStop = false;
                         int anchorFinger = 0;
@@ -1083,6 +1116,8 @@ void ExtractMuseScoreStaffNotes(
                         ev.offsetTicks = offset;
                         ev.durationTick = durTicks;
                         ev.midi = midi;
+                        ev.spelledStep = spelledStep;
+                        ev.spelledAlter = spelledAlter;
                         ev.hand = hand;
                         ev.staffNumber = staffNum;
                         ev.voiceIndex = voiceId;
@@ -1629,11 +1664,24 @@ bool ParseMuseScoreXml(const std::string& xmlText,
         const bool startRep = pm.FirstChild("startRepeat") != nullptr;
         const bool endRep = pm.FirstChild("endRepeat") != nullptr;
         bool endDouble = false;
-        std::vector<const XmlNode*> barLines;
-        pm.CollectDescendants("BarLine", barLines);
-        for (const XmlNode* bl : barLines) {
-            if (ToLowerAscii(bl->ChildText("subtype")) == "double") endDouble = true;
-        }
+        bool lineBreakAfter = false;
+        bool pageBreakAfter = false;
+        auto scanMeasureMarks = [&](const XmlNode& mNode) {
+            std::vector<const XmlNode*> barLines;
+            mNode.CollectDescendants("BarLine", barLines);
+            for (const XmlNode* bl : barLines) {
+                if (ToLowerAscii(bl->ChildText("subtype")) == "double") endDouble = true;
+            }
+            for (const auto& mc : mNode.children) {
+                if (mc.tag == "LayoutBreak") {
+                    const std::string sub = ToLowerAscii(mc.ChildText("subtype"));
+                    if (sub == "line") lineBreakAfter = true;
+                    else if (sub == "page") pageBreakAfter = true;
+                }
+            }
+        };
+        scanMeasureMarks(pm);
+        if (mIdx < staff1Measures.size()) scanMeasureMarks(*staff1Measures[mIdx]);
 
         rawMeasures.push_back(RawMeasureSpan{mStartTick, mStartTick + mDurTicks, curBeats, curBeatType, startRep, endRep, endDouble});
 
@@ -1649,6 +1697,8 @@ bool ParseMuseScoreXml(const std::string& xmlText,
         tl.startRepeat = startRep;
         tl.endRepeat = endRep;
         tl.endDoubleBarline = endDouble;
+        tl.lineBreakAfter = lineBreakAfter;
+        tl.pageBreakAfter = pageBreakAfter;
         outDoc.measureTimelines.push_back(std::move(tl));
 
         mStartTick += mDurTicks;
@@ -1866,7 +1916,13 @@ bool ParseMusicXml(const std::string& xmlText,
 
             for (const auto& child : mEl.children) {
                 const std::string& tag = child.tag;
-                if (tag == "attributes") {
+                if (tag == "print" && isTimelineSource && !outDoc.measureTimelines.empty()) {
+                    if (ToLowerAscii(child.Attr("new-page")) == "yes") {
+                        outDoc.measureTimelines.back().pageBreakAfter = true;
+                    } else if (ToLowerAscii(child.Attr("new-system")) == "yes") {
+                        outDoc.measureTimelines.back().lineBreakAfter = true;
+                    }
+                } else if (tag == "attributes") {
                     int dv = 0;
                     if (child.ChildInt("divisions", dv) && dv > 0) curDiv = dv;
                     int stv = 0;
@@ -2022,6 +2078,26 @@ bool ParseMusicXml(const std::string& xmlText,
                     if (!pitchEl) continue;
 
                     const int midi = ParseMusicXmlPitchToMidi(*pitchEl);
+                    int8_t spelledStep = -1;
+                    int8_t spelledAlter = 0;
+                    {
+                        const std::string st = pitchEl->ChildText("step");
+                        int alt = 0;
+                        pitchEl->ChildInt("alter", alt);
+                        if (!st.empty()) {
+                            switch (std::toupper(static_cast<unsigned char>(st[0]))) {
+                                case 'C': spelledStep = 0; break;
+                                case 'D': spelledStep = 1; break;
+                                case 'E': spelledStep = 2; break;
+                                case 'F': spelledStep = 3; break;
+                                case 'G': spelledStep = 4; break;
+                                case 'A': spelledStep = 5; break;
+                                case 'B': spelledStep = 6; break;
+                                default: break;
+                            }
+                            if (spelledStep >= 0) spelledAlter = static_cast<int8_t>(std::clamp(alt, -2, 2));
+                        }
+                    }
                     int voice = 1;
                     child.ChildInt("voice", voice);
                     int staff = 1;
@@ -2071,6 +2147,8 @@ bool ParseMusicXml(const std::string& xmlText,
                     ev.offsetTicks = noteOff;
                     ev.durationTick = durTicks;
                     ev.midi = midi;
+                    ev.spelledStep = spelledStep;
+                    ev.spelledAlter = spelledAlter;
                     ev.staffNumber = staff;
                     ev.voiceIndex = voice;
                     ev.hand = (staff >= 2) ? Hand::LH : Hand::RH;
