@@ -129,6 +129,7 @@
 #define REAPERAPI_WANT_MIDI_DeleteCC
 #define REAPERAPI_WANT_MIDI_DeleteTextSysexEvt
 #define REAPERAPI_WANT_MIDI_DisableSort
+#define REAPERAPI_WANT_MIDI_EnumSelNotes
 #define REAPERAPI_WANT_MIDI_GetCC
 #define REAPERAPI_WANT_MIDI_GetGrid
 #define REAPERAPI_WANT_MIDI_GetNote

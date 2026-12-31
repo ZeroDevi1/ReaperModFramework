@@ -57,6 +57,7 @@ enum class HitKind : uint8_t {
     SectionToggle,
     BtnDockBack,
     BtnGhost,
+    BtnMultiEdit,
     BtnGridPick,
     BtnTimeQ,
     SliderStrength,
@@ -1128,7 +1129,7 @@ void PaintInspector(HWND hwnd) {
             rx -= static_cast<float>(5.0 * dpi);
         }
 
-        const float ghostW = static_cast<float>((w < static_cast<int>(235.0 * dpi) ? 52.0 : 68.0) * dpi);
+        const float ghostW = static_cast<float>((w < static_cast<int>(235.0 * dpi) ? 46.0 : 62.0) * dpi);
         rx -= ghostW;
         const bool ghostOn = MidiEditorContext::IsGhostNotesEnabled();
         Gdiplus::SolidBrush gBg(PalCol(ghostOn ? pal.btnActiveBg : pal.btnBg));
@@ -1143,6 +1144,23 @@ void PaintInspector(HWND hwnd) {
                      Gdiplus::RectF(rx, barY, ghostW, barH),
                      ghostOn ? txtPri : txtSec, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
         PushHit(MakeRect(rx, barY, ghostW, barH), HitKind::BtnGhost);
+
+        rx -= static_cast<float>(4.0 * dpi);
+        const float focusW = static_cast<float>((w < static_cast<int>(235.0 * dpi) ? 40.0 : 48.0) * dpi);
+        rx -= focusW;
+        const bool activeOnly = MidiEditorContext::IsActiveItemOnlyFocus();
+        Gdiplus::SolidBrush fBg(PalCol(activeOnly ? pal.btnActiveBg : pal.btnBg));
+        FillRoundRect(g, rx, barY, focusW, barH, static_cast<float>(2 * dpi), fBg);
+        Gdiplus::Pen fEd(PalCol(activeOnly ? primaryBtnBorder : pal.border), 1.0f);
+        DrawRoundRect(g, rx, barY, focusW, barH, static_cast<float>(2 * dpi), fEd);
+        if (activeOnly) {
+            Gdiplus::SolidBrush fBar(PalCol(mutedAccent));
+            g.FillRectangle(&fBar, rx + 1.0f, barY + barH - static_cast<float>(2 * dpi), focusW - 2.0f, static_cast<float>(2 * dpi));
+        }
+        DrawTextUtf8(g, activeOnly ? "专注" : "共编", tinyFont,
+                     Gdiplus::RectF(rx, barY, focusW, barH),
+                     activeOnly ? txtPri : txtSec, Gdiplus::StringAlignmentCenter, Gdiplus::StringAlignmentCenter);
+        PushHit(MakeRect(rx, barY, focusW, barH), HitKind::BtnMultiEdit);
 
         const bool hasChord = !g_st.noteSum.detectedChord.empty();
         const float chordW = hasChord ? static_cast<float>(56.0 * dpi) : 0.0f;
@@ -1757,6 +1775,10 @@ LRESULT CALLBACK InspectorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 }
                 case HitKind::BtnGhost:
                     MidiEditorContext::ToggleGhostNotes();
+                    RepaintPanel();
+                    return 0;
+                case HitKind::BtnMultiEdit:
+                    MidiEditorContext::SetActiveItemOnlyFocus(!MidiEditorContext::IsActiveItemOnlyFocus(), true);
                     RepaintPanel();
                     return 0;
                 case HitKind::BtnGridPick:
@@ -2876,6 +2898,7 @@ public:
         sub("midi_editor.changed");
         sub("midi_editor.mode_changed");
         sub("midi_editor.ghost_changed");
+        sub("midi_editor.focus_mode_changed");
         sub("harmony.scale_changed");
         sub("harmony.follow_changed");
         sub("harmony.chord_changed");

@@ -1,0 +1,13 @@
+{
+  "id": "cubase-multitrack",
+  "displayName": "Cubase 风格多轨编辑 (Cubase Multi-Track)",
+  "version": "1.0.0",
+  "priority": 31,
+  "enabled": true,
+  "description": "对齐 Cubase 多轨编曲逻辑并保留 REAPER 原生特性：钢琴卷帘多选即共编、点击他轨音符自动切活动轨并同步主轨试奏、一键切换共编/专注、卷帘打开轨独奏与上下切轨；主编排支持点选片段跟随选轨与 Cubase 文件夹分组联动编辑。",
+  "native": {
+    "sources": [
+      "native/cubase_multitrack_mod.cpp"
+    ]
+  }
+}

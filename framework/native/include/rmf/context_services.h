@@ -212,7 +212,7 @@ struct MidiEditorSnapshot {
     MediaTrack* activeTrack = nullptr;
     int visibleTakeCount = 0;
     int editableTakeCount = 0;
-    bool activeItemOnlyFocus = true;
+    bool activeItemOnlyFocus = false;
     bool ghostNotesEnabled = false;
     GhostNoteScope ghostScope = GhostNoteScope::OverlappingTracks;
     uint64_t version = 0;
@@ -229,6 +229,9 @@ public:
     static bool IsActiveItemOnlyFocus() noexcept;
     static void SetActiveItemOnlyFocus(bool enabled, bool applyNow = true);
     static void ApplyActiveItemOnlyFocus(HWND editorHwnd);
+    static bool UnlockAllVisibleEditable(HWND editorHwnd = nullptr);
+    static bool IsInInternalSync() noexcept;
+    static void SetExplicitMultiItemSession(bool active) noexcept;
 
     // 共享只读幽灵音符（Ghost Notes）：显示参照轨暗色音符并强制锁定他轨不可编辑
     static bool IsGhostNotesEnabled() noexcept;
@@ -245,6 +248,7 @@ public:
     static bool SyncVisibleItems(HWND editorHwnd, const std::vector<MediaItem*>& items);
     static bool SyncEditableItems(HWND editorHwnd, const std::vector<MediaItem*>& items);
     static bool LockOtherTracksReadOnly(HWND editorHwnd, bool includeSameTrackItems = true);
+    static bool ActivateItemInEditor(HWND editorHwnd, MediaItem* targetItem, bool preserveMultiEdit = true);
     static bool ActivateTrackInEditor(HWND editorHwnd, MediaTrack* track);
     static void NotifyManualColorModeChange() noexcept;
     static void RefreshNow();

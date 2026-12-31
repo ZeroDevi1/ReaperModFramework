@@ -1,0 +1,15 @@
+{
+  "id": "s3-sync",
+  "displayName": "S3 跨平台配置同步 (S3 Sync)",
+  "version": "1.0.0",
+  "priority": 38,
+  "enabled": true,
+  "description": "基于任意 S3 兼容对象存储增量同步 REAPER 与扩展配置，支持 Windows 与 macOS 路径占位符、reaper.ini 本机键保护及快捷键/鼠标修饰键跨平台自适应映射。",
+  "native": {
+    "sources": [
+      "native/s3_client.cpp",
+      "native/s3_sync_engine.cpp",
+      "native/s3_sync_mod.cpp"
+    ]
+  }
+}
