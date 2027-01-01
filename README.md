@@ -52,7 +52,7 @@ python .\build.py --release-zip v0.1.0
 | [arranger-track](mods/arranger-track/) | 以原生 Region 为乐段，循环试听、追加副本、交换相邻乐段或指定编曲顺序。 |
 | [midi-inspector](mods/midi-inspector/) | 嵌入钢琴卷帘右侧与原生轨道列表同槽切换的 REAPER 原生中性风 MIDI 检查器（左侧琴键零闪烁、原生分隔条拖拽调宽、支持一键弹出/收回独立可停靠窗），提供时值量化（强度/摇摆）、和弦轨联动音阶吸附、Cubase 16 风格 MIDI 扫弦（起音/尾音强度、斜率、对齐、固定尾音、交替扫弦与力度斜率）、实时力度、连奏移调及一键幽灵音符。 |
 | [midi-visibility-panel](mods/midi-visibility-panel/) | 将原生 MIDI Track List 停靠到左侧并与检查器协同布局，提供一键只读幽灵音符开关与网格精度菜单。 |
-| [piano-roll-default-zoom](mods/piano-roll-default-zoom/) | 首次打开空白 MIDI Item 时按 DPI 调整音符行高。 |
+| [piano-roll-default-zoom](mods/piano-roll-default-zoom/) | 每次打开钢琴卷帘时按可编辑片段的时间范围和音域自动缩放，支持多轨共编。空白片段按 DPI 设置行高，编辑和共编切轨时保留手动缩放。 |
 | [score-sync](mods/score-sync/) | 在原生乐谱视图内显示多轨垂直总谱，支持 MuseScore 和 MusicXML 导入。 |
 | [audio-tempo-sync](mods/audio-tempo-sync/) | 为音频对象设置节拍时间基准与变速拉伸，使音频随工程速度变化。 |
 | [instrument-quick-open](mods/instrument-quick-open/) | 查找并开关当前轨、MIDI 发送目标或父文件夹上的音源窗口。 |

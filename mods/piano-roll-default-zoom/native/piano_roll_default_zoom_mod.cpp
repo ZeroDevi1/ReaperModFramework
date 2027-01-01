@@ -2,24 +2,24 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <mutex>
+#include <limits>
 #include <string>
-#include <unordered_set>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 namespace rmf::mods {
 namespace {
 
-constexpr int kMidiCmdZoomInVert = 40111; // View: Zoom in vertically
-constexpr int kMaxZoomSteps = 16;
-constexpr int kMaxEmptyNonNoteEvts = 16;
-constexpr size_t kEmptyChunkBufBytes = 16384;
-
+constexpr int kZoomInVert = 40111;
+constexpr int kZoomOutVert = 40112;
+constexpr int kZoomToLoop = 40726;
+constexpr int kZoomToContent = 40466;
+constexpr int kOpenMidiEditor = 40153;
 std::atomic<bool> g_enabled{true};
-std::mutex g_seenMutex;
-std::unordered_set<std::string> g_seenTakes;
 
 UINT QueryWindowDpi(HWND hwnd) noexcept {
     using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
@@ -34,124 +34,281 @@ UINT QueryWindowDpi(HWND hwnd) noexcept {
     return 96;
 }
 
-std::string MakeTakeKey(MediaItem_Take* take) {
-    if (!take) return {};
-    if (GetSetMediaItemTakeInfo_String) {
-        char guid[128] = {};
-        if (GetSetMediaItemTakeInfo_String(take, "GUID", guid, false) && guid[0] != '\0') {
-            return std::string(guid);
-        }
-    }
-    char ptrBuf[32] = {};
-    std::snprintf(ptrBuf, sizeof(ptrBuf), "ptr:%p", static_cast<const void*>(take));
-    return std::string(ptrBuf);
+// 仅在 REAPER 主线程响应打开事件。切换共编活动轨、刷新可见性和编辑音符均不重新适配。
+struct EditorSession {
+    HWND view = nullptr;
+    MediaItem_Take* active = nullptr;
+    std::vector<MediaItem_Take*> visible;
+};
+std::unordered_map<HWND, EditorSession> g_sessions;
+uint64_t g_fitTimer = 0;
+HWND g_pendingEditor = nullptr;
+
+struct Bounds {
+    double start = std::numeric_limits<double>::infinity();
+    double end = -std::numeric_limits<double>::infinity();
+    int low = 128;
+    int high = -1;
+};
+
+double LoopLengthPpq(MediaItem_Take* take, MediaItem* item) {
+    if (!GetMediaItemInfo_Value(item, "B_LOOPSRC") || !GetMediaItemTake_Source ||
+        !GetMediaSourceLength || !MIDI_GetProjQNFromPPQPos || !TimeMap2_QNToTime) return 0;
+    auto* source = GetMediaItemTake_Source(take);
+    if (!source) return 0;
+    bool inQn = false;
+    const double length = GetMediaSourceLength(source, &inQn);
+    if (!inQn || !(length > 0)) return 0;
+    const double endQn = MIDI_GetProjQNFromPPQPos(take, 0) + length;
+    const double ticks = MIDI_GetPPQPosFromProjTime(take, TimeMap2_QNToTime(nullptr, endQn));
+    // 避免时间换算误差把恰好在 Item 末尾的下一轮首音算进音域。
+    return std::round(ticks);
 }
 
-// 仅用于空白 MIDI Item（约几百字节）；返回 CFGEDITVIEW 第 4 字段 row_height（像素），缺失返回 0
-int ReadMidiItemRowHeight(MediaItem* item) {
-    if (!item || !GetItemStateChunk) return 0;
-    std::string chunk(kEmptyChunkBufBytes, '\0');
-    if (!GetItemStateChunk(item, chunk.data(), static_cast<int>(chunk.size()), true)) {
-        return 0;
-    }
-    const char* p = chunk.c_str();
-    while ((p = std::strstr(p, "CFGEDITVIEW ")) != nullptr) {
-        const bool atLineStart = (p == chunk.c_str() || p[-1] == '\n' || p[-1] == '\r' || p[-1] == ' ' || p[-1] == '\t');
-        if (atLineStart) {
-            int rowH = 0;
-            if (std::sscanf(p, "CFGEDITVIEW %*s %*s %*d %d", &rowH) == 1 && rowH > 0) {
-                return rowH;
-            }
+void IncludeTake(Bounds& bounds, MediaItem_Take* take) {
+    if (!take || !TakeIsMIDI(take)) return;
+    auto* item = GetMediaItemTake_Item(take);
+    if (!item) return;
+    const double start = GetMediaItemInfo_Value(item, "D_POSITION");
+    const double end = start + GetMediaItemInfo_Value(item, "D_LENGTH");
+    if (!std::isfinite(start) || !std::isfinite(end) || end <= start) return;
+    bounds.start = std::min(bounds.start, start);
+    bounds.end = std::max(bounds.end, end);
+
+    int notes = 0, cc = 0, text = 0;
+    MIDI_CountEvts(take, &notes, &cc, &text);
+    if (notes == 0) return;
+    constexpr double tickEpsilon = 1e-6;
+    const double left = MIDI_GetPPQPosFromProjTime(take, start) + tickEpsilon;
+    const double right = MIDI_GetPPQPosFromProjTime(take, end) - tickEpsilon;
+    const double loop = LoopLengthPpq(take, item);
+    for (int i = 0; i < notes; ++i) {
+        double on, off;
+        int pitch, channel, velocity;
+        bool selected, muted;
+        if (!MIDI_GetNote(take, i, &selected, &muted, &on, &off, &channel, &pitch, &velocity)) continue;
+        // 将循环音符移到第一个可能与片段相交的周期，包含跨裁剪边界的延音。
+        if (loop > 0) {
+            const double shift = (std::floor((left - off) / loop) + 1) * loop;
+            on += shift;
+            off += shift;
         }
-        p += 12;
+        if (off <= left || on >= right || pitch < 0 || pitch > 127) continue;
+        bounds.low = std::min(bounds.low, pitch);
+        bounds.high = std::max(bounds.high, pitch);
     }
-    return 0;
 }
 
-void ApplyDefaultZoomIfNeeded() {
-    if (!g_enabled.load(std::memory_order_acquire)) return;
-    if (!MIDIEditor_OnCommand || !TakeIsMIDI || !MIDI_CountEvts) return;
+// 原生 40726 按工程循环区定位并缩放，自带少量边距。临时范围不触发播放跳转。
+void FitTime(HWND editor, const Bounds& bounds) {
+    if (!GetSet_LoopTimeRange2 || !GetCursorPositionEx || !SetEditCurPos2) return;
+    ReaProject* project = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    double loopStart, loopEnd, timeStart, timeEnd;
+    GetSet_LoopTimeRange2(project, false, true, &loopStart, &loopEnd, false);
+    GetSet_LoopTimeRange2(project, false, false, &timeStart, &timeEnd, false);
+    const double cursor = GetCursorPositionEx(project);
+    const double padding = (bounds.end - bounds.start) * 0.025;
+    double left = bounds.start - padding;
+    double right = bounds.end + padding;
+    if (bounds.start >= 0) left = std::max(0.0, left);
 
-    const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
-    if (ms.mode != MidiViewMode::PianoRoll) return;
-    if (!ms.editorHwnd || !IsWindow(ms.editorHwnd) || !ms.activeTake || !ms.activeItem) return;
-    if (!TakeIsMIDI(ms.activeTake)) return;
+    ScopedUndoBlock undo("RMF：适配钢琴卷帘视图", project, 0);
+    GetSet_LoopTimeRange2(project, true, true, &left, &right, false);
+    MIDIEditor_OnCommand(editor, kZoomToLoop);
+    GetSet_LoopTimeRange2(project, true, true, &loopStart, &loopEnd, false);
+    double currentStart, currentEnd;
+    GetSet_LoopTimeRange2(project, false, false, &currentStart, &currentEnd, false);
+    if (currentStart != timeStart || currentEnd != timeEnd)
+        GetSet_LoopTimeRange2(project, true, false, &timeStart, &timeEnd, false);
+    if (GetCursorPositionEx(project) != cursor) SetEditCurPos2(project, cursor, false, false);
+}
 
-    const std::string key = MakeTakeKey(ms.activeTake);
-    if (key.empty()) return;
-    {
-        std::lock_guard<std::mutex> lock(g_seenMutex);
-        if (g_seenTakes.find(key) != g_seenTakes.end()) return;
-        if (g_seenTakes.size() > 4096) g_seenTakes.clear();
-        g_seenTakes.insert(key);
+struct PianoLayout {
+    int top = 127;
+    int row = 0;
+    int lanes = 0;
+};
+
+// 按完整行首字段查找，跳过大段 MIDI 事件及 TAKEFX 等同前缀字段。
+size_t FindField(std::string_view data, std::string_view key) {
+    for (auto pos = data.find(key); pos != data.npos; pos = data.find(key, pos + key.size())) {
+        const auto end = pos + key.size();
+        if (end < data.size() && data[end] != ' ' && data[end] != '\n' && data[end] != '\r') continue;
+        size_t start = pos;
+        while (start && (data[start - 1] == ' ' || data[start - 1] == '\t')) --start;
+        if (!start || data[start - 1] == '\n') return pos;
     }
+    return data.npos;
+}
 
-    // 仅处理新建空白单片段 MIDI Item，避免覆盖已有音符或用户手动调整过的缩放
-    if (CountTakes && CountTakes(ms.activeItem) != 1) return;
-    int noteCnt = 0;
-    int ccCnt = 0;
-    int sysexCnt = 0;
-    MIDI_CountEvts(ms.activeTake, &noteCnt, &ccCnt, &sysexCnt);
-    if (noteCnt > 0 || (ccCnt + sysexCnt) > kMaxEmptyNonNoteEvts) return;
-
-    const UINT dpi = QueryWindowDpi(ms.editorHwnd);
-    int targetRowH = std::clamp(MulDiv(22, static_cast<int>(dpi), 96), 20, 44);
-    if (ms.midiViewHwnd && IsWindow(ms.midiViewHwnd)) {
-        RECT rc{};
-        if (GetClientRect(ms.midiViewHwnd, &rc)) {
-            const int viewH = static_cast<int>(rc.bottom - rc.top);
-            if (viewH > 0 && viewH < 480) {
-                targetRowH = (std::min)(targetRowH, (std::max)(16, viewH / 20));
-            }
-        }
+int ReadInt(std::string_view line, int column) {
+    line = line.substr(0, line.find_first_of("\r\n"));
+    for (int i = 0; i < column; ++i) {
+        const auto next = line.find_first_not_of(" \t", line.find_first_of(" \t"));
+        if (next == line.npos) return -1;
+        line.remove_prefix(next);
     }
+    int value;
+    const auto result = std::from_chars(line.data(), line.data() + line.size(), value);
+    return result.ec == std::errc{} ? value : -1;
+}
 
-    const int initialRowH = ReadMidiItemRowHeight(ms.activeItem);
-    if (initialRowH >= targetRowH) return;
+// SDK 没有行高查询。仅在打开时读取活动 Take 的视图参数，不回写 Item Chunk。
+PianoLayout ReadLayout(MediaItem* item, int takeIndex, std::string& buffer, bool readLanes) {
+    size_t length;
+    for (;;) {
+        if (GetItemStateChunk(item, buffer.data(), static_cast<int>(buffer.size()), false) &&
+            (length = buffer.find('\0')) < buffer.size() - 1) break;
+        if (buffer.size() >= 16 * 1024 * 1024) return {};
+        buffer.resize(buffer.size() * 2);
+    }
+    std::string_view data(buffer.data(), length);
+    for (int i = 0; i < takeIndex; ++i) {
+        const auto pos = FindField(data, "TAKE");
+        if (pos == data.npos) return {};
+        data.remove_prefix(pos + 4);
+    }
+    if (CountTakes(item) > takeIndex + 1) data = data.substr(0, FindField(data, "TAKE"));
+    const auto view = FindField(data, "CFGEDITVIEW");
+    if (view == data.npos) return {};
+    const auto fields = data.substr(view);
+    const int offset = ReadInt(fields, 3);
+    const int row = ReadInt(fields, 4);
+    if (offset < 0 || offset > 127 || row <= 0) return {};
+    PianoLayout layout;
+    layout.top = 127 - offset;
+    layout.row = row;
+    if (!readLanes) return layout;
+    for (auto pos = FindField(data, "VELLANE"); pos != data.npos; pos = FindField(data, "VELLANE")) {
+        data.remove_prefix(pos);
+        const int height = ReadInt(data, 2);
+        if (height > 0 && height <= 65535 - layout.lanes) layout.lanes += height;
+        data.remove_prefix(7);
+    }
+    return layout;
+}
 
-    const int fallbackSteps = (dpi >= 168) ? 7 : ((dpi >= 120) ? 5 : 3);
-
-    struct ScopedUiGuard {
-        bool active = false;
-        ScopedUiGuard() {
-            if (PreventUIRefresh) {
-                PreventUIRefresh(1);
-                active = true;
-            }
-        }
-        ~ScopedUiGuard() {
-            if (active && PreventUIRefresh) PreventUIRefresh(-1);
-        }
-    } uiGuard;
-
-    if (initialRowH <= 0) {
-        for (int i = 0; i < fallbackSteps; ++i) {
-            MIDIEditor_OnCommand(ms.editorHwnd, kMidiCmdZoomInVert);
-        }
+void FitPitch(const MidiEditorSnapshot& ms, const Bounds& bounds, int viewHeight) {
+    if (!GetItemStateChunk || !CountTakes || !GetMediaItemTakeInfo_Value || !MIDIEditor_GetSetting_int ||
+        !MIDIEditor_SetSetting_int) return;
+    const HWND editor = ms.editorHwnd;
+    // 隐藏未使用音高时行号与 MIDI 音高不再一一对应，交给宿主按当前布局适配。
+    if (GetToggleCommandStateEx && (GetToggleCommandStateEx(32060, 40453) == 1 ||
+                                    GetToggleCommandStateEx(32060, 40454) == 1)) {
+        MIDIEditor_OnCommand(editor, kZoomToContent);
         return;
     }
-
-    int curRowH = initialRowH;
-    for (int step = 0; step < kMaxZoomSteps; ++step) {
-        MIDIEditor_OnCommand(ms.editorHwnd, kMidiCmdZoomInVert);
-        const int nextRowH = ReadMidiItemRowHeight(ms.activeItem);
-        if (nextRowH >= targetRowH) break;
-        if (step == 0 && nextRowH <= initialRowH) {
-            // 若 REAPER 未在编辑器打开期间实时刷新 Chunk，则按 DPI 补足保守步数
-            for (int extra = 1; extra < fallbackSteps; ++extra) {
-                MIDIEditor_OnCommand(ms.editorHwnd, kMidiCmdZoomInVert);
-            }
-            break;
-        }
-        if (nextRowH <= curRowH) break;
-        curRowH = nextRowH;
+    const int saved = MIDIEditor_GetSetting_int(editor, "active_note_row");
+    if (saved < 0 || saved > 127) return;
+    const int index = static_cast<int>(GetMediaItemTakeInfo_Value(ms.activeTake, "IP_TAKENUMBER"));
+    std::string buffer(65536, '\0');
+    PianoLayout layout = ReadLayout(ms.activeItem, index, buffer, true);
+    if (!layout.row) {
+        MIDIEditor_OnCommand(editor, kZoomToContent);
+        layout = ReadLayout(ms.activeItem, index, buffer, true);
+        if (!layout.row) return;
     }
+
+    const int dpi = static_cast<int>(QueryWindowDpi(editor));
+    // midiview 包含顶部标尺和底部 CC 区，不能用整个客户区高度计算音符行高。
+    const int pixels = viewHeight - MulDiv(64, dpi, 96) - layout.lanes;
+    if (pixels <= 0) return;
+    const bool empty = bounds.high < bounds.low;
+    const int center = empty ? saved : (bounds.low + bounds.high + 1) / 2;
+    const int span = empty ? 20 : bounds.high - bounds.low + 1 + 6;
+    const int cap = MulDiv(empty ? 22 : 32, dpi, 96);
+    const int target = std::clamp(pixels / span, 4, cap);
+
+    // REAPER 围绕可见的活动音高缩放。目标在屏外时先以最近的可见行向外缩放。
+    int lastAnchor = -1;
+    int lastRow = 0;
+    for (int step = 0; step < 64; ++step) {
+        const int rows = std::max(1, pixels / layout.row);
+        const int bottom = std::max(0, layout.top - rows + 1);
+        const int anchor = std::clamp(center, bottom, layout.top);
+        // 原生缩放步长离散，跨过目标时保留能容纳全部音符的较小行高。
+        if (lastAnchor == center && layout.row <= target &&
+            (layout.row == target || lastRow > target)) break;
+        const bool zoomOut = layout.row > target || (anchor != center && layout.row > 4);
+        const int command = zoomOut ? kZoomOutVert : kZoomInVert;
+        if (anchor != lastAnchor && !MIDIEditor_SetSetting_int(editor, "active_note_row", anchor)) break;
+        if (!MIDIEditor_OnCommand(editor, command)) break;
+        const auto next = ReadLayout(ms.activeItem, index, buffer, false);
+        if (!next.row || (next.row == layout.row && next.top == layout.top)) break;
+        lastRow = layout.row;
+        lastAnchor = anchor;
+        layout = next;
+    }
+    MIDIEditor_SetSetting_int(editor, "active_note_row", saved);
+}
+
+void FitOnOpen() {
+    ReaperBridge::RemoveTimerCallback(g_fitTimer);
+    g_fitTimer = 0;
+    const HWND editor = g_pendingEditor;
+    g_pendingEditor = nullptr;
+    if (!g_enabled.load() || !editor || !IsWindow(editor) || !MIDIEditor_GetActive ||
+        MIDIEditor_GetActive() != editor || !MIDIEditor_GetTake || !MIDIEditor_OnCommand ||
+        !GetMediaItemTake_Item || !GetMediaItemInfo_Value || !TakeIsMIDI ||
+        !MIDI_GetPPQPosFromProjTime || !MIDI_CountEvts || !MIDI_GetNote) return;
+    const auto ms = MidiEditorContext::Snapshot();
+    if (ms.editorHwnd != editor || ms.mode != MidiViewMode::PianoRoll ||
+        !ms.activeTake || !ms.activeItem || MIDIEditor_GetTake(editor) != ms.activeTake) return;
+    RECT rect{};
+    if (!ms.midiViewHwnd || !GetClientRect(ms.midiViewHwnd, &rect) || rect.bottom <= 0 || rect.right <= 0) return;
+
+    Bounds bounds;
+    IncludeTake(bounds, ms.activeTake);
+    if (MIDIEditor_EnumTakes && !ms.activeItemOnlyFocus) {
+        for (int i = 0; auto* take = MIDIEditor_EnumTakes(editor, i, true); ++i) {
+            if (take != ms.activeTake) IncludeTake(bounds, take);
+        }
+    }
+    if (!(bounds.end > bounds.start)) return;
+    struct UiGuard {
+        UiGuard() { if (PreventUIRefresh) PreventUIRefresh(1); }
+        ~UiGuard() { if (PreventUIRefresh) PreventUIRefresh(-1); }
+    } guard;
+    FitPitch(ms, bounds, rect.bottom);
+    FitTime(editor, bounds);
+}
+
+// 框架先排空 UI 任务（包括多轨可编辑集合的同步），再执行一次性回调。
+void QueueFit(HWND editor) {
+    if (!editor || !g_enabled.load()) return;
+    g_pendingEditor = editor;
+    if (!g_fitTimer) g_fitTimer = ReaperBridge::AddTimerCallback(FitOnOpen);
+}
+
+void ObserveEditor(const EventPayload&) {
+    const auto ms = MidiEditorContext::Snapshot();
+    std::erase_if(g_sessions, [&](const auto& entry) {
+        return entry.first != ms.editorHwnd && !IsWindowVisible(entry.first);
+    });
+    if (!ms.editorHwnd) return;
+    if (ms.mode != MidiViewMode::PianoRoll || !ms.midiViewHwnd || !ms.activeTake) {
+        g_sessions.erase(ms.editorHwnd);
+        return;
+    }
+    auto& session = g_sessions[ms.editorHwnd];
+    const bool opened = session.view != ms.midiViewHwnd ||
+        (session.active != ms.activeTake &&
+         std::find(session.visible.begin(), session.visible.end(), ms.activeTake) == session.visible.end());
+    session = {ms.midiViewHwnd, ms.activeTake, MidiEditorContext::VisibleTakes()};
+    if (opened) QueueFit(ms.editorHwnd);
+}
+
+void OnPostCommand(KbdSectionInfo* section, int command, int, int, int, HWND, ReaProject*) {
+    if (MidiEditorContext::IsInInternalSync()) return;
+    // 同一个窗口再次打开同一组片段时，共享快照可能完全不变。
+    if ((!section || section->uniqueID == 0) && command == kOpenMidiEditor && MIDIEditor_GetActive)
+        QueueFit(MIDIEditor_GetActive());
 }
 
 class PianoRollDefaultZoomMod final : public IMod {
 public:
     const char* Id() const noexcept override { return "piano-roll-default-zoom"; }
-    const char* DisplayName() const noexcept override { return "新建钢琴卷帘默认缩放"; }
+    const char* DisplayName() const noexcept override { return "打开钢琴卷帘时自动缩放"; }
     ModDomain Domain() const noexcept override { return ModDomain::Workflow; }
     int Priority() const noexcept override { return 40; }
 
@@ -163,28 +320,28 @@ public:
         if (CommandRegistry::Register(
                 ModDomain::Workflow,
                 "RMF_PR_DEFAULT_ZOOM_TOGGLE",
-                "RMF：新建钢琴卷帘自动垂直缩放",
+                "RMF：打开钢琴卷帘时自动缩放",
                 []() {
                     const bool next = !StateStore::GetBool("mod_piano_roll_default_zoom_enabled", true);
                     StateStore::SetBool("mod_piano_roll_default_zoom_enabled", next, true);
                     StateStore::NotifyListeners();
                 },
-                "🔍  新建钢琴卷帘自动缩放",
+                "🔍  打开钢琴卷帘时自动缩放",
                 "🎹  钢琴卷帘",
                 0,
                 []() -> int { return g_enabled.load(std::memory_order_acquire) ? 1 : 0; }) > 0) {
             ++actions;
         }
 
-        auto schedule = [](const EventPayload&) {
-            ReaperBridge::PostUiTask([]() { ApplyDefaultZoomIfNeeded(); });
-        };
-        editorEvtToken_ = EventBus::Subscribe("midi_editor.changed", schedule);
-        modeEvtToken_ = EventBus::Subscribe("midi_editor.mode_changed", schedule);
+        editorEvtToken_ = EventBus::Subscribe("midi_editor.changed", ObserveEditor);
+        modeEvtToken_ = EventBus::Subscribe("midi_editor.mode_changed", ObserveEditor);
+        takesEvtToken_ = EventBus::Subscribe("midi_editor.takes_changed", ObserveEditor);
+        if (plugin_register)
+            postHook_ = plugin_register("hookpostcommand2", reinterpret_cast<void*>(&OnPostCommand)) != 0;
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
-            "新建钢琴卷帘缩放",
+            "打开钢琴卷帘时自动缩放",
             "",
             []() {
                 const bool next = !StateStore::GetBool("mod_piano_roll_default_zoom_enabled", true);
@@ -196,7 +353,7 @@ public:
 
         res.status = ModHealthStatus::Active;
         res.registeredActions = actions;
-        res.detail = "DPI-aware default vertical zoom for newly opened empty MIDI items";
+        res.detail = "Fit editable MIDI items and note pitches on piano roll open";
         return res;
     }
 
@@ -213,11 +370,20 @@ public:
             EventBus::Unsubscribe(modeEvtToken_);
             modeEvtToken_ = 0;
         }
-        std::lock_guard<std::mutex> lock(g_seenMutex);
-        g_seenTakes.clear();
+        EventBus::Unsubscribe(takesEvtToken_);
+        takesEvtToken_ = 0;
+        if (postHook_ && plugin_register)
+            plugin_register("-hookpostcommand2", reinterpret_cast<void*>(&OnPostCommand));
+        postHook_ = false;
+        ReaperBridge::RemoveTimerCallback(g_fitTimer);
+        g_fitTimer = 0;
+        g_pendingEditor = nullptr;
+        g_sessions.clear();
     }
 
 private:
+    bool postHook_ = false;
+    EventBus::Token takesEvtToken_ = 0;
     EventBus::Token editorEvtToken_ = 0;
     EventBus::Token modeEvtToken_ = 0;
 };
