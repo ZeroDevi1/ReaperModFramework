@@ -100,5 +100,16 @@ int GetEditorDpiScale256(void* editor) noexcept;
 void* GetCCLanePtr(void* editor, int laneIdx) noexcept;
 int GetCCLaneType(void* editor, int laneIdx) noexcept;
 double EditorProjTimeToX(void* editor, double projSec) noexcept;
+// 主线程在两次调用之间采集正常绘制结果，不强制同步重绘。无样本时各项独立缺省。
+struct PianoViewport {
+    double startX = 0, endX = 0;
+    int noteHeight = 0, rowHeight = 0;
+    int topPitch = -1, bottomPitch = -1;
+    int firstLaneY = -1;
+};
+void BeginViewportMeasurement(HWND editor, double start, double end);
+PianoViewport EndViewportMeasurement(HWND editor);
+using PitchAtY = int64_t(__fastcall*)(void*, int, int*, char);
+void ReportNoteRows(void* editor, int height, int rowHeight, PitchAtY pitchAtY) noexcept;
 int HitTest(void* editor, int y, int* top, int* height) noexcept;
 }

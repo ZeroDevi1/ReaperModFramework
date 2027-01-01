@@ -1,4 +1,7 @@
-#include "rmf/mod_api.h"
+#include "rmf/context_services.h"
+#include "rmf/diagnostics.h"
+#include "rmf/hook_registry.h"
+#include "rmf/signature_resolver.h"
 #include "rmf/native_midi_lane_registry.h"
 #include <atomic>
 #include <algorithm>
@@ -72,6 +75,39 @@ double EditorXToProjTime(void* editor, double x) noexcept {
     }
     const double leftSec = g_abi.ppqToProjTime(editor, leftEdge);
     return (std::max)(0.0, leftSec + x / pxPerUnit);
+}
+
+namespace {
+// 等待宿主绘制时仅保存窗口句柄与数值，不保留宿主内部对象地址。
+struct Measurement {
+    HWND editor;
+    double start, end;
+    PianoViewport result;
+};
+thread_local std::optional<Measurement> measurement;
+}
+
+void BeginViewportMeasurement(HWND editor, double start, double end) {
+    measurement = Measurement{editor, start, end, {}};
+}
+
+PianoViewport EndViewportMeasurement(HWND editor) {
+    if (!measurement || measurement->editor != editor) return {};
+    const auto result = measurement->result;
+    measurement.reset();
+    return result;
+}
+
+void ReportNoteRows(void* editor, int height, int rowHeight, PitchAtY pitchAtY) noexcept {
+    if (!measurement || !pitchAtY || rowHeight <= 0 || height < rowHeight ||
+        GetEditorHwnd(editor) != measurement->editor) return;
+    auto& result = measurement->result;
+    if (height <= result.noteHeight) return;
+    result.noteHeight = height;
+    result.rowHeight = rowHeight;
+    result.topPitch = static_cast<int>(pitchAtY(editor, 0, nullptr, 0));
+    // 排除分隔条上方仅露出一部分的最后一行。
+    result.bottomPitch = static_cast<int>(pitchAtY(editor, height - rowHeight, nullptr, 0));
 }
 
 namespace {
@@ -156,6 +192,14 @@ void* __fastcall Hook_DrawAllEvents(
         int top = 0;
         int height = g_abi.getVelLaneTopAndH(editor, i, &top, 0);
         if (height > 0) lanes.push_back({i, GetCCLaneType(editor, i), top, height});
+    }
+    if (measurement && GetEditorHwnd(editor) == measurement->editor) {
+        auto& result = measurement->result;
+        result.startX = EditorProjTimeToX(editor, measurement->start);
+        result.endX = EditorProjTimeToX(editor, measurement->end);
+        result.firstLaneY = -1;
+        for (const auto& lane : lanes)
+            if (result.firstLaneY < 0 || lane.top < result.firstLaneY) result.firstLaneY = lane.top;
     }
     for (auto& c : clients)
         if (*c.enabled) c.draw(editor, liceBmp, w, lanes);
@@ -448,6 +492,7 @@ void Register(Client client) {
 }
 
 void Shutdown(bool terminating) {
+    measurement.reset();
     if (timer) ReaperBridge::RemoveTimerCallback(timer);
     timer = 0;
     if (g_probeThread.joinable()) g_probeThread.join();

@@ -1,5 +1,6 @@
 #include "rmf/mod_api.h"
 #include "rmf/music_theory.h"
+#include "rmf/native_midi_lane_registry.h"
 
 #include <algorithm>
 #include <array>
@@ -565,6 +566,8 @@ int64_t __fastcall DetourDrawPianoRollNoteRows(
 
     if (mode == 0) {
         RecordEditorNoteBounds(editor, y, y + h);
+        const int row = *reinterpret_cast<const int*>(static_cast<const uint8_t*>(editor) + g_abi.rowHeightOff);
+        NativeMidiLaneRegistry::ReportNoteRows(editor, h, row, g_abi.yOffsetToPitch);
         SyncNativeEditorScaleIfChanged(editor);
     }
 

@@ -1,10 +1,10 @@
 {
   "id": "piano-roll-default-zoom",
   "displayName": "钢琴卷帘自动缩放 (Piano Roll Auto Zoom)",
-  "version": "1.1.0",
+  "version": "1.3.1",
   "priority": 40,
   "enabled": true,
-  "description": "每次打开钢琴卷帘时，按所有可编辑片段的时间范围和音域自动缩放。空白片段按 DPI 设置行高，编辑和共编切轨时保留手动缩放。",
+  "description": "按编辑光标附近的常见音符时值和多轨音域调整钢琴卷帘缩放，长片段聚焦当前乐句。手动操作停止校正，共编切轨保留缩放。",
   "native": {
     "sources": [
       "native/piano_roll_default_zoom_mod.cpp"
