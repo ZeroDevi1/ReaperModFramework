@@ -75,7 +75,10 @@ public:
         std::function<int()> toggleState = nullptr);
 
     // 注册主线程周期回调（约 30Hz，仅在 REAPER 主 UI 线程触发）
-    static uint64_t AddTimerCallback(std::function<void()> callback);
+    // 间隔为 0 时逐帧执行。非零间隔用于宿主没有可靠事件通知的低频校准。
+    static uint64_t AddTimerCallback(std::function<void()> callback, unsigned intervalMs = 0);
+    // 在周期回调之后执行一次，可用 RemoveTimerCallback 取消尚未派发的任务。
+    static uint64_t ScheduleUiTask(unsigned delayMs, std::function<void()> task);
     static void RemoveTimerCallback(uint64_t token);
 
     // 线程安全投递任务到 REAPER 主 UI 线程执行

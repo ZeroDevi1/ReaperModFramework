@@ -15,6 +15,7 @@ constexpr const char* kStatePreservePitchKey = "audio_tempo_sync_preserve_pitch"
 
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_preservePitch{true};
+uint64_t g_syncTask = 0;
 
 bool AsciiEqualsIgnoreCase(const char* a, const char* b) noexcept {
     if (!a || !b) return false;
@@ -37,43 +38,19 @@ bool AsciiStartsWithIgnoreCase(const char* s, const char* prefix) noexcept {
     return true;
 }
 
-bool IsMidiTake(MediaItem_Take* take) noexcept {
-    if (!take) return false;
-    if (!TakeIsMIDI || TakeIsMIDI(take)) return true;
-    if (MIDI_CountEvts) {
-        int nc = 0, cc = 0, tc = 0;
-        MIDI_CountEvts(take, &nc, &cc, &tc);
-        if (nc > 0 || cc > 0 || tc > 0) return true;
-    }
-    if (!GetMediaItemTake_Source) return false;
-    PCM_source* src = GetMediaItemTake_Source(take);
-    if (!src) return false;
-    if (GetMediaSourceParent) {
-        for (int depth = 0; depth < 8; ++depth) {
-            PCM_source* parent = GetMediaSourceParent(src);
-            if (!parent || parent == src) break;
-            src = parent;
-        }
-    }
-    if (GetMediaSourceType) {
-        char typeBuf[64] = {};
-        GetMediaSourceType(src, typeBuf, static_cast<int>(sizeof(typeBuf)));
-        if (AsciiStartsWithIgnoreCase(typeBuf, "MIDI")) return true;
-    }
-    return false;
-}
+enum class TakeKind { Other, Midi, Audio };
 
-bool IsAudioTake(MediaItem_Take* take) noexcept {
-    if (!take || !TakeIsMIDI) return false;
-    if (TakeIsMIDI(take)) return false;
+TakeKind ClassifyTake(MediaItem_Take* take) noexcept {
+    if (!take || !TakeIsMIDI) return TakeKind::Other;
+    if (TakeIsMIDI(take)) return TakeKind::Midi;
     if (MIDI_CountEvts) {
         int nc = 0, cc = 0, tc = 0;
         MIDI_CountEvts(take, &nc, &cc, &tc);
-        if (nc > 0 || cc > 0 || tc > 0) return false;
+        if (nc > 0 || cc > 0 || tc > 0) return TakeKind::Midi;
     }
-    if (!GetMediaItemTake_Source || !GetMediaSourceType) return false;
+    if (!GetMediaItemTake_Source || !GetMediaSourceType) return TakeKind::Other;
     PCM_source* src = GetMediaItemTake_Source(take);
-    if (!src) return false;
+    if (!src) return TakeKind::Other;
     if (GetMediaSourceParent) {
         for (int depth = 0; depth < 8; ++depth) {
             PCM_source* parent = GetMediaSourceParent(src);
@@ -83,8 +60,8 @@ bool IsAudioTake(MediaItem_Take* take) noexcept {
     }
     char typeBuf[64] = {};
     GetMediaSourceType(src, typeBuf, static_cast<int>(sizeof(typeBuf)));
+    if (AsciiStartsWithIgnoreCase(typeBuf, "MIDI")) return TakeKind::Midi;
     if (typeBuf[0] == '\0' ||
-        AsciiStartsWithIgnoreCase(typeBuf, "MIDI") ||
         AsciiEqualsIgnoreCase(typeBuf, "CLICK") ||
         AsciiEqualsIgnoreCase(typeBuf, "EMPTY") ||
         AsciiEqualsIgnoreCase(typeBuf, "SECTION") ||
@@ -94,26 +71,29 @@ bool IsAudioTake(MediaItem_Take* take) noexcept {
         AsciiEqualsIgnoreCase(typeBuf, "LTC") ||
         AsciiEqualsIgnoreCase(typeBuf, "SMPTE") ||
         AsciiEqualsIgnoreCase(typeBuf, "TEXT")) {
-        return false;
+        return TakeKind::Other;
     }
-    return true;
+    return TakeKind::Audio;
+}
+
+bool IsAudioTake(MediaItem_Take* take) noexcept {
+    return ClassifyTake(take) == TakeKind::Audio;
 }
 
 bool IsPureAudioItem(MediaItem* item) noexcept {
     if (!item || !CountTakes || !GetTake) return false;
     const int n = CountTakes(item);
     if (n <= 0) return false;
-    if (GetActiveTake) {
-        MediaItem_Take* active = GetActiveTake(item);
-        if (!IsAudioTake(active)) return false;
-    }
+    MediaItem_Take* active = GetActiveTake ? GetActiveTake(item) : nullptr;
+    if (GetActiveTake && !active) return false;
     bool foundAudio = false;
     for (int i = 0; i < n; ++i) {
         MediaItem_Take* take = GetTake(item, i);
         if (!take) continue;
         // 含任意 MIDI Take 的混合对象不启用自动拉伸，避免误伤乐谱
-        if (IsMidiTake(take)) return false;
-        if (IsAudioTake(take)) foundAudio = true;
+        const auto kind = ClassifyTake(take);
+        if (kind == TakeKind::Midi || (take == active && kind != TakeKind::Audio)) return false;
+        if (kind == TakeKind::Audio) foundAudio = true;
     }
     return foundAudio;
 }
@@ -146,9 +126,7 @@ bool IsScoreProtectedItem(MediaItem* item) noexcept {
 }
 
 bool NeedsFollowTempoUpdate(MediaItem* item, bool preservePitch, bool force, bool allowScoreProtected) noexcept {
-    if (!item || !GetMediaItemInfo_Value || !IsPureAudioItem(item)) return false;
-    if (!allowScoreProtected && IsScoreProtectedItem(item)) return false;
-
+    if (!item || !GetMediaItemInfo_Value) return false;
     const double itemMode = GetMediaItemInfo_Value(item, "C_BEATATTACHMODE");
     if (!force) {
         // 仅自动接管仍继承工程默认的音频对象，不覆盖用户显式设定的时间基准
@@ -158,9 +136,9 @@ bool NeedsFollowTempoUpdate(MediaItem* item, bool preservePitch, bool force, boo
                 if (GetMediaTrackInfo_Value(tr, "C_BEATATTACHMODE") >= -0.5) return false;
             }
         }
-        return true;
     }
-
+    if (!IsPureAudioItem(item) || (!allowScoreProtected && IsScoreProtectedItem(item))) return false;
+    if (!force) return true;
     const double autoStretch = GetMediaItemInfo_Value(item, "C_AUTOSTRETCH");
     if (std::abs(itemMode - 1.0) > 0.1 || std::abs(autoStretch - 1.0) > 0.1) {
         return true;
@@ -252,10 +230,15 @@ void LockSelectedAudioToTime(ReaProject* proj) {
     if (UpdateArrange) UpdateArrange();
 }
 
-void SyncDefaultAudioItemsIfEnabled() {
-    if (!g_enabled.load(std::memory_order_acquire)) return;
-    if (ProjectContext::Snapshot().isRecording) return;
-    ApplyFollowTempoToItems(nullptr, false, false, "RMF：音频跟随速度");
+void QueueAudioSync() {
+    if (!g_enabled.load(std::memory_order_acquire) || g_syncTask || ProjectContext::Snapshot().isRecording) return;
+    g_syncTask = ReaperBridge::ScheduleUiTask(100, [] {
+        g_syncTask = 0;
+        const auto project = ProjectContext::Snapshot();
+        if (!g_enabled.load(std::memory_order_acquire) || project.isRecording ||
+            !ProjectContext::IsCurrent(project)) return;
+        ApplyFollowTempoToItems(project.project, false, false, "RMF：音频跟随速度");
+    });
 }
 
 class AudioTempoSyncMod final : public IMod {
@@ -339,10 +322,12 @@ public:
         }
 
         projEvtToken_ = EventBus::Subscribe("project.state_changed", [](const EventPayload&) {
-            ReaperBridge::PostUiTask([]() { SyncDefaultAudioItemsIfEnabled(); });
+            QueueAudioSync();
         });
-
-        ReaperBridge::PostUiTask([]() { SyncDefaultAudioItemsIfEnabled(); });
+        transportToken_ = EventBus::Subscribe("project.transport_changed", [](const EventPayload& ev) {
+            if (ev.GetInt("previous_play_state") & 4) QueueAudioSync();
+        });
+        QueueAudioSync();
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
@@ -363,12 +348,18 @@ public:
         const bool nowEnabled = IsEnabledInState(state);
         g_enabled.store(nowEnabled, std::memory_order_release);
         g_preservePitch.store(state.GetBool(kStatePreservePitchKey, true), std::memory_order_release);
-        if (!wasEnabled && nowEnabled) {
-            ReaperBridge::PostUiTask([]() { SyncDefaultAudioItemsIfEnabled(); });
+        if (!nowEnabled) {
+            ReaperBridge::RemoveTimerCallback(g_syncTask);
+            g_syncTask = 0;
+        } else if (!wasEnabled) {
+            QueueAudioSync();
         }
     }
 
     void Shutdown(bool /*isProcessTerminating*/) override {
+        ReaperBridge::RemoveTimerCallback(g_syncTask);
+        g_syncTask = 0;
+        EventBus::Unsubscribe(transportToken_);
         if (projEvtToken_ != 0) {
             EventBus::Unsubscribe(projEvtToken_);
             projEvtToken_ = 0;
@@ -377,6 +368,7 @@ public:
 
 private:
     EventBus::Token projEvtToken_ = 0;
+    EventBus::Token transportToken_ = 0;
 };
 
 } // namespace

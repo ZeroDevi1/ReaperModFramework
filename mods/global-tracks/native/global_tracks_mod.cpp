@@ -61,6 +61,7 @@ bool showConductor = false;
 std::vector<ProjectMarkerItem> conductor;
 
 void CacheConductor() {
+    if (!showConductor) return;
     std::map<double, std::string> labels;
     auto add = [&](double t) {
         int num = 0, den = 0;
@@ -71,13 +72,15 @@ void CacheConductor() {
         labels[t] = text;
     };
     add(0);
-    for (int i = 0; i < CountTempoTimeSigMarkers(nullptr); ++i) {
+    const int count = CountTempoTimeSigMarkers(nullptr);
+    for (int i = 0; i < count; ++i) {
         int measure, num, den;
         double t, beat, bpm;
         bool linear;
         if (GetTempoTimeSigMarker(nullptr, i, &t, &measure, &beat, &bpm, &num, &den, &linear)) add(t);
     }
-    for (auto& m : ProjectContext::Markers())
+    const auto markers = ProjectContext::SharedMarkers();
+    for (const auto& m : *markers)
         if (!m.isRegion && m.name.starts_with("Key ")) labels[m.startSec] += "  " + m.name.substr(4);
     conductor.clear();
     for (auto& [t, label] : labels)
@@ -96,16 +99,17 @@ void DrawStrip(void* editor, void* liceBmp, int viewW, const std::vector<Lane>&)
 
     // 1. 在顶部暗色标尺最上方的空白区 (y = 2..20) 绘制共享 HarmonyContext 和弦轨时间线
     // （避免在绘制热路径重复遍历全工程轨道与 Item，并高亮当前活跃和弦）
-    const auto chordTimeline = HarmonyContext::ChordTimeline();
+    const auto chordTimeline = HarmonyContext::SharedChordTimeline();
     const HarmonySnapshot harmSnap = HarmonyContext::Snapshot();
-    if (!chordTimeline.empty()) {
+    if (!chordTimeline->empty()) {
         const int bandY = 2;
         const int bandH = (std::max)(16, (rulerH - 26) / 2);
-        for (const auto& c : chordTimeline) {
+        for (const auto& c : *chordTimeline) {
             if (c.label.empty() || c.endSec - c.startSec <= 0.01) continue;
             const int x0 = static_cast<int>(std::round(EditorProjTimeToX(editor, c.startSec)));
+            if (x0 > viewW) break;
             const int x1 = static_cast<int>(std::round(EditorProjTimeToX(editor, c.endSec)));
-            if (x1 < 0 || x0 > viewW) continue;
+            if (x1 < 0) continue;
             const int cx0 = std::clamp(x0, 0, viewW - 1);
             const int cx1 = std::clamp(x1, 0, viewW - 1);
             const int cw = cx1 - cx0;
@@ -128,7 +132,8 @@ void DrawStrip(void* editor, void* liceBmp, int viewW, const std::vector<Lane>&)
     }
 
     // 2. 在标尺第二行 (y = 21..37) 绘制共享 ProjectContext 缓存的全局工程标记与区域名称
-    const auto markers = showConductor ? conductor : ProjectContext::Markers();
+    const auto sharedMarkers = ProjectContext::SharedMarkers();
+    const auto& markers = showConductor ? conductor : *sharedMarkers;
     if (!markers.empty()) {
         const int bandY = 2 + (std::max)(16, (rulerH - 26) / 2) + 1;
         const int bandH = (std::max)(14, rulerH - 24 - bandY);
@@ -177,7 +182,6 @@ public:
     ModActivationResult Activate(const ModContext&) override {
         Register({&enabled, DrawStrip});
         showConductor = StateStore::GetBool("global_conductor", false);
-        CacheConductor();
         tokens.push_back(EventBus::Subscribe("project.state_changed", [](const EventPayload&) {
             if (enabled) { CacheConductor(); Refresh(); }
         }));
@@ -185,6 +189,7 @@ public:
         if (CommandRegistry::Register(Domain(), "RMF_GLOBAL_CONDUCTOR", "RMF: 切换速度、拍号与调性", [] {
             if (!enabled) return;
             showConductor = !showConductor;
+            CacheConductor();
             StateStore::SetBool("global_conductor", showConductor);
             Refresh();
         }, "⏱️  显示速度、拍号与调性", "🌐  全局轨道", 0, [] { return int(showConductor); })) ++count;

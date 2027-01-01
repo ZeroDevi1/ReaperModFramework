@@ -1,6 +1,5 @@
 #include "rmf/mod_api.h"
 
-#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <set>
@@ -22,6 +21,25 @@ bool g_modEnabled = true;
 bool g_singleFocusMode = true; // 切换轨道打开新音源时，自动关闭上一轨通过本功能打开的旧音源浮窗
 MediaTrack* g_lastAutoTrack = nullptr;
 int g_lastAutoFx = -1;
+GUID g_lastAutoGuid{};
+
+void RememberInstrument(MediaTrack* track, int index) {
+    const GUID* guid = TrackFX_GetFXGUID ? TrackFX_GetFXGUID(track, index) : nullptr;
+    g_lastAutoTrack = guid ? track : nullptr;
+    g_lastAutoFx = guid ? index : -1;
+    if (guid) g_lastAutoGuid = *guid;
+}
+
+// 工具栏会连续查询主窗口和 MIDI 动作的勾选状态。只缓存发现结果，浮窗状态始终实时读取。
+struct InstrumentQuery {
+    MediaTrack* target = nullptr;
+    uint64_t version = 0;
+    uint64_t routingVersion = 0;
+    ULONGLONG checkedAt = 0;
+    int fxCount = 0;
+    std::vector<InstrumentSlot> slots;
+};
+InstrumentQuery g_queries[2];
 
 std::wstring Utf8ToWide(const std::string& utf8) {
     if (utf8.empty()) return {};
@@ -118,16 +136,11 @@ void CollectTrackInstruments(MediaTrack* tr, const char* routeHint, std::vector<
 }
 
 // 解析当前应操作的轨道：钢琴卷帘触发或处于前台时优先追踪当前编辑 MIDI Take 所在轨
-MediaTrack* ResolveActiveTargetTrack(bool fromMidiEditor) {
-    const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
-    HWND activeMidi = (ms.editorHwnd && IsWindow(ms.editorHwnd))
-                          ? ms.editorHwnd
-                          : (MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr);
+MediaTrack* ResolveActiveTargetTrack(bool fromMidiEditor, HWND activeMidi) {
     HWND fg = GetForegroundWindow();
     const bool midiIsContext = fromMidiEditor ||
                                (activeMidi && fg && (fg == activeMidi || IsChild(activeMidi, fg)));
     if (midiIsContext) {
-        if (ms.activeTrack) return ms.activeTrack;
         if (activeMidi && MIDIEditor_GetTake && GetMediaItemTake_Track) {
             if (MediaItem_Take* take = MIDIEditor_GetTake(activeMidi)) {
                 if (MediaTrack* tr = GetMediaItemTake_Track(take)) {
@@ -194,16 +207,19 @@ bool ValidateTrackExists(MediaTrack* target) {
 
 void CloseLastAutoOpenedIfDifferent(MediaTrack* newTrack, int newFx) {
     if (!g_singleFocusMode || !g_lastAutoTrack || g_lastAutoFx < 0) return;
-    if (g_lastAutoTrack == newTrack && g_lastAutoFx == newFx) return;
     if (!ValidateTrackExists(g_lastAutoTrack) || !TrackFX_GetCount || !TrackFX_Show || !TrackFX_GetFloatingWindow) {
         g_lastAutoTrack = nullptr;
         g_lastAutoFx = -1;
         return;
     }
-    if (g_lastAutoFx < TrackFX_GetCount(g_lastAutoTrack)) {
-        if (TrackFX_GetFloatingWindow(g_lastAutoTrack, g_lastAutoFx) != nullptr) {
-            TrackFX_Show(g_lastAutoTrack, g_lastAutoFx, 2); // 关闭旧轨的音源浮窗，避免满屏窗口堆叠
-        }
+    // 重排后同一索引可能指向另一插件，只关闭原先打开的实例。
+    const int count = TrackFX_GetCount(g_lastAutoTrack);
+    for (int i = 0; i < count && TrackFX_GetFXGUID; ++i) {
+        const GUID* guid = TrackFX_GetFXGUID(g_lastAutoTrack, i);
+        if (!guid || !IsEqualGUID(*guid, g_lastAutoGuid)) continue;
+        if (g_lastAutoTrack == newTrack && i == newFx) return;
+        if (TrackFX_GetFloatingWindow(g_lastAutoTrack, i)) TrackFX_Show(g_lastAutoTrack, i, 2);
+        break;
     }
     g_lastAutoTrack = nullptr;
     g_lastAutoFx = -1;
@@ -219,8 +235,7 @@ void OpenOrRaiseInstrument(MediaTrack* tr, int fxIdx) {
             SetForegroundWindow(fw);
         }
     }
-    g_lastAutoTrack = tr;
-    g_lastAutoFx = fxIdx;
+    RememberInstrument(tr, fxIdx);
 }
 
 void ToggleSingleInstrument(const InstrumentSlot& slot, HWND returnFocusHwnd) {
@@ -246,8 +261,7 @@ void ToggleSingleInstrument(const InstrumentSlot& slot, HWND returnFocusHwnd) {
     } else {
         if (IsIconic(fw)) ShowWindow(fw, SW_RESTORE);
         SetForegroundWindow(fw);
-        g_lastAutoTrack = slot.track;
-        g_lastAutoFx = slot.fxIndex;
+        RememberInstrument(slot.track, slot.fxIndex);
     }
 }
 
@@ -350,14 +364,11 @@ void ShowNoInstrumentMenu(MediaTrack* targetTrack, HWND ownerHwnd) {
 
 void ExecuteSmartToggleInstrument(bool fromMidiEditor) {
     if (!g_modEnabled) return;
-    const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
-    HWND activeMidi = (ms.editorHwnd && IsWindow(ms.editorHwnd))
-                          ? ms.editorHwnd
-                          : (MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr);
+    HWND activeMidi = MIDIEditor_GetActive ? MIDIEditor_GetActive() : MidiEditorContext::ActiveEditorHwnd();
     HWND returnHwnd = (fromMidiEditor && activeMidi)
                           ? activeMidi
                           : (GetMainHwnd ? GetMainHwnd() : nullptr);
-    MediaTrack* target = ResolveActiveTargetTrack(fromMidiEditor);
+    MediaTrack* target = ResolveActiveTargetTrack(fromMidiEditor, activeMidi);
     if (!target) {
         ShowNoInstrumentMenu(nullptr, returnHwnd);
         return;
@@ -375,10 +386,35 @@ void ExecuteSmartToggleInstrument(bool fromMidiEditor) {
 
 int QueryInstrumentToggleState(bool fromMidiEditor) {
     if (!g_modEnabled || !TrackFX_GetFloatingWindow) return 0;
-    MediaTrack* target = ResolveActiveTargetTrack(fromMidiEditor);
+    const auto project = ProjectContext::Snapshot();
+    const auto ms = MidiEditorContext::Snapshot();
+    if (!ProjectContext::IsCurrent(project) || ms.projectVersion != project.version) {
+        HWND ed = MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr;
+        const auto live = DiscoverInstrumentsForTrack(ResolveActiveTargetTrack(fromMidiEditor, ed));
+        for (const auto& slot : live)
+            if (TrackFX_GetFloatingWindow(slot.track, slot.fxIndex)) return 1;
+        return 0;
+    }
+    const HWND fg = GetForegroundWindow();
+    const bool preferMidi = fromMidiEditor || (ms.editorHwnd && (fg == ms.editorHwnd || IsChild(ms.editorHwnd, fg)));
+    MediaTrack* target = preferMidi ? ms.activeTrack : nullptr;
+    if (!target) target = project.selectedTrackCount > 0 ? project.activeTrack :
+                          (GetLastTouchedTrack ? GetLastTouchedTrack() : nullptr);
     if (!target) return 0;
-    const auto slots = DiscoverInstrumentsForTrack(target);
-    for (const auto& s : slots) {
+    auto& query = g_queries[fromMidiEditor ? 1 : 0];
+    const int count = target == project.activeTrack ? project.activeTrackFxCount :
+                      (TrackFX_GetCount ? TrackFX_GetCount(target) : 0);
+    const auto now = GetTickCount64();
+    if (query.target != target || query.version != project.version ||
+        query.routingVersion != project.routingVersion || query.fxCount != count ||
+        now - query.checkedAt >= 1000) {
+        query = {target, project.version, project.routingVersion, now, count, DiscoverInstrumentsForTrack(target)};
+    }
+    for (const auto& s : query.slots) {
+        if (ValidatePtr2 && !ValidatePtr2(project.project, s.track, "MediaTrack*")) {
+            query.checkedAt = 0;
+            continue;
+        }
         if (TrackFX_GetFloatingWindow(s.track, s.fxIndex) != nullptr) {
             return 1;
         }
@@ -458,6 +494,7 @@ public:
     }
 
     void Shutdown(bool /*isProcessTerminating*/) override {
+        for (auto& query : g_queries) query = {};
         g_lastAutoTrack = nullptr;
         g_lastAutoFx = -1;
     }

@@ -206,8 +206,7 @@ struct InspectorState {
     std::vector<NoteVelSnapshot> velDragNotes;
     bool velDragDirty = false;
 
-    ULONGLONG lastPollMs = 0;
-    uint64_t timerToken = 0;
+    uint64_t layoutTask = 0;
     std::vector<EventBus::Token> evTokens;
 };
 
@@ -407,12 +406,12 @@ bool ResolveActiveTake(MediaItem_Take*& outTake, MediaItem*& outItem, MediaTrack
     outTake = ms.activeTake;
     outItem = ms.activeItem;
     outTrack = ms.activeTrack;
-    return outTake && TakeIsMIDI && TakeIsMIDI(outTake) && MIDI_CountEvts && MIDI_GetNote && MIDI_SetNote;
+    return outTake && ValidatePtr2(nullptr, outTake, "MediaItem_Take*") && TakeIsMIDI && TakeIsMIDI(outTake) && MIDI_CountEvts && MIDI_GetNote && MIDI_SetNote;
 }
 
 void RefreshNoteSummary() {
     const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
-    if (ms.activeTrack) {
+    if (ms.activeTrack && ValidatePtr2(nullptr, ms.activeTrack, "MediaTrack*")) {
         if (GetTrackName) {
             char nb[128]{};
             GetTrackName(ms.activeTrack, nb, sizeof(nb));
@@ -435,7 +434,7 @@ void RefreshNoteSummary() {
         (g_st.strumSession.take != ms.activeTake ||
          g_st.strumSessionSelCount != g_st.noteSum.selectedNotes ||
          g_st.strumSessionTotalCount != g_st.noteSum.totalNotes)) {
-        if (g_st.strumSession.dirty) {
+        if (g_st.strumSession.dirty && ValidatePtr2(nullptr, g_st.strumSession.take, "MediaItem_Take*")) {
             rmf::strum::CommitSession(g_st.strumSession, g_st.strum);
         } else {
             g_st.strumSession.Clear();
@@ -708,7 +707,8 @@ void BeginVelocityDrag() {
 void ApplyVelocityPreview(int targetVel, bool uniformFlat) {
     targetVel = std::clamp(targetVel, 1, 127);
     g_st.liveVelDisplay = targetVel;
-    if (!g_st.velDragTake || g_st.velDragNotes.empty() || !MIDI_SetNote) return;
+    if (!g_st.velDragTake || g_st.velDragNotes.empty() || !MIDI_SetNote ||
+        !ValidatePtr2(nullptr, g_st.velDragTake, "MediaItem_Take*")) return;
 
     const int delta = targetVel - g_st.dragStartVelAvg;
     if (MIDI_DisableSort) MIDI_DisableSort(g_st.velDragTake);
@@ -727,7 +727,8 @@ void ApplyVelocityPreview(int targetVel, bool uniformFlat) {
 }
 
 void CommitVelocityDrag() {
-    if (g_st.velDragDirty && g_st.velDragTake && !g_st.velDragNotes.empty() && MIDI_SetNote) {
+    if (g_st.velDragDirty && g_st.velDragTake && !g_st.velDragNotes.empty() && MIDI_SetNote &&
+        ValidatePtr2(nullptr, g_st.velDragTake, "MediaItem_Take*")) {
         const bool uniform = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const int targetV = g_st.liveVelDisplay;
         if (MIDI_DisableSort) MIDI_DisableSort(g_st.velDragTake);
@@ -1729,6 +1730,12 @@ LRESULT CALLBACK InspectorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         case WM_PAINT:
             PaintInspector(hwnd);
             return 0;
+        case WM_SHOWWINDOW:
+            if (wParam && g_st.popoutMode) {
+                RefreshNoteSummary();
+                RepaintPanel();
+            }
+            break;
         case WM_SIZE:
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -2616,7 +2623,7 @@ void SyncEmbeddedSidebar(HWND ed, bool /*triggerAutoWidth*/) {
     PositionManagedOverlays(ed, slotLeft, rawTop, slotRight, rawBottom);
     g_st.pendingAutoWidth = false;
 
-    RefreshNoteSummary();
+    if (IsInspectorVisibleNow()) RefreshNoteSummary();
     RepaintPanel();
 }
 
@@ -2688,7 +2695,6 @@ void OpenPopoutWindow(bool forceShow) {
             DockWindowAddEx(g_st.floatHwnd, "MIDI 检查器", kDockIdent, true);
             g_st.floatDocked = true;
         }
-        RefreshNoteSummary();
         ShowWindow(g_st.floatHwnd, SW_SHOW);
         if (DockWindowActivate) DockWindowActivate(g_st.floatHwnd);
         RepaintPanel();
@@ -2699,7 +2705,7 @@ void OpenPopoutWindow(bool forceShow) {
     if (visible && !forceShow) {
         ClosePopoutWindow(true);
     } else {
-        RefreshNoteSummary();
+        if (visible) RefreshNoteSummary();
         ShowWindow(g_st.floatHwnd, SW_SHOW);
         if (DockWindowActivate) DockWindowActivate(g_st.floatHwnd);
         RepaintPanel();
@@ -2761,52 +2767,33 @@ void ToggleInspectorAction() {
     }
 }
 
-void OnTimerTick() {
-    if (!g_st.modEnabled.load(std::memory_order_acquire)) return;
-
-    const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
-    if (!g_st.popoutMode) {
-        if (ms.editorHwnd && IsWindow(ms.editorHwnd)) {
-            bool needSync = (ms.editorHwnd != g_st.editorHwnd) ||
-                            (IsNativeTrackListOpen() && (!g_st.trackListPane || !IsWindow(g_st.trackListPane))) ||
-                            (!IsNativeTrackListOpen() && g_st.tabBarHwnd && IsWindowVisible(g_st.tabBarHwnd));
-            if (!needSync && IsNativeTrackListOpen() && g_st.trackListPane && IsWindow(g_st.trackListPane) &&
-                IsWindowVisible(g_st.trackListPane)) {
-                RECT pr{};
-                GetWindowRect(g_st.trackListPane, &pr);
-                POINT tl{pr.left, pr.top}, br{pr.right, pr.bottom};
-                ScreenToClient(ms.editorHwnd, &tl);
-                ScreenToClient(ms.editorHwnd, &br);
-                if ((br.x - tl.x) >= 32 &&
-                    (std::abs(static_cast<int>(tl.x) - g_st.slotLeft) >= 2 ||
-                     !g_st.tabBarHwnd || !IsWindowVisible(g_st.tabBarHwnd) ||
-                     (g_st.activeTab == SidebarTab::Inspector &&
-                      (!g_st.embeddedHwnd || !IsWindowVisible(g_st.embeddedHwnd))))) {
-                    SyncOverlaysFromCommittedTrackList(ms.editorHwnd, g_st.trackListPane);
-                }
-            } else if (needSync) {
-                SyncEmbeddedSidebar(ms.editorHwnd, false);
-            }
-        } else if (g_st.editorHwnd) {
-            DetachEmbeddedEditor(false);
-        }
+void SyncInspectorLayout(int retries) {
+    ReaperBridge::RemoveTimerCallback(g_st.layoutTask);
+    g_st.layoutTask = 0;
+    if (!g_st.modEnabled.load() || g_st.popoutMode) return;
+    const auto ms = MidiEditorContext::Snapshot();
+    if (!ms.editorHwnd || !IsWindow(ms.editorHwnd)) {
+        if (g_st.editorHwnd) DetachEmbeddedEditor(false);
+        return;
     }
+    SyncEmbeddedSidebar(ms.editorHwnd, false);
+    // 原生列表可能在布局消息之后才创建。仅在缺少子窗口时短暂重试。
+    if (retries > 0 && ms.trackListOpen && ms.mode != MidiViewMode::Notation &&
+        (!g_st.trackListPane || !IsWindowVisible(g_st.trackListPane))) {
+        g_st.layoutTask = ReaperBridge::ScheduleUiTask(100, [retries] {
+            g_st.layoutTask = 0;
+            SyncInspectorLayout(retries - 1);
+        });
+    }
+}
 
-    if (!IsInspectorVisibleNow()) return;
-
-    const ULONGLONG now = GetTickCount64();
-    if (now - g_st.lastPollMs < 160) return;
-    g_st.lastPollMs = now;
-
-    const int prevSel = g_st.noteSum.selectedNotes;
-    const int prevTot = g_st.noteSum.totalNotes;
-    const int prevVel = g_st.noteSum.avgVelocity;
-    const std::string prevChord = g_st.noteSum.detectedChord;
-    const std::string prevTrk = g_st.trackName;
+void UpdateInspectorSelection() {
+    if (!g_st.modEnabled.load() || !IsInspectorVisibleNow()) return;
+    const auto previous = g_st.noteSum;
+    const auto previousTrack = g_st.trackName;
+    const auto previousColor = g_st.trackRgb;
     RefreshNoteSummary();
-    if (prevSel != g_st.noteSum.selectedNotes || prevTot != g_st.noteSum.totalNotes ||
-        prevVel != g_st.noteSum.avgVelocity || prevChord != g_st.noteSum.detectedChord ||
-        prevTrk != g_st.trackName) {
+    if (previous != g_st.noteSum || previousTrack != g_st.trackName || previousColor != g_st.trackRgb) {
         RepaintPanel();
     }
 }
@@ -2882,28 +2869,36 @@ public:
                 []() { ResetStrumPreview(); },
                 "↩️  重置扫弦预览");
 
-        auto sub = [&](const std::string& topic) {
+        g_st.evTokens.push_back(EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
+            const bool switched = ev.GetBool("project_switched");
+            if (switched || (g_st.velDragTake && !ValidatePtr2(nullptr, g_st.velDragTake, "MediaItem_Take*"))) {
+                g_st.velDragNotes.clear();
+                g_st.velDragTake = nullptr;
+                g_st.velDragItem = nullptr;
+                g_st.velDragDirty = false;
+            }
+            if (switched || (g_st.strumSession.take && !ValidatePtr2(nullptr, g_st.strumSession.take, "MediaItem_Take*"))) {
+                g_st.strumSession.Clear();
+                g_st.strumSessionSelCount = g_st.strumSessionTotalCount = -1;
+            }
+        }));
+        g_st.evTokens.push_back(EventBus::Subscribe("midi_editor.layout_changed", [](const EventPayload&) {
+            SyncInspectorLayout(3);
+        }));
+        g_st.evTokens.push_back(EventBus::Subscribe("midi_editor.selection_invalidated", [](const EventPayload&) {
+            UpdateInspectorSelection();
+        }));
+        for (const auto* topic : {"midi_editor.ghost_changed", "midi_editor.focus_mode_changed",
+                                  "harmony.scale_changed", "harmony.follow_changed", "harmony.chord_changed"}) {
             g_st.evTokens.push_back(EventBus::Subscribe(topic, [](const EventPayload&) {
-                if (!g_st.modEnabled.load(std::memory_order_acquire)) return;
-                if (!g_st.popoutMode) {
-                    HWND ed = MidiEditorContext::ActiveEditorHwnd();
-                    if (ed && IsWindow(ed)) SyncEmbeddedSidebar(ed, false);
-                }
-                if (IsInspectorVisibleNow()) {
-                    RefreshNoteSummary();
-                    RepaintPanel();
-                }
+                if (g_st.modEnabled.load(std::memory_order_acquire) && IsInspectorVisibleNow()) RepaintPanel();
             }));
-        };
-        sub("midi_editor.changed");
-        sub("midi_editor.mode_changed");
-        sub("midi_editor.ghost_changed");
-        sub("midi_editor.focus_mode_changed");
-        sub("harmony.scale_changed");
-        sub("harmony.follow_changed");
-        sub("harmony.chord_changed");
+        }
 
-        g_st.timerToken = ReaperBridge::AddTimerCallback(OnTimerTick);
+        g_st.layoutTask = ReaperBridge::ScheduleUiTask(1, [] {
+            g_st.layoutTask = 0;
+            SyncInspectorLayout(3);
+        });
 
         if (g_st.popoutMode) {
             ReaperBridge::PostUiTask([]() {
@@ -2925,19 +2920,20 @@ public:
         const bool prev = g_st.modEnabled.exchange(next, std::memory_order_acq_rel);
         if (prev != next) {
             if (!next) {
+                ReaperBridge::RemoveTimerCallback(g_st.layoutTask);
+                g_st.layoutTask = 0;
                 DetachEmbeddedEditor(true);
                 ClosePopoutWindow(false);
             } else {
-                OnTimerTick();
+                SyncInspectorLayout(3);
+                UpdateInspectorSelection();
             }
         }
     }
 
     void Shutdown(bool isProcessTerminating) override {
-        if (g_st.timerToken != 0) {
-            ReaperBridge::RemoveTimerCallback(g_st.timerToken);
-            g_st.timerToken = 0;
-        }
+        ReaperBridge::RemoveTimerCallback(g_st.layoutTask);
+        g_st.layoutTask = 0;
         for (auto tok : g_st.evTokens) EventBus::Unsubscribe(tok);
         g_st.evTokens.clear();
         DetachEmbeddedEditor(!isProcessTerminating);

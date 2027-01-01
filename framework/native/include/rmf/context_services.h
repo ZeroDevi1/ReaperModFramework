@@ -3,8 +3,10 @@
 #include "event_bus.h"
 #include "reaper_bridge.h"
 
+#include <bitset>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -32,6 +34,8 @@ struct ProjectMarkerItem {
     int number = 0;
     int colorNative = 0;
     std::string name;
+
+    bool operator==(const ProjectMarkerItem&) const = default;
 };
 
 // 统一轨道发送上下文条目（供通道效果链 Sends 竖拖、轨道检查器与 Aux 发送工作流共享）
@@ -45,6 +49,7 @@ struct TrackSendInfo {
     double pan = 0.0;    // -1.0 .. +1.0
     bool muted = false;
     int sendMode = 0;    // 0=Post-Fader, 1=Pre-FX, 3=Pre-Fader (Post-FX)
+    int midiFlags = 0;
 };
 
 struct AuxSendCreateResult {
@@ -69,7 +74,7 @@ struct ProjectSnapshot {
     int timeSigDen = 4;
     int trackCount = 0;
     std::string projectName;
-    // 统一活动轨道上下文（集中 30Hz 采集，供检查器/效果链/波形概览等跨 Mod 共享）
+    // Control Surface 驱动选轨与路由，主线程合并变更并定期校准。
     MediaTrack* activeTrack = nullptr;
     std::string activeTrackGuid;
     std::string activeTrackName;
@@ -79,14 +84,25 @@ struct ProjectSnapshot {
     int selectedTrackCount = 0;
     uint64_t selectionVersion = 0;
     uint64_t sendsVersion = 0;
+    uint64_t routingVersion = 0; // FX 链与 MIDI 路由拓扑。单纯电平变化无需重新发现音源。
     uint64_t version = 0;
     uint64_t markersVersion = 0;
+    uint64_t itemSelectionVersion = 0;
+
+    double ReferencePositionSec() const noexcept {
+        return (isPlaying || isPaused) ? playPosSec : editCursorSec;
+    }
 };
 
 class ProjectContext {
 public:
     static ProjectSnapshot Snapshot();
+    // 主线程使用。检查跨帧任务持有的快照是否仍对应宿主当前工程和编辑计数。
+    static bool IsCurrent(const ProjectSnapshot& snapshot) noexcept;
+    // 绘制时持有只读快照，后续更新不会修改已取出的列表。
+    static std::shared_ptr<const std::vector<ProjectMarkerItem>> SharedMarkers();
     static std::vector<ProjectMarkerItem> Markers();
+    static std::vector<MediaItem*> SelectedItems();
     static void RefreshNow();
 
     // 统一活动轨道与多选轨道解析（避免各 Mod 重复实现选中轨 / MIDI 编辑器轨 / 最后触碰轨兜底）
@@ -97,6 +113,7 @@ public:
     // 统一发送路由上下文与原子写操作（Pro Tools Sends 竖拖 + Studio One 一步建 Aux 发送轨共用）
     static std::vector<TrackSendInfo> ActiveTrackSends();
     static std::vector<TrackSendInfo> QueryTrackSends(MediaTrack* track);
+    // 连续调整由调用方在整个手势外包裹一个 ScopedUndoBlock。
     static bool SetTrackSendVolume(MediaTrack* track, int sendIndex, double linearVol);
     static bool SetTrackSendMute(MediaTrack* track, int sendIndex, bool muted);
     static bool SetTrackSendMode(MediaTrack* track, int sendIndex, int sendMode);
@@ -128,6 +145,10 @@ struct TimedChord {
     int rootPc = 0;
     uint16_t pitchClassMask = 0;
     std::string scaleId = "major";
+    std::string quality;
+    int bass = -1;
+
+    bool operator==(const TimedChord&) const = default;
 };
 
 struct HarmonySnapshot {
@@ -144,12 +165,15 @@ struct HarmonySnapshot {
     double activeChordEndSec = 0.0;
     uint64_t version = 0;
     uint64_t timelineVersion = 0;
+    uint64_t scaleVersion = 0;
 };
 
 class HarmonyContext {
 public:
     static HarmonySnapshot Snapshot();
+    static std::shared_ptr<const std::vector<TimedChord>> SharedChordTimeline();
     static std::vector<TimedChord> ChordTimeline();
+    // 按 [startSec, endSec) 查询，结束点落在空隙时不沿用前一个和弦。
     static bool ChordAtTime(double sec, TimedChord& out);
     static void ResolveEffectiveScale(int& outRootPc, uint16_t& outMask, std::string* outScaleId = nullptr);
 
@@ -160,7 +184,8 @@ public:
 
     static void SetFollowChordTrack(bool follow, const std::string& source = {});
 
-    static void SetActiveChord(bool active,
+    // 仅在活动和弦或其时间区间发生变化并已发布事件时返回 true。
+    static bool SetActiveChord(bool active,
                                const std::string& label,
                                int rootPc,
                                uint16_t chordMask,
@@ -199,6 +224,23 @@ struct MidiNoteSelectionSummary {
     double gridQN = 0.25;
     double swing = 0.0; // -1.0 .. +1.0
     std::string detectedChord;
+
+    bool operator==(const MidiNoteSelectionSummary&) const = default;
+};
+
+// 保留宿主 CC 索引和 PPQ，移动 Item 或改变速度时由使用方换算工程时间。
+struct MidiBankProgramEvent {
+    int index;
+    double ppq;
+    int status;
+    int channel;
+    int data1;
+    int data2;
+};
+
+struct MidiControllerSnapshot {
+    std::bitset<128> controllers;
+    std::vector<MidiBankProgramEvent> bankPrograms;
 };
 
 struct MidiEditorSnapshot {
@@ -217,6 +259,9 @@ struct MidiEditorSnapshot {
     GhostNoteScope ghostScope = GhostNoteScope::OverlappingTracks;
     uint64_t version = 0;
     uint64_t visibleTakesVersion = 0;
+    uint64_t editableTakesVersion = 0;
+    uint64_t projectVersion = 0; // 采集 Take 时的 ProjectSnapshot::version
+    bool trackListOpen = false;
 };
 
 class MidiEditorContext {
@@ -225,6 +270,11 @@ public:
     static HWND ActiveEditorHwnd() noexcept;
     static std::vector<MediaItem_Take*> VisibleTakes();
     static std::vector<MediaItem_Take*> EditableTakes();
+    // 编辑器刚打开时可见列表可能在下一帧才稳定，仅刷新 Take，无需强制重扫子窗口。
+    static void RefreshTakes();
+    // 主线程按需获取未静音的控制器与 Bank/Program 事件，写入前后应丢弃旧索引。
+    static std::shared_ptr<const MidiControllerSnapshot> Controllers(MediaItem_Take* take);
+    static void InvalidateControllers(MediaItem_Take* take);
 
     static bool IsActiveItemOnlyFocus() noexcept;
     static void SetActiveItemOnlyFocus(bool enabled, bool applyNow = true);
@@ -317,6 +367,7 @@ struct MidiDeviceSnapshot {
 class MidiDeviceContext {
 public:
     static MidiDeviceSnapshot Snapshot();
+    static void SetLastInput(const std::string& summary);
     static void Update(int onlineIn,
                        int enabledIn,
                        int onlineOut,

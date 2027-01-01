@@ -1,5 +1,6 @@
 #include "rmf/context_services.h"
 
+#include "rmf/dialog_observer.h"
 #include "rmf/diagnostics.h"
 #include "rmf/music_theory.h"
 #include "rmf/native_theme.h"
@@ -20,6 +21,7 @@ namespace {
 constexpr int kMainCmdUnselectAllItems = 40289;     // Item: Unselect all items
 constexpr int kMainCmdOpenInMidiEditor = 40153;     // Item: Open in built-in MIDI editor
 constexpr int kMidiSectionId = 32060;
+constexpr int kMidiCmdToggleTrackList = 40818;
 constexpr int kMidiCmdModePianoRoll = 40042;
 constexpr int kMidiCmdModeNamedNotes = 40043;
 constexpr int kMidiCmdModeEventList = 40056;
@@ -38,13 +40,17 @@ constexpr UINT_PTR kDarkLvHeaderSubclassId = 0x524D4844u;
 
 std::mutex g_projMutex;
 ProjectSnapshot g_proj;
-std::vector<ProjectMarkerItem> g_projMarkers;
+auto g_projMarkers = std::make_shared<const std::vector<ProjectMarkerItem>>();
+std::vector<MediaItem*> g_selectedItems;
+std::vector<MediaTrack*> g_multiSelection;
 std::vector<TrackSendInfo> g_activeTrackSends;
 HWND g_cachedTrackView = nullptr;
+HWND g_lastArrangeView = nullptr;
 
 std::mutex g_harmMutex;
 HarmonySnapshot g_harm;
-std::vector<TimedChord> g_chordTimeline;
+auto g_chordTimeline = std::make_shared<const std::vector<TimedChord>>();
+std::vector<double> g_chordMaxEnd;
 
 std::mutex g_artMutex;
 std::unordered_map<std::string, std::vector<TimedArticulation>> g_trackArticulations;
@@ -57,6 +63,13 @@ std::mutex g_midiMutex;
 MidiEditorSnapshot g_midi;
 std::vector<MediaItem_Take*> g_visibleTakes;
 std::vector<MediaItem_Take*> g_editableTakes;
+struct ControllerCacheEntry {
+    uint64_t version = 0;
+    ULONGLONG checkedAt = 0;
+    std::string hash;
+    std::shared_ptr<const MidiControllerSnapshot> data;
+};
+std::unordered_map<MediaItem_Take*, ControllerCacheEntry> g_controllers;
 std::atomic<bool> g_activeItemOnlyFocus{false};
 std::atomic<bool> g_ghostNotesEnabled{false};
 std::atomic<int> g_ghostScope{0};
@@ -71,7 +84,112 @@ std::unordered_map<std::string, int> g_cmdById;
 
 uint64_t g_timerToken = 0;
 std::atomic<bool> g_servicesActive{false};
-ULONGLONG g_lastSlowPollMs = 0;
+ULONGLONG g_lastTakePollMs = 0;
+ULONGLONG g_lastLayoutCheckMs = 0;
+ULONGLONG g_lastControllerPruneMs = 0;
+Win32DialogObserver::Token g_windowToken = 0;
+bool g_midiLayoutDirty = false;
+bool g_midiChildrenDirty = false;
+bool g_arrangeDirty = false;
+ULONGLONG g_lastProjectDetailsMs = 0;
+ULONGLONG g_lastItemsMs = 0;
+ULONGLONG g_lastMarkersMs = 0;
+bool g_markersPending = false;
+
+// Control Surface 回调可能在宿主修改工程的过程中重入。只合并通知，
+// 不持有回调参数，不调用 SDK，也不在回调栈内分发业务事件。
+enum ContextChange : unsigned {
+    Tracks = 1u << 0, Selection = 1u << 1, Transport = 1u << 2, Sends = 1u << 3,
+    FxChain = 1u << 4, FxDisplay = 1u << 5, Markers = 1u << 6, Tempo = 1u << 7,
+    MixerScroll = 1u << 8, Mix = 1u << 9, Reset = 1u << 10, MidiAction = 1u << 11,
+    MainAction = 1u << 12, Titles = 1u << 13, FxProfile = 1u << 14, Gain = 1u << 15
+};
+std::atomic<unsigned> g_changes{0};
+bool g_surfaceRegistered = false;
+bool g_postCommandRegistered = false;
+
+void MarkChanged(unsigned flags) noexcept {
+    g_changes.fetch_or(flags, std::memory_order_relaxed);
+}
+
+class ContextSurface final : public IReaperControlSurface {
+public:
+    const char* GetTypeString() override { return "RMFCONTEXT"; }
+    const char* GetDescString() override { return "Reaper Mod Framework"; }
+    const char* GetConfigString() override { return ""; }
+
+    void SetTrackListChange() override { MarkChanged(Tracks); }
+    void SetSurfaceSelected(MediaTrack*, bool) override { MarkChanged(Selection); }
+    void OnTrackSelection(MediaTrack*) override { MarkChanged(Selection); }
+    void SetTrackTitle(MediaTrack*, const char*) override { MarkChanged(Titles); }
+    void SetPlayState(bool, bool, bool) override { MarkChanged(Transport); }
+    void SetSurfaceVolume(MediaTrack*, double) override { MarkChanged(Gain); }
+    void SetSurfaceMute(MediaTrack*, bool) override { MarkChanged(Mix); }
+    void SetSurfaceSolo(MediaTrack*, bool) override { MarkChanged(Mix); }
+
+    int Extended(int call, void*, void*, void*) override {
+        switch (call) {
+        case CSURF_EXT_RESET: MarkChanged(Reset); break;
+        case CSURF_EXT_SETLASTTOUCHEDTRACK: MarkChanged(Selection); break;
+        case CSURF_EXT_SETSENDVOLUME:
+        case CSURF_EXT_SETSENDPAN:
+        case CSURF_EXT_SETRECVVOLUME:
+        case CSURF_EXT_SETRECVPAN: MarkChanged(Sends); break;
+        case CSURF_EXT_SETFXCHANGE: MarkChanged(FxChain); break;
+        case CSURF_EXT_SETFXENABLED:
+        case CSURF_EXT_SETFXOPEN: MarkChanged(FxDisplay); break;
+        case CSURF_EXT_TRACKFX_PRESET_CHANGED:
+        case CSURF_EXT_TRACKFX_PARAMINFO_CHANGED: MarkChanged(FxProfile); break;
+        case CSURF_EXT_SETPROJECTMARKERCHANGE: MarkChanged(Markers); break;
+        case CSURF_EXT_SETBPMANDPLAYRATE: MarkChanged(Tempo); break;
+        case CSURF_EXT_SETMIXERSCROLL: MarkChanged(MixerScroll); break;
+        default: return 0;
+        }
+        return 1;
+    }
+};
+ContextSurface g_surface;
+
+void OnContextAction(KbdSectionInfo* section, int, int, int, int, HWND, ReaProject*) {
+    const int id = section ? section->uniqueID : 0;
+    if (id == 0) MarkChanged(MainAction);
+    else if (id == kMidiSectionId || id == 32061 || id == 32062) MarkChanged(MidiAction);
+}
+
+
+// REAPER 允许关闭选区撤销，单击、框选和键盘选择未必推进工程计数。
+// 窗口过程只标脏，在共享采集完成、鼠标释放后统一通知消费者。
+constexpr UINT_PTR kSelectionSubclass = 0x524D534Cu;
+bool g_selectionPending = false;
+HWND g_selectionEditor = nullptr;
+HWND g_selectionView = nullptr;
+
+LRESULT CALLBACK SelectionInputProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    switch (msg) {
+    case WM_LBUTTONUP:
+    case WM_RBUTTONUP:
+    case WM_CAPTURECHANGED:
+    case WM_KEYUP:
+    case WM_COMMAND:
+    case WM_SETFOCUS:
+        g_midiLayoutDirty = true;
+        g_selectionPending = true;
+        break;
+    case WM_NCDESTROY:
+        g_midiChildrenDirty = true;
+        if (hwnd == g_selectionEditor) g_selectionEditor = nullptr;
+        if (hwnd == g_selectionView) g_selectionView = nullptr;
+        RemoveWindowSubclass(hwnd, SelectionInputProc, id);
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void WatchSelectionInput(HWND& current, HWND next) {
+    if (current == next) return;
+    if (current && IsWindow(current)) RemoveWindowSubclass(current, SelectionInputProc, kSelectionSubclass);
+    current = next && SetWindowSubclass(next, SelectionInputProc, kSelectionSubclass, 0) ? next : nullptr;
+}
 
 struct ChildSearchCtx {
     HWND midiView = nullptr;
@@ -167,27 +285,21 @@ void RestoreSelectedItems(ReaProject* proj, const std::vector<MediaItem*>& items
     }
 }
 
-void RefreshMidiEditorSnapshot(bool fullTakeEnum);
-
-int CountDistinctTracks(const std::vector<MediaItem_Take*>& takes) noexcept {
-    if (!GetMediaItemTake_Track || takes.empty()) return 0;
-    std::vector<MediaTrack*> tracks;
-    tracks.reserve(takes.size());
-    for (MediaItem_Take* tk : takes) {
-        if (!tk) continue;
-        if (MediaTrack* tr = GetMediaItemTake_Track(tk)) {
-            if (std::find(tracks.begin(), tracks.end(), tr) == tracks.end()) {
-                tracks.push_back(tr);
-            }
-        }
+// 只需判断是否跨轨，遇到第二条轨道即可停止。
+bool HasMultipleTracks(const std::vector<MediaItem_Take*>& takes) noexcept {
+    if (!GetMediaItemTake_Track || takes.size() < 2) return false;
+    MediaTrack* first = nullptr;
+    for (auto* take : takes) {
+        MediaTrack* track = GetMediaItemTake_Track(take);
+        if (!track) continue;
+        if (first && first != track) return true;
+        first = track;
     }
-    return static_cast<int>(tracks.size());
+    return false;
 }
 
-void SyncMultiTrackVisualClarity(HWND ed, int visibleTrackCount) {
+void SyncMultiTrackVisualClarity(HWND ed, bool multi) {
     if (!ed || !IsWindow(ed) || !GetToggleCommandStateEx || !MIDIEditor_OnCommand) return;
-
-    const bool multi = visibleTrackCount > 1;
     // 始终隔离次要/不可编辑轨道的 CC 与力度栏，避免多轨叠加糊成一团
     SetMidiToggle(ed, kMidiCmdNoCCNonEditable, true);
     SetMidiToggle(ed, kMidiCmdNoCCSecondary, true);
@@ -232,45 +344,128 @@ void EnforceActiveItemOnlyOnEditor(HWND ed, MidiViewMode mode, bool lockExisting
     }
 }
 
-void RefreshProjectSnapshot() {
+// 发送自动化不一定改变工程版本。校准只采集目标指针和可变参数。
+struct SendValues {
+    MediaTrack* destTrack;
+    double volume;
+    double pan;
+    bool muted;
+    int mode;
+    int midiFlags;
+
+    bool Apply(TrackSendInfo& send, bool initialize = false) const {
+        const bool changed = send.destTrack != destTrack || send.muted != muted || send.sendMode != mode || send.midiFlags != midiFlags ||
+                             std::fabs(send.volume - volume) > 1e-4 || std::fabs(send.pan - pan) > 1e-4;
+        if (!initialize && !changed) return false;
+        send.destTrack = destTrack;
+        send.volume = volume;
+        send.pan = pan;
+        send.muted = muted;
+        send.sendMode = mode;
+        send.midiFlags = midiFlags;
+        return changed;
+    }
+};
+
+SendValues ReadSendValues(MediaTrack* track, int i) {
+    return {
+        GetSetTrackSendInfo ? static_cast<MediaTrack*>(GetSetTrackSendInfo(track, 0, i, "P_DESTTRACK", nullptr)) : nullptr,
+        std::clamp(GetTrackSendInfo_Value(track, 0, i, "D_VOL"), 0.0, 4.0),
+        std::clamp(GetTrackSendInfo_Value(track, 0, i, "D_PAN"), -1.0, 1.0),
+        GetTrackSendInfo_Value(track, 0, i, "B_MUTE") > 0.5,
+        static_cast<int>(std::lround(GetTrackSendInfo_Value(track, 0, i, "I_SENDMODE"))),
+        static_cast<int>(GetTrackSendInfo_Value(track, 0, i, "I_MIDIFLAGS"))
+    };
+}
+
+void RefreshProjectSnapshot(bool force = true, unsigned changes = 0) {
+    const auto now = GetTickCount64();
     ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
     const int scc = GetProjectStateChangeCount ? GetProjectStateChangeCount(proj) : 0;
-    const int ps = GetPlayStateEx ? GetPlayStateEx(proj) : 0;
+    const double editPos = GetCursorPositionEx ? GetCursorPositionEx(proj) : 0.0;
+    bool stateChanged, projectSwitched, firstRead;
+    int trkCnt, selTrkCnt, ps;
+    double oldRef, oldEdit;
+    MediaTrack* previousTrack;
+    {
+        std::lock_guard<std::mutex> lock(g_projMutex);
+        firstRead = g_proj.version == 0;
+        projectSwitched = proj != g_proj.project;
+        stateChanged = firstRead || projectSwitched || scc != g_proj.stateChangeCount;
+        trkCnt = g_proj.trackCount;
+        selTrkCnt = g_proj.selectedTrackCount;
+        previousTrack = g_proj.activeTrack;
+        ps = g_proj.playState;
+        oldRef = g_proj.ReferencePositionSec();
+        oldEdit = g_proj.editCursorSec;
+    }
+
+    // 未注册成功时保持原有的走带与选轨响应速度。成功时低频核对脚本等未发通知的操作。
+    const bool resync = force || firstRead || projectSwitched || (changes & Reset);
+    const bool reconcile = resync || now - g_lastProjectDetailsMs >= (g_surfaceRegistered ? 1000u : 200u);
+    if (reconcile) g_lastProjectDetailsMs = now;
+    const int oldState = ps;
+    if (!g_surfaceRegistered || reconcile || (changes & (Transport | MainAction)))
+        ps = GetPlayStateEx ? GetPlayStateEx(proj) : 0;
     const bool playing = (ps & 1) != 0;
     const bool paused = (ps & 2) != 0;
     const bool recording = (ps & 4) != 0;
-    const double playPos = GetPlayPositionEx ? GetPlayPositionEx(proj) : 0.0;
-    const double editPos = GetCursorPositionEx ? GetCursorPositionEx(proj) : 0.0;
-    const double refPos = playing ? playPos : editPos;
+    const double refPos = (playing || paused) && GetPlayPositionEx ? GetPlayPositionEx(proj) : editPos;
+    const bool positionChanged = refPos != oldRef || editPos != oldEdit || ps != oldState;
+
+    bool refreshDetails = reconcile || stateChanged || (changes & (Tracks | Selection | Titles));
+    MediaTrack* first = nullptr;
+    MediaTrack* activeTrk = previousTrack;
+    if (refreshDetails || !g_surfaceRegistered) {
+        first = GetSelectedTrack ? GetSelectedTrack(proj, 0) : nullptr;
+        activeTrk = first ? first : (GetLastTouchedTrack ? GetLastTouchedTrack() : nullptr);
+        if (!first && activeTrk && ValidatePtr2 && !ValidatePtr2(proj, activeTrk, "MediaTrack*")) activeTrk = nullptr;
+        if (reconcile || stateChanged || (changes & Tracks)) {
+            const int count = CountTracks ? CountTracks(proj) : 0;
+            stateChanged = stateChanged || count != trkCnt;
+            trkCnt = count;
+        }
+        if (!activeTrk && trkCnt > 0 && GetTrack) activeTrk = GetTrack(proj, 0);
+        if (!activeTrk && GetMasterTrack) activeTrk = GetMasterTrack(proj);
+        refreshDetails = refreshDetails || activeTrk != previousTrack || ((first != nullptr) != (selTrkCnt > 0));
+        if (refreshDetails) selTrkCnt = CountSelectedTracks ? CountSelectedTracks(proj) : 0;
+    }
+    bool refreshTrack = resync || stateChanged || activeTrk != previousTrack ||
+                        (changes & (Tracks | Titles | FxChain)) || (g_surfaceRegistered && reconcile);
+    const bool refreshItems = resync || stateChanged || (changes & MainAction) || now - g_lastItemsMs >= 200;
+    const bool refreshSends = reconcile || (changes & Sends);
+    const bool refreshTempo = resync || stateChanged || refPos != oldRef || (changes & Tempo);
+    // 标记通知可晚于工程计数。未收到通知时只对有过编辑的工程做一次延后核对。
+    if (stateChanged) g_markersPending = true;
+    const bool refreshMarkers = resync || (changes & Markers) ||
+        (g_markersPending && (!g_surfaceRegistered || now - g_lastMarkersMs >= 1000));
+    if (!positionChanged && !refreshDetails && !refreshTrack && !refreshItems && !refreshSends &&
+        !refreshTempo && !refreshMarkers) return;
+
+    std::vector<SendValues> sendValues;
+    if (refreshSends && !refreshTrack && activeTrk && GetTrackNumSends && GetTrackSendInfo_Value) {
+        const int count = GetTrackNumSends(activeTrk, 0);
+        sendValues.reserve(static_cast<size_t>((std::max)(0, count)));
+        for (int i = 0; i < count; ++i) sendValues.push_back(ReadSendValues(activeTrk, i));
+        const int fxCount = TrackFX_GetCount ? TrackFX_GetCount(activeTrk) : 0;
+        std::lock_guard<std::mutex> lock(g_projMutex);
+        refreshTrack = fxCount != g_proj.activeTrackFxCount || sendValues.size() != g_activeTrackSends.size() ||
+                       !std::equal(sendValues.begin(), sendValues.end(), g_activeTrackSends.begin(),
+                                   [](const auto& value, const auto& send) { return value.destTrack == send.destTrack && value.midiFlags == send.midiFlags; });
+    }
 
     int tsNum = 4;
     int tsDen = 4;
     double bpm = 120.0;
-    if (TimeMap_GetTimeSigAtTime) {
-        TimeMap_GetTimeSigAtTime(proj, refPos, &tsNum, &tsDen, &bpm);
-        if (tsNum <= 0) tsNum = 4;
-        if (tsDen <= 0) tsDen = 4;
+    if (refreshTempo) {
+        if (TimeMap_GetTimeSigAtTime) {
+            TimeMap_GetTimeSigAtTime(proj, refPos, &tsNum, &tsDen, &bpm);
+            if (tsNum <= 0) tsNum = 4;
+            if (tsDen <= 0) tsDen = 4;
+        } else if (Master_GetTempo) {
+            bpm = Master_GetTempo();
+        }
         if (bpm <= 1.0) bpm = 120.0;
-    } else if (Master_GetTempo) {
-        bpm = Master_GetTempo();
-        if (bpm <= 1.0) bpm = 120.0;
-    }
-
-    const int trkCnt = CountTracks ? CountTracks(proj) : 0;
-
-    // 集中采集当前活动轨道上下文（优先主选中轨 -> 最后触碰轨 -> 第一轨 -> Master）
-    const int selTrkCnt = CountSelectedTracks ? CountSelectedTracks(proj) : 0;
-    MediaTrack* activeTrk = nullptr;
-    if (selTrkCnt > 0 && GetSelectedTrack) {
-        activeTrk = GetSelectedTrack(proj, 0);
-    } else if (GetLastTouchedTrack) {
-        activeTrk = GetLastTouchedTrack();
-    }
-    if (!activeTrk && trkCnt > 0 && GetTrack) {
-        activeTrk = GetTrack(proj, 0);
-    }
-    if (!activeTrk && GetMasterTrack) {
-        activeTrk = GetMasterTrack(proj);
     }
 
     std::string activeGuid;
@@ -278,7 +473,7 @@ void RefreshProjectSnapshot() {
     int activeColor = 0;
     int activeFxCnt = 0;
     std::vector<TrackSendInfo> activeSends;
-    if (activeTrk) {
+    if (refreshTrack && activeTrk) {
         activeGuid = ProjectContext::TrackGuid(activeTrk);
         if (GetTrackName) {
             char nb[128]{};
@@ -290,9 +485,25 @@ void RefreshProjectSnapshot() {
         activeSends = ProjectContext::QueryTrackSends(activeTrk);
     }
 
-    bool stateChanged = false;
-    bool projectSwitched = false;
+    std::vector<MediaItem*> selectedItems;
+    std::vector<MediaTrack*> multiSelection;
+    if (refreshItems) {
+        g_lastItemsMs = now;
+        selectedItems = SaveSelectedItems(proj);
+    }
+    if (refreshDetails) {
+        if (selTrkCnt > 1 && first) {
+            multiSelection.reserve(static_cast<size_t>(selTrkCnt));
+            multiSelection.push_back(first);
+            for (int i = 1; i < selTrkCnt; ++i) {
+                if (auto* track = GetSelectedTrack(proj, i)) multiSelection.push_back(track);
+            }
+        }
+    }
+    bool itemSelectionChanged = false;
+    uint64_t itemSelectionVersion = 0;
     bool transportChanged = false;
+    int previousPlayState = 0;
     bool activeTrackChanged = false;
     bool activeFxChanged = false;
     bool sendsChanged = false;
@@ -306,10 +517,11 @@ void RefreshProjectSnapshot() {
         for (size_t i = 0; i < a.size(); ++i) {
             if (a[i].sendIndex != b[i].sendIndex ||
                 a[i].destTrack != b[i].destTrack ||
+                a[i].destTrackGuid != b[i].destTrackGuid ||
                 a[i].destTrackName != b[i].destTrackName ||
                 a[i].destTrackColorNative != b[i].destTrackColorNative ||
                 a[i].muted != b[i].muted ||
-                a[i].sendMode != b[i].sendMode ||
+                a[i].sendMode != b[i].sendMode || a[i].midiFlags != b[i].midiFlags ||
                 std::fabs(a[i].volume - b[i].volume) > 1e-4 ||
                 std::fabs(a[i].pan - b[i].pan) > 1e-4) {
                 return false;
@@ -318,37 +530,93 @@ void RefreshProjectSnapshot() {
         return true;
     };
 
+    // 宿主查询放在锁外，标记列表和版本随工程快照一起提交。
+    std::vector<ProjectMarkerItem> markers;
+    if (stateChanged) {
+        if (GetProjectName) {
+            char buf[512]{};
+            GetProjectName(proj, buf, static_cast<int>(sizeof(buf)));
+            projName = buf;
+        }
+    }
+    if (refreshMarkers) {
+        g_markersPending = false;
+        g_lastMarkersMs = now;
+        if (EnumProjectMarkers3) {
+            bool isRgn = false;
+            double pos = 0.0, rgnEnd = 0.0;
+            const char* name = nullptr;
+            int num = 0, col = 0;
+            for (int idx = 0; EnumProjectMarkers3(proj, idx, &isRgn, &pos, &rgnEnd, &name, &num, &col) > 0; ++idx) {
+                markers.push_back({isRgn, pos, isRgn ? rgnEnd : pos, num, col, name ? name : ""});
+            }
+        }
+    }
+
+    int sendCount = 0;
     {
         std::lock_guard<std::mutex> lock(g_projMutex);
-        if (proj != g_proj.project) {
-            projectSwitched = true;
+        if (stateChanged) {
+            g_proj.projectName = std::move(projName);
         }
-        if (proj != g_proj.project || scc != g_proj.stateChangeCount || trkCnt != g_proj.trackCount) {
+        if (refreshMarkers && (projectSwitched || markers != *g_projMarkers)) {
+            g_projMarkers = std::make_shared<const std::vector<ProjectMarkerItem>>(std::move(markers));
+            ++g_proj.markersVersion;
             stateChanged = true;
-            if (GetProjectName) {
-                char buf[512] = {};
-                GetProjectName(proj, buf, static_cast<int>(sizeof(buf)));
-                projName = buf;
+        }
+        if (stateChanged) ++g_proj.version;
+        previousPlayState = g_proj.playState;
+        transportChanged = ps != previousPlayState;
+        if (refreshItems) {
+            itemSelectionChanged = projectSwitched || selectedItems != g_selectedItems;
+            if (itemSelectionChanged) {
+                g_selectedItems = std::move(selectedItems);
+                itemSelectionVersion = ++g_proj.itemSelectionVersion;
             }
-            g_proj.projectName = projName;
-            ++g_proj.version;
         }
-        if (ps != g_proj.playState) {
-            transportChanged = true;
+        if (refreshDetails || refreshTrack) {
+            activeTrackChanged = projectSwitched || activeTrk != g_proj.activeTrack || (refreshDetails && multiSelection != g_multiSelection) ||
+                                 selTrkCnt != g_proj.selectedTrackCount ||
+                                 (refreshTrack && (activeGuid != g_proj.activeTrackGuid ||
+                                  activeName != g_proj.activeTrackName || activeColor != g_proj.activeTrackColorNative));
+            if (activeTrackChanged) {
+                if (refreshDetails) g_multiSelection = std::move(multiSelection);
+                ++g_proj.selectionVersion;
+                if (!refreshTrack) {
+                    activeGuid = g_proj.activeTrackGuid;
+                    activeName = g_proj.activeTrackName;
+                    activeFxCnt = g_proj.activeTrackFxCount;
+                }
+            }
         }
-        if (activeTrk != g_proj.activeTrack || activeGuid != g_proj.activeTrackGuid ||
-            selTrkCnt != g_proj.selectedTrackCount || activeName != g_proj.activeTrackName ||
-            activeColor != g_proj.activeTrackColorNative) {
-            activeTrackChanged = true;
-            ++g_proj.selectionVersion;
-        }
-        if (activeTrk == g_proj.activeTrack && activeFxCnt != g_proj.activeTrackFxCount) {
-            activeFxChanged = true;
-        }
-        if (!sendsEqual(activeSends, g_activeTrackSends)) {
-            sendsChanged = true;
-            g_activeTrackSends = std::move(activeSends);
-            ++g_proj.sendsVersion;
+        if (refreshTrack) {
+            activeFxChanged = (changes & FxChain) || (activeTrk == g_proj.activeTrack && activeFxCnt != g_proj.activeTrackFxCount);
+            if (projectSwitched || (changes & (Tracks | FxChain | Reset)) || activeFxChanged ||
+                activeSends.size() != g_activeTrackSends.size() ||
+                !std::equal(activeSends.begin(), activeSends.end(), g_activeTrackSends.begin(),
+                    [](const auto& a, const auto& b) { return a.destTrack == b.destTrack && a.midiFlags == b.midiFlags; })) {
+                ++g_proj.routingVersion;
+            }
+            if (projectSwitched || !sendsEqual(activeSends, g_activeTrackSends)) {
+                sendsChanged = true;
+                g_activeTrackSends = std::move(activeSends);
+                ++g_proj.sendsVersion;
+            }
+            g_proj.activeTrackGuid = activeGuid;
+            g_proj.activeTrackName = activeName;
+            g_proj.activeTrackColorNative = activeColor;
+            g_proj.activeTrackFxCount = activeFxCnt;
+            sendCount = static_cast<int>(g_activeTrackSends.size());
+            g_proj.activeTrackSendCount = sendCount;
+        } else if (!sendValues.empty()) {
+            for (size_t i = 0; i < sendValues.size(); ++i) {
+                if (sendValues[i].Apply(g_activeTrackSends[i])) sendsChanged = true;
+            }
+            if (sendsChanged) {
+                ++g_proj.sendsVersion;
+                activeGuid = g_proj.activeTrackGuid;
+                sendCount = g_proj.activeTrackSendCount;
+            }
         }
         g_proj.project = proj;
         g_proj.stateChangeCount = scc;
@@ -356,18 +624,15 @@ void RefreshProjectSnapshot() {
         g_proj.isPlaying = playing;
         g_proj.isPaused = paused;
         g_proj.isRecording = recording;
-        g_proj.playPosSec = playPos;
+        g_proj.playPosSec = refPos;
         g_proj.editCursorSec = editPos;
-        g_proj.bpm = bpm;
-        g_proj.timeSigNum = tsNum;
-        g_proj.timeSigDen = tsDen;
+        if (refreshTempo) {
+            g_proj.bpm = bpm;
+            g_proj.timeSigNum = tsNum;
+            g_proj.timeSigDen = tsDen;
+        }
         g_proj.trackCount = trkCnt;
         g_proj.activeTrack = activeTrk;
-        g_proj.activeTrackGuid = activeGuid;
-        g_proj.activeTrackName = activeName;
-        g_proj.activeTrackColorNative = activeColor;
-        g_proj.activeTrackFxCount = activeFxCnt;
-        g_proj.activeTrackSendCount = static_cast<int>(g_activeTrackSends.size());
         g_proj.selectedTrackCount = selTrkCnt;
         newVersion = g_proj.version;
         newSelVersion = g_proj.selectionVersion;
@@ -375,31 +640,10 @@ void RefreshProjectSnapshot() {
     }
 
     if (stateChanged) {
-        std::vector<ProjectMarkerItem> markers;
-        if (EnumProjectMarkers3) {
-            int idx = 0;
-            bool isRgn = false;
-            double pos = 0.0, rgnEnd = 0.0;
-            const char* name = nullptr;
-            int num = 0, col = 0;
-            while (EnumProjectMarkers3(proj, idx, &isRgn, &pos, &rgnEnd, &name, &num, &col) > 0) {
-                ++idx;
-                ProjectMarkerItem item;
-                item.isRegion = isRgn;
-                item.startSec = pos;
-                item.endSec = isRgn ? rgnEnd : pos;
-                item.number = num;
-                item.colorNative = col;
-                if (name && *name) item.name = name;
-                markers.push_back(std::move(item));
-            }
-        }
-        {
-            std::lock_guard<std::mutex> lock(g_projMutex);
-            g_projMarkers = std::move(markers);
-            ++g_proj.markersVersion;
-        }
         if (projectSwitched) {
+            g_explicitMultiItemSession.store(false, std::memory_order_release);
+            g_midiChildrenDirty = true;
+            g_controllers.clear();
             ArticulationContext::ClearAll();
         }
         EventBus::Publish("project.state_changed", {
@@ -409,9 +653,17 @@ void RefreshProjectSnapshot() {
             {"project_switched", projectSwitched ? "1" : "0"},
         });
     }
+    if (itemSelectionChanged) {
+        EventBus::Publish("project.item_selection_changed", {{"version", std::to_string(itemSelectionVersion)}});
+    }
+    if (positionChanged) {
+        static const EventPayload positionEvent{"project.position_changed", {}};
+        EventBus::Publish(positionEvent);
+    }
     if (transportChanged) {
         EventBus::Publish("project.transport_changed", {
             {"play_state", std::to_string(ps)},
+            {"previous_play_state", std::to_string(previousPlayState)},
             {"playing", playing ? "1" : "0"},
         });
     }
@@ -433,58 +685,92 @@ void RefreshProjectSnapshot() {
     if (sendsChanged) {
         EventBus::Publish("project.track_sends_changed", {
             {"track_guid", activeGuid},
-            {"send_count", std::to_string(static_cast<int>(ProjectContext::Snapshot().activeTrackSendCount))},
+            {"send_count", std::to_string(sendCount)},
             {"version", std::to_string(newSendsVersion)},
         });
     }
 }
 
-void RefreshMidiEditorSnapshot(bool fullTakeEnum) {
+void RefreshMidiEditorSnapshot(bool scanWindows, bool refreshTakes = false) {
     if (g_inMidiSync.load(std::memory_order_acquire)) return;
     HWND ed = MIDIEditor_GetActive ? MIDIEditor_GetActive() : nullptr;
     if (ed && !IsWindow(ed)) ed = nullptr;
 
-    ChildSearchCtx children;
-    if (ed) {
-        EnumChildWindows(ed, EnumMidiChildrenProc, reinterpret_cast<LPARAM>(&children));
+    const auto previous = MidiEditorContext::Snapshot();
+    uint64_t projectVersion;
+    {
+        std::lock_guard<std::mutex> lock(g_projMutex);
+        projectVersion = g_proj.version;
+    }
+    if (!ed && !previous.editorHwnd) {
+        if (previous.projectVersion != projectVersion) {
+            std::lock_guard<std::mutex> lock(g_midiMutex);
+            g_midi.projectVersion = projectVersion;
+        }
+        return;
+    }
+
+    const auto now = GetTickCount64();
+    MediaItem_Take* activeTake = (ed && MIDIEditor_GetTake) ? MIDIEditor_GetTake(ed) : nullptr;
+    const bool identityChanged = ed != previous.editorHwnd || activeTake != previous.activeTake ||
+                                 projectVersion != previous.projectVersion;
+    // 乐谱宿主需要快速识别模式切换，但不需要每 80 ms 枚举两遍 Take。
+    const bool pollTakes = now - g_lastTakePollMs >= 200;
+    const bool checkLayout = now - g_lastLayoutCheckMs >= (previous.mode == MidiViewMode::Notation ? 80u : 200u);
+    if (!identityChanged && !pollTakes && !checkLayout && !scanWindows && !refreshTakes &&
+        !g_midiLayoutDirty && !g_midiChildrenDirty) return;
+    g_lastLayoutCheckMs = now;
+
+    ChildSearchCtx children{previous.midiViewHwnd, previous.pianoViewHwnd, previous.scoreViewHwnd};
+    const auto detached = [ed](HWND child) { return child && !IsChild(ed, child); };
+    const bool scanChildren = scanWindows || g_midiChildrenDirty || ed != previous.editorHwnd ||
+                              detached(children.midiView) || detached(children.pianoView) || detached(children.scoreView);
+    g_midiChildrenDirty = false;
+    g_midiLayoutDirty = false;
+    if (scanChildren) {
+        children = {};
+        if (ed) EnumChildWindows(ed, EnumMidiChildrenProc, reinterpret_cast<LPARAM>(&children));
     }
 
     const MidiViewMode mode = ed ? QueryMidiViewMode(ed, children.scoreView) : MidiViewMode::None;
-    MediaItem_Take* activeTake = (ed && MIDIEditor_GetTake) ? MIDIEditor_GetTake(ed) : nullptr;
-    MediaItem* activeItem = (activeTake && GetMediaItemTake_Item) ? GetMediaItemTake_Item(activeTake) : nullptr;
-    MediaTrack* activeTrack = (activeTake && GetMediaItemTake_Track) ? GetMediaItemTake_Track(activeTake) : nullptr;
-
-    bool prevChanged = false;
-    {
-        std::lock_guard<std::mutex> lock(g_midiMutex);
-        prevChanged = (ed != g_midi.editorHwnd) ||
-                      (children.midiView != g_midi.midiViewHwnd) ||
-                      (children.scoreView != g_midi.scoreViewHwnd) ||
-                      (mode != g_midi.mode) ||
-                      (activeTake != g_midi.activeTake);
+    const bool trackListOpen = ed && GetToggleCommandStateEx &&
+                               GetToggleCommandStateEx(kMidiSectionId, kMidiCmdToggleTrackList) == 1;
+    const bool trackListChanged = trackListOpen != previous.trackListOpen;
+    const bool doTakeEnum = refreshTakes || pollTakes || scanChildren || identityChanged || mode != previous.mode || trackListChanged;
+    if (!doTakeEnum) return;
+    g_lastTakePollMs = now;
+    // 工程版本推进后，即使 Take 地址相同，也必须重新解析所属 Item 和轨道。
+    MediaItem* activeItem = previous.activeItem;
+    MediaTrack* activeTrack = previous.activeTrack;
+    if (identityChanged || scanWindows || refreshTakes || pollTakes) {
+        activeItem = (activeTake && GetMediaItemTake_Item) ? GetMediaItemTake_Item(activeTake) : nullptr;
+        activeTrack = (activeTake && GetMediaItemTake_Track) ? GetMediaItemTake_Track(activeTake) : nullptr;
     }
-
-    const bool doTakeEnum = fullTakeEnum || prevChanged;
     std::vector<MediaItem_Take*> visTakes;
     std::vector<MediaItem_Take*> editTakes;
-    if (ed && doTakeEnum && MIDIEditor_EnumTakes) {
-        for (int i = 0; i < 256; ++i) {
+    if (ed && MIDIEditor_EnumTakes) {
+        for (int i = 0; ; ++i) {
             MediaItem_Take* tk = MIDIEditor_EnumTakes(ed, i, false);
             if (!tk) break;
             visTakes.push_back(tk);
         }
-        for (int i = 0; i < 256; ++i) {
+        for (int i = 0; ; ++i) {
             MediaItem_Take* tk = MIDIEditor_EnumTakes(ed, i, true);
             if (!tk) break;
             editTakes.push_back(tk);
         }
+    } else if (ed && activeTake) {
+        visTakes.push_back(activeTake);
+        editTakes.push_back(activeTake);
     }
 
     bool editorChanged = false;
     bool modeChanged = false;
     bool activeTakeChanged = false;
     bool visibleTakesChanged = false;
+    bool editableTakesChanged = false;
     int visCount = 0;
+    int editCount = 0;
     MidiViewMode prevMode = MidiViewMode::None;
 
     {
@@ -492,13 +778,14 @@ void RefreshMidiEditorSnapshot(bool fullTakeEnum) {
         prevMode = g_midi.mode;
         if (ed != g_midi.editorHwnd ||
             children.midiView != g_midi.midiViewHwnd ||
+            children.pianoView != g_midi.pianoViewHwnd ||
             children.scoreView != g_midi.scoreViewHwnd) {
             editorChanged = true;
         }
         if (mode != g_midi.mode) {
             modeChanged = true;
         }
-        if (activeTake != g_midi.activeTake) {
+        if (activeTake != g_midi.activeTake || activeItem != g_midi.activeItem || activeTrack != g_midi.activeTrack) {
             activeTakeChanged = true;
         }
 
@@ -507,50 +794,44 @@ void RefreshMidiEditorSnapshot(bool fullTakeEnum) {
         g_midi.pianoViewHwnd = children.pianoView;
         g_midi.scoreViewHwnd = children.scoreView;
         g_midi.mode = mode;
+        g_midi.trackListOpen = trackListOpen;
         g_midi.activeTake = activeTake;
         g_midi.activeItem = activeItem;
         g_midi.activeTrack = activeTrack;
         g_midi.activeItemOnlyFocus = g_activeItemOnlyFocus.load(std::memory_order_acquire);
         g_midi.ghostNotesEnabled = g_ghostNotesEnabled.load(std::memory_order_acquire);
         g_midi.ghostScope = static_cast<GhostNoteScope>(std::clamp(g_ghostScope.load(std::memory_order_acquire), 0, 2));
-        if (ed && doTakeEnum) {
-            auto prevSorted = g_visibleTakes;
-            auto nextSorted = visTakes;
-            std::sort(prevSorted.begin(), prevSorted.end());
-            prevSorted.erase(std::unique(prevSorted.begin(), prevSorted.end()), prevSorted.end());
-            std::sort(nextSorted.begin(), nextSorted.end());
-            nextSorted.erase(std::unique(nextSorted.begin(), nextSorted.end()), nextSorted.end());
-            if (prevSorted != nextSorted) {
-                visibleTakesChanged = true;
-                ++g_midi.visibleTakesVersion;
+        g_midi.projectVersion = projectVersion;
+        // 绝大多数刷新顺序完全相同。仅在顺序变化时比较集合，切换活动 Take 不应触发重新排谱。
+        if (visTakes != g_visibleTakes) {
+            visibleTakesChanged = visTakes.size() != g_visibleTakes.size();
+            if (!visibleTakesChanged) {
+                auto sorted = visTakes;
+                std::sort(sorted.begin(), sorted.end());
+                std::sort(g_visibleTakes.begin(), g_visibleTakes.end());
+                visibleTakesChanged = sorted != g_visibleTakes;
             }
+            if (visibleTakesChanged) ++g_midi.visibleTakesVersion;
             g_visibleTakes = std::move(visTakes);
-            g_editableTakes = std::move(editTakes);
-            g_midi.visibleTakeCount = static_cast<int>(g_visibleTakes.size());
-            g_midi.editableTakeCount = static_cast<int>(g_editableTakes.size());
-        } else if (!ed) {
-            if (!g_visibleTakes.empty()) {
-                visibleTakesChanged = true;
-                ++g_midi.visibleTakesVersion;
-            }
-            g_visibleTakes.clear();
-            g_editableTakes.clear();
-            g_midi.visibleTakeCount = 0;
-            g_midi.editableTakeCount = 0;
         }
-
+        if (editTakes != g_editableTakes) {
+            editableTakesChanged = true;
+            ++g_midi.editableTakesVersion;
+            g_editableTakes = std::move(editTakes);
+        }
+        g_midi.visibleTakeCount = static_cast<int>(g_visibleTakes.size());
+        g_midi.editableTakeCount = static_cast<int>(g_editableTakes.size());
         visCount = g_midi.visibleTakeCount;
-        if (editorChanged || modeChanged || activeTakeChanged || visibleTakesChanged) {
+        editCount = g_midi.editableTakeCount;
+        if (editorChanged || modeChanged || activeTakeChanged || visibleTakesChanged || editableTakesChanged || trackListChanged) {
             ++g_midi.version;
         }
     }
 
-    int visTrackCount = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_midiMutex);
-        visTrackCount = CountDistinctTracks(g_visibleTakes);
-    }
-
+    WatchSelectionInput(g_selectionEditor, ed);
+    WatchSelectionInput(g_selectionView, children.midiView);
+    if (editorChanged || modeChanged || activeTakeChanged || editableTakesChanged ||
+        (ed && previous.projectVersion != projectVersion)) g_selectionPending = true;
     if (!ed) {
         g_explicitMultiItemSession.store(false, std::memory_order_release);
     }
@@ -569,20 +850,26 @@ void RefreshMidiEditorSnapshot(bool fullTakeEnum) {
             SetMidiToggle(ed, kMidiCmdNoCCSecondary, true);
         }
     }
-    if (ed && mode == MidiViewMode::PianoRoll && (editorChanged || visibleTakesChanged || activeTakeChanged)) {
-        SyncMultiTrackVisualClarity(ed, visTrackCount);
+    if (ed && mode == MidiViewMode::PianoRoll && (editorChanged || modeChanged || visibleTakesChanged || activeTakeChanged)) {
+        SyncMultiTrackVisualClarity(ed, HasMultipleTracks(MidiEditorContext::VisibleTakes()));
     }
 
+    if (editorChanged || modeChanged || trackListChanged) {
+        EventBus::Publish("midi_editor.layout_changed", {{"track_list_open", trackListOpen ? "1" : "0"}});
+    }
     if (modeChanged) {
         EventBus::Publish("midi_editor.mode_changed", {
             {"mode", std::to_string(static_cast<int>(mode))},
             {"prev_mode", std::to_string(static_cast<int>(prevMode))},
         });
     }
-    if (visibleTakesChanged) {
+    if (visibleTakesChanged || editableTakesChanged) {
         EventBus::Publish("midi_editor.takes_changed", {
             {"has_editor", ed ? "1" : "0"},
             {"visible_count", std::to_string(visCount)},
+            {"editable_count", std::to_string(editCount)},
+            {"visible_changed", visibleTakesChanged ? "1" : "0"},
+            {"editable_changed", editableTakesChanged ? "1" : "0"},
         });
     }
     if (editorChanged || activeTakeChanged) {
@@ -596,18 +883,58 @@ void RefreshMidiEditorSnapshot(bool fullTakeEnum) {
 void OnContextTick() {
     if (!g_servicesActive.load(std::memory_order_acquire)) return;
     const ULONGLONG now = GetTickCount64();
-    MidiViewMode curMode = MidiViewMode::None;
-    {
-        std::lock_guard<std::mutex> lock(g_midiMutex);
-        curMode = g_midi.mode;
+    const auto previousDetailsMs = g_lastProjectDetailsMs;
+    const unsigned changes = g_changes.exchange(0, std::memory_order_relaxed);
+    if (changes & (MidiAction | Reset)) {
+        g_midiLayoutDirty = true;
+        g_selectionPending = true;
+        if (changes & Reset) {
+            g_controllers.clear();
+        } else {
+            std::lock_guard<std::mutex> lock(g_midiMutex);
+            // 编辑动作后先让相关 Take 重新核对哈希，保留未修改的控制器快照。
+            if (auto it = g_controllers.find(g_midi.activeTake); it != g_controllers.end()) it->second.version = 0;
+            for (auto* take : g_editableTakes) {
+                if (auto it = g_controllers.find(take); it != g_controllers.end()) it->second.version = 0;
+            }
+        }
     }
-    const ULONGLONG pollIntervalMs = (curMode == MidiViewMode::Notation) ? 80 : 200;
-    const bool slowPoll = (now - g_lastSlowPollMs >= pollIntervalMs);
-    if (slowPoll) {
-        g_lastSlowPollMs = now;
+    if (changes & Reset) g_midiChildrenDirty = g_arrangeDirty = true;
+    RefreshProjectSnapshot(false, changes);
+    RefreshMidiEditorSnapshot(false, (changes & MidiAction) != 0);
+    if ((changes & (Tracks | Titles | Reset)) && g_selectionEditor) g_selectionPending = true;
+    if (changes & (MidiAction | Reset)) EventBus::Publish("midi_editor.action_completed");
+    if (changes & (MixerScroll | Reset)) EventBus::Publish("project.mixer_scroll_changed");
+    if (changes & (FxDisplay | FxProfile | FxChain | Tracks | Titles | Reset)) {
+        EventBus::Publish("project.fx_display_changed", {
+            {"profiles_changed", (changes & (FxProfile | FxChain | Reset)) ? "1" : "0"},
+        });
     }
-    RefreshProjectSnapshot();
-    RefreshMidiEditorSnapshot(slowPoll);
+    if (changes & Sends) EventBus::Publish("project.send_values_changed");
+    if (changes & (Mix | Gain | Reset)) {
+        static const EventPayload mixEvent{"project.mix_changed", {}};
+        EventBus::Publish(mixEvent);
+    }
+    if (g_selectionPending && !MidiEditorContext::IsInInternalSync() &&
+        !((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000)) {
+        g_selectionPending = false;
+        EventBus::Publish("midi_editor.selection_invalidated");
+    }
+    if (!g_controllers.empty() && now - g_lastControllerPruneMs >= 5000) {
+        g_lastControllerPruneMs = now;
+        std::erase_if(g_controllers, [now](const auto& entry) {
+            return now >= entry.second.checkedAt && now - entry.second.checkedAt > 5000;
+        });
+    }
+    const bool lostView = previousDetailsMs != g_lastProjectDetailsMs && g_lastArrangeView && !IsWindow(g_lastArrangeView);
+    if (g_arrangeDirty || lostView) {
+        g_arrangeDirty = false;
+        HWND view = ProjectContext::ArrangeTrackViewHwnd();
+        if (view != g_lastArrangeView) {
+            g_lastArrangeView = view;
+            EventBus::Publish("project.arrange_view_changed");
+        }
+    }
 }
 
 LRESULT CALLBACK SharedDarkLvHeaderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR /*uid*/, DWORD_PTR /*ref*/) {
@@ -671,9 +998,23 @@ ProjectSnapshot ProjectContext::Snapshot() {
     return g_proj;
 }
 
-std::vector<ProjectMarkerItem> ProjectContext::Markers() {
+bool ProjectContext::IsCurrent(const ProjectSnapshot& snapshot) noexcept {
+    if (EnumProjects && EnumProjects(-1, nullptr, 0) != snapshot.project) return false;
+    return !GetProjectStateChangeCount || GetProjectStateChangeCount(snapshot.project) == snapshot.stateChangeCount;
+}
+
+std::shared_ptr<const std::vector<ProjectMarkerItem>> ProjectContext::SharedMarkers() {
     std::lock_guard<std::mutex> lock(g_projMutex);
     return g_projMarkers;
+}
+
+std::vector<ProjectMarkerItem> ProjectContext::Markers() {
+    return *SharedMarkers();
+}
+
+std::vector<MediaItem*> ProjectContext::SelectedItems() {
+    std::lock_guard<std::mutex> lock(g_projMutex);
+    return g_selectedItems;
 }
 
 void ProjectContext::RefreshNow() {
@@ -736,18 +1077,11 @@ std::vector<MediaTrack*> ProjectContext::SelectedTracks(ReaProject* proj) {
 }
 
 MediaTrack* ProjectContext::ResolveActiveTrack(bool preferMidiEditor) noexcept {
-    if (preferMidiEditor) {
-        const MidiEditorSnapshot mSnap = MidiEditorContext::Snapshot();
-        if (mSnap.editorHwnd && mSnap.activeTrack) return mSnap.activeTrack;
-    }
     const ProjectSnapshot pSnap = Snapshot();
-    if (pSnap.selectedTrackCount > 0 && pSnap.activeTrack) {
-        return pSnap.activeTrack;
-    }
-    if (!preferMidiEditor) {
-        const MidiEditorSnapshot mSnap = MidiEditorContext::Snapshot();
-        if (mSnap.editorHwnd && mSnap.activeTrack) return mSnap.activeTrack;
-    }
+    const auto midi = MidiEditorContext::Snapshot();
+    // 工程事件可能先于本帧的编辑器采集到达，不能沿用上一工程的指针。
+    if (midi.editorHwnd && midi.activeTrack && midi.projectVersion == pSnap.version &&
+        (preferMidiEditor || !pSnap.selectedTrackCount)) return midi.activeTrack;
     if (pSnap.activeTrack) return pSnap.activeTrack;
     return GetLastTouchedTrack ? GetLastTouchedTrack() : nullptr;
 }
@@ -766,9 +1100,7 @@ std::vector<TrackSendInfo> ProjectContext::QueryTrackSends(MediaTrack* track) {
     for (int i = 0; i < count; ++i) {
         TrackSendInfo info;
         info.sendIndex = i;
-        if (GetSetTrackSendInfo) {
-            info.destTrack = static_cast<MediaTrack*>(GetSetTrackSendInfo(track, 0, i, "P_DESTTRACK", nullptr));
-        }
+        ReadSendValues(track, i).Apply(info, true);
         if (info.destTrack) {
             info.destTrackGuid = TrackGuid(info.destTrack);
             if (GetTrackName) {
@@ -789,10 +1121,6 @@ std::vector<TrackSendInfo> ProjectContext::QueryTrackSends(MediaTrack* track) {
         if (info.destTrackName.empty()) {
             info.destTrackName = "Send " + std::to_string(i + 1);
         }
-        info.volume = std::clamp(GetTrackSendInfo_Value(track, 0, i, "D_VOL"), 0.0, 4.0);
-        info.pan = std::clamp(GetTrackSendInfo_Value(track, 0, i, "D_PAN"), -1.0, 1.0);
-        info.muted = GetTrackSendInfo_Value(track, 0, i, "B_MUTE") > 0.5;
-        info.sendMode = static_cast<int>(std::lround(GetTrackSendInfo_Value(track, 0, i, "I_SENDMODE")));
         out.push_back(std::move(info));
     }
     return out;
@@ -800,9 +1128,30 @@ std::vector<TrackSendInfo> ProjectContext::QueryTrackSends(MediaTrack* track) {
 
 bool ProjectContext::SetTrackSendVolume(MediaTrack* track, int sendIndex, double linearVol) {
     if (!track || sendIndex < 0 || !SetTrackSendInfo_Value) return false;
-    const bool ok = SetTrackSendInfo_Value(track, 0, sendIndex, "D_VOL", std::clamp(linearVol, 0.0, 4.0));
-    if (ok) RefreshNow();
-    return ok;
+    const double value = std::clamp(linearVol, 0.0, 4.0);
+    if (!SetTrackSendInfo_Value(track, 0, sendIndex, "D_VOL", value)) return false;
+
+    // 拖动期间只回读当前发送。工程版本和其他轨道信息由下一帧统一采集。
+    const double actual = GetTrackSendInfo_Value ? GetTrackSendInfo_Value(track, 0, sendIndex, "D_VOL") : value;
+    uint64_t version = 0;
+    int count = 0;
+    std::string guid;
+    {
+        std::lock_guard<std::mutex> lock(g_projMutex);
+        if (track != g_proj.activeTrack || static_cast<size_t>(sendIndex) >= g_activeTrackSends.size()) return true;
+        auto& send = g_activeTrackSends[sendIndex];
+        if (send.volume == actual) return true;
+        send.volume = actual;
+        version = ++g_proj.sendsVersion;
+        count = g_proj.activeTrackSendCount;
+        guid = g_proj.activeTrackGuid;
+    }
+    EventBus::Publish("project.track_sends_changed", {
+        {"track_guid", guid},
+        {"send_count", std::to_string(count)},
+        {"version", std::to_string(version)},
+    });
+    return true;
 }
 
 bool ProjectContext::SetTrackSendMute(MediaTrack* track, int sendIndex, bool muted) {
@@ -1031,21 +1380,28 @@ HarmonySnapshot HarmonyContext::Snapshot() {
     return g_harm;
 }
 
-std::vector<TimedChord> HarmonyContext::ChordTimeline() {
+std::shared_ptr<const std::vector<TimedChord>> HarmonyContext::SharedChordTimeline() {
     std::lock_guard<std::mutex> lock(g_harmMutex);
     return g_chordTimeline;
 }
 
+std::vector<TimedChord> HarmonyContext::ChordTimeline() {
+    return *SharedChordTimeline();
+}
+
 bool HarmonyContext::ChordAtTime(double sec, TimedChord& out) {
     std::lock_guard<std::mutex> lock(g_harmMutex);
-    if (g_chordTimeline.empty()) return false;
-    auto it = std::upper_bound(g_chordTimeline.begin(), g_chordTimeline.end(), sec,
+    const auto& timeline = *g_chordTimeline;
+    auto it = std::upper_bound(timeline.begin(), timeline.end(), sec,
                                [](double t, const TimedChord& c) { return t < c.startSec; });
-    if (it == g_chordTimeline.begin()) return false;
-    --it;
-    if (sec >= it->startSec - 1e-4 && sec <= it->endSec + 1e-4) {
-        out = *it;
-        return true;
+    // 短和弦覆盖长和弦后，短和弦结束时恢复仍在区间内的前一项。
+    while (it != timeline.begin()) {
+        --it;
+        if (g_chordMaxEnd[static_cast<size_t>(it - timeline.begin())] <= sec) break;
+        if (sec >= it->startSec && sec < it->endSec) {
+            out = *it;
+            return true;
+        }
     }
     return false;
 }
@@ -1077,6 +1433,7 @@ void HarmonyContext::SetKeyScale(int rootPc,
             g_harm.keyRoot = normRoot;
             g_harm.scaleId = scaleId;
             g_harm.scaleMask = scaleMask;
+            ++g_harm.scaleVersion;
             ++g_harm.version;
             changed = true;
         }
@@ -1109,7 +1466,7 @@ void HarmonyContext::SetFollowChordTrack(bool follow, const std::string& source)
     }
 }
 
-void HarmonyContext::SetActiveChord(bool active,
+bool HarmonyContext::SetActiveChord(bool active,
                                     const std::string& label,
                                     int rootPc,
                                     uint16_t chordMask,
@@ -1149,16 +1506,25 @@ void HarmonyContext::SetActiveChord(bool active,
             {"source", source},
         });
     }
+    return changed;
 }
 
 void HarmonyContext::SetChordTimeline(std::vector<TimedChord> timeline, const std::string& source) {
-    std::sort(timeline.begin(), timeline.end(),
-              [](const TimedChord& a, const TimedChord& b) { return a.startSec < b.startSec; });
+    const auto byStart = [](const TimedChord& a, const TimedChord& b) { return a.startSec < b.startSec; };
+    if (!std::is_sorted(timeline.begin(), timeline.end(), byStart)) {
+        std::stable_sort(timeline.begin(), timeline.end(), byStart);
+    }
     size_t count = timeline.size();
     uint64_t ver = 0;
     {
         std::lock_guard<std::mutex> lock(g_harmMutex);
-        g_chordTimeline = std::move(timeline);
+        if (*g_chordTimeline == timeline) return;
+        g_chordMaxEnd.clear();
+        g_chordMaxEnd.reserve(count);
+        for (const auto& chord : timeline) {
+            g_chordMaxEnd.push_back(g_chordMaxEnd.empty() ? chord.endSec : (std::max)(chord.endSec, g_chordMaxEnd.back()));
+        }
+        g_chordTimeline = std::make_shared<const std::vector<TimedChord>>(std::move(timeline));
         ++g_harm.timelineVersion;
         ++g_harm.version;
         ver = g_harm.timelineVersion;
@@ -1212,6 +1578,7 @@ void MidiEditorContext::SetActiveItemOnlyFocus(bool enabled, bool applyNow) {
     HWND ed = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_midiMutex);
+        if (g_midi.activeItemOnlyFocus != enabled) ++g_midi.version;
         g_midi.activeItemOnlyFocus = enabled;
         ed = g_midi.editorHwnd;
     }
@@ -1438,13 +1805,61 @@ bool MidiEditorContext::ApplyGhostNotes(HWND editorHwnd) {
     return ok;
 }
 
+std::shared_ptr<const MidiControllerSnapshot> MidiEditorContext::Controllers(MediaItem_Take* take) {
+    static const auto empty = std::make_shared<const MidiControllerSnapshot>();
+    if (!take || !MIDI_CountEvts || !MIDI_GetCC) return empty;
+    uint64_t version;
+    {
+        std::lock_guard<std::mutex> lock(g_projMutex);
+        version = g_proj.version;
+    }
+    const auto now = GetTickCount64();
+    auto& cached = g_controllers[take];
+    if (cached.data && version == cached.version && now - cached.checkedAt < 200) return cached.data;
+
+    // 工程的非 MIDI 编辑也会推进版本。内容相同时继续复用 PPQ 数据。
+    char hash[128]{};
+    const bool hashed = MIDI_GetHash && MIDI_GetHash(take, false, hash, sizeof(hash)) && hash[0];
+    if (hashed && cached.data && cached.hash == hash) {
+        cached.version = version;
+        cached.checkedAt = now;
+        return cached.data;
+    }
+    auto data = std::make_shared<MidiControllerSnapshot>();
+    int notes = 0, count = 0, texts = 0;
+    if (!MIDI_CountEvts(take, &notes, &count, &texts)) {
+        g_controllers.erase(take);
+        return empty;
+    }
+    for (int i = 0; i < count; ++i) {
+        bool selected = false, muted = false;
+        MidiBankProgramEvent ev{};
+        if (!MIDI_GetCC(take, i, &selected, &muted, &ev.ppq, &ev.status, &ev.channel, &ev.data1, &ev.data2) || muted) continue;
+        if (ev.status == 0xB0 && ev.data1 >= 0 && ev.data1 < 128) {
+            data->controllers.set(static_cast<size_t>(ev.data1));
+            if (ev.data1 != 0 && ev.data1 != 32) continue;
+        } else if (ev.status != 0xC0) {
+            continue;
+        }
+        ev.index = i;
+        data->bankPrograms.push_back(ev);
+    }
+    cached = {version, now, hashed ? hash : "", data};
+    return data;
+}
+
+void MidiEditorContext::InvalidateControllers(MediaItem_Take* take) {
+    g_controllers.erase(take);
+}
+
 MidiNoteSelectionSummary MidiEditorContext::QueryNoteSelection(MediaItem_Take* take) {
     MidiNoteSelectionSummary sum{};
     if (!take) {
         const MidiEditorSnapshot ms = Snapshot();
         take = ms.activeTake;
     }
-    if (!take || !TakeIsMIDI || !TakeIsMIDI(take) || !MIDI_CountEvts || !MIDI_GetNote) {
+    if (!take || (ValidatePtr2 && !ValidatePtr2(nullptr, take, "MediaItem_Take*")) ||
+        !TakeIsMIDI || !TakeIsMIDI(take) || !MIDI_CountEvts || !MIDI_GetNote) {
         return sum;
     }
 
@@ -1468,7 +1883,11 @@ MidiNoteSelectionSummary MidiEditorContext::QueryNoteSelection(MediaItem_Take* t
     std::vector<int> selPitches;
     selPitches.reserve(32);
 
-    for (int i = 0; i < noteCnt; ++i) {
+    // 未选中的音符无需逐条读取；旧宿主仍可按索引遍历。
+    const auto nextNote = [take](int last) {
+        return MIDI_EnumSelNotes ? MIDI_EnumSelNotes(take, last) : last + 1;
+    };
+    for (int i = nextNote(-1); i >= 0 && i < noteCnt; i = nextNote(i)) {
         bool sel = false, muted = false;
         double startPpq = 0.0, endPpq = 0.0;
         int chan = 0, pitch = 60, vel = 96;
@@ -1741,6 +2160,10 @@ void MidiEditorContext::NotifyManualColorModeChange() noexcept {
     g_autoSwitchedToTrackColor.store(false, std::memory_order_release);
 }
 
+void MidiEditorContext::RefreshTakes() {
+    RefreshMidiEditorSnapshot(false, true);
+}
+
 void MidiEditorContext::RefreshNow() {
     RefreshMidiEditorSnapshot(true);
 }
@@ -1877,6 +2300,16 @@ MidiDeviceSnapshot MidiDeviceContext::Snapshot() {
     return g_midiDev;
 }
 
+void MidiDeviceContext::SetLastInput(const std::string& summary) {
+    {
+        std::lock_guard<std::mutex> lock(g_midiDevMutex);
+        if (g_midiDev.lastEventSummary == summary) return;
+        g_midiDev.lastEventSummary = summary;
+        ++g_midiDev.version;
+    }
+    EventBus::Publish("midi.input_changed", {{"summary", summary}});
+}
+
 void MidiDeviceContext::Update(int onlineIn,
                                int enabledIn,
                                int onlineOut,
@@ -2001,8 +2434,23 @@ void ContextServices::Initialize() {
     g_activeItemOnlyFocus.store(StateStore::GetBool("midi_active_item_only_focus", false), std::memory_order_release);
     g_ghostNotesEnabled.store(StateStore::GetBool("midi_ghost_notes_enabled", false), std::memory_order_release);
     g_ghostScope.store(StateStore::GetInt("midi_ghost_notes_scope", 0, 2, 0), std::memory_order_release);
+    if (plugin_register) {
+        g_surfaceRegistered = plugin_register("csurf_inst", &g_surface) > 0;
+        g_postCommandRegistered = plugin_register("hookpostcommand2", reinterpret_cast<void*>(&OnContextAction)) > 0;
+    }
+    Diagnostics::LogFormat("[Context] csurf_inst=%d hookpostcommand2=%d", int(g_surfaceRegistered), int(g_postCommandRegistered));
     RefreshProjectSnapshot();
     RefreshMidiEditorSnapshot(true);
+    g_lastArrangeView = ProjectContext::ArrangeTrackViewHwnd();
+    g_windowToken = Win32DialogObserver::SubscribeVisibility([](HWND hwnd, const wchar_t* cls, WindowEventKind kind) {
+        if (kind != WindowEventKind::Hidden && GetParent(hwnd) == ReaperBridge::MainHwnd() &&
+            (GetDlgCtrlID(hwnd) == 1000 || _wcsicmp(cls, L"REAPERTrackListWindow") == 0)) {
+            g_arrangeDirty = true;
+        }
+        if (!g_selectionEditor || !IsChild(g_selectionEditor, hwnd)) return;
+        if (kind == WindowEventKind::Created) g_midiChildrenDirty = true;
+        else g_midiLayoutDirty = true;
+    });
     g_timerToken = ReaperBridge::AddTimerCallback(OnContextTick);
 }
 
@@ -2012,16 +2460,38 @@ void ContextServices::Shutdown() {
         ReaperBridge::RemoveTimerCallback(g_timerToken);
         g_timerToken = 0;
     }
+    if (plugin_register && g_postCommandRegistered)
+        plugin_register("-hookpostcommand2", reinterpret_cast<void*>(&OnContextAction));
+    if (plugin_register && g_surfaceRegistered) plugin_register("-csurf_inst", &g_surface);
+    g_postCommandRegistered = g_surfaceRegistered = false;
+    g_changes.store(0, std::memory_order_relaxed);
+    g_lastItemsMs = g_lastMarkersMs = 0;
+    g_markersPending = false;
+    Win32DialogObserver::Unsubscribe(g_windowToken);
+    g_windowToken = 0;
+    g_midiChildrenDirty = g_midiLayoutDirty = g_arrangeDirty = false;
+    g_lastTakePollMs = g_lastLayoutCheckMs = g_lastControllerPruneMs = 0;
+    g_lastProjectDetailsMs = 0;
+    WatchSelectionInput(g_selectionEditor, nullptr);
+    WatchSelectionInput(g_selectionView, nullptr);
+    g_selectionPending = false;
     g_cachedTrackView = nullptr;
+    g_lastArrangeView = nullptr;
+    g_controllers.clear();
     CommandRegistry::Clear();
     {
         std::lock_guard<std::mutex> lock(g_projMutex);
-        g_projMarkers.clear();
+        g_proj = {};
+        g_selectedItems.clear();
+        g_multiSelection.clear();
+        g_projMarkers = std::make_shared<const std::vector<ProjectMarkerItem>>();
         g_activeTrackSends.clear();
     }
     {
         std::lock_guard<std::mutex> lock(g_harmMutex);
-        g_chordTimeline.clear();
+        g_harm = {};
+        g_chordTimeline = std::make_shared<const std::vector<TimedChord>>();
+        g_chordMaxEnd.clear();
     }
     {
         std::lock_guard<std::mutex> lock(g_artMutex);

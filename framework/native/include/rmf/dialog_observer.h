@@ -10,6 +10,8 @@ enum class WindowEventKind : uint8_t {
     Shown = 0,     // 窗口刚显示或新检测到可见
     Activated = 1, // 窗口被激活到前台
     Destroyed = 2, // 窗口销毁
+    Created = 3,
+    Hidden = 4,
 };
 
 struct WindowEvent {
@@ -28,6 +30,10 @@ public:
     static void Stop();
 
     static Token Subscribe(Callback cb);
+    // 主线程窗口创建、显示和隐藏通知，含普通子控件及其停靠容器。
+    // 类名仅在回调期间有效。窗口可能尚未完成初始化，挂载工作应延后执行。
+    using VisibilityCallback = std::function<void(HWND, const wchar_t*, WindowEventKind)>;
+    static Token SubscribeVisibility(VisibilityCallback cb);
     static void Unsubscribe(Token token);
 
     // 主动扫描当前进程所有已打开的顶层/停靠窗口（用于初始化或漏事件兜底）

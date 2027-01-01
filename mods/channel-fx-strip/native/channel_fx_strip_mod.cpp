@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -187,6 +188,13 @@ void DrawTextUtf8(Gdiplus::Graphics& g,
     g.DrawString(wtext.c_str(), -1, &font, rect, &fmt, &br);
 }
 
+struct GainMeter {
+    int fx;
+    Gdiplus::RectF bounds;
+    RECT interior;
+    Gdiplus::Color background, grid, fill;
+};
+
 struct StripState {
     HWND hwnd = nullptr;
     // F3 调音台内嵌贴轨滑出抽屉状态（零多余 Docker 标签，底部保留原生轨号切换条，随 F3 同步收起）
@@ -234,7 +242,8 @@ struct StripState {
     ULONGLONG lastMcpClickMs = 0;
     POINT lastMcpClickPt{0, 0};
     HWND lastMcpClickHwnd = nullptr;
-    ULONGLONG lastMixerScanMs = 0;
+    uint64_t attachTask = 0;
+    HWND pendingDisplay = nullptr;
 
     ViewTab tab = ViewTab::MiniChain;
 
@@ -256,6 +265,9 @@ struct StripState {
 
     // 动态插件实时 GR 平滑
     std::unordered_map<int, double> smoothedGrDb;
+    std::vector<GainMeter> visibleMeters;
+    uint64_t meterTimer = 0;
+    uint64_t syncTask = 0;
 
     // 交互命中的热点表（每次 Paint 重建）
     std::vector<HitZone> hits;
@@ -269,9 +281,10 @@ struct StripState {
     bool dragMoved = false;
     bool dragShiftAtDown = false;
     double activeSendDragDb = 0.0;
+    std::optional<ScopedUndoBlock> sendDragUndo;
 
     // 脏标记/节流
-    int lastProjectState = -1;
+    uint64_t lastProjectVersion = 0;
     uint64_t lastSendsVersion = 0;
     MediaTrack* lastTrackPtr = nullptr;
     int lastFxCount = -1;
@@ -434,7 +447,46 @@ BOOL WINAPI HookedGetCursorPos(LPPOINT lpPoint) {
 }
 
 // 前向声明
+void SyncMixerDrawer();
+void QueueDrawerSync() {
+    if (g_st.syncTask || !g_st.drawerOpen || !g_modEnabled.load()) return;
+    g_st.syncTask = ReaperBridge::ScheduleUiTask(1, [] {
+        g_st.syncTask = 0;
+        if (g_st.drawerOpen) SyncMixerDrawer();
+    });
+}
+
+void StopMeters() {
+    ReaperBridge::RemoveTimerCallback(g_st.meterTimer);
+    g_st.meterTimer = 0;
+    g_st.visibleMeters.clear();
+}
+
+// 表头需要响应停播时的实时输入。只采集上次绘制中实际可见的增益衰减表。
+void SampleVisibleMeters() {
+    if (!g_modEnabled.load() || !g_st.drawerOpen || g_st.tab != ViewTab::MiniChain ||
+        !g_st.hwnd || !IsWindowVisible(g_st.hwnd) || !g_st.track || g_st.visibleMeters.empty()) {
+        StopMeters();
+        return;
+    }
+    if (g_st.track != g_st.lastTrackPtr || g_st.lastProjectVersion != ProjectContext::Snapshot().version) return;
+    for (const auto& meter : g_st.visibleMeters) {
+        if (meter.fx >= g_st.lastFxCount) continue;
+        const double gr = QueryFxGainReductionDb(g_st.track, meter.fx);
+        double& prev = g_st.smoothedGrDb[meter.fx];
+        // 衰减到当前读数即停止，避免恒定输入在实际读数和释放曲线之间来回跳动。
+        double next = (std::min)(gr, prev * 0.82);
+        if (std::fabs(next) < 0.05) next = 0.0;
+        const auto height = [&](double db) {
+            return std::lround(std::clamp(-db / 24.0, 0.0, 1.0) * meter.bounds.Height);
+        };
+        if (height(next) != height(prev)) InvalidateRect(g_st.hwnd, &meter.interior, FALSE);
+        prev = next;
+    }
+}
+
 void LayoutMixerDrawer();
+void QueueMixerAttach(HWND display = nullptr);
 void OpenDrawer(MediaTrack* targetTrack = nullptr, int forceTab = -1);
 void CloseDrawer(bool restoreMixer = true);
 void DetachMixerSubclasses(bool restoreMixer = true);
@@ -856,6 +908,26 @@ void DrawEqGraph(Gdiplus::Graphics& g,
     }
 }
 
+void DrawGainMeter(Gdiplus::Graphics& g, const GainMeter& meter) {
+    const auto& r = meter.bounds;
+    Gdiplus::SolidBrush bg(meter.background);
+    g.FillRectangle(&bg, r);
+    Gdiplus::Pen border(meter.grid, 1.0f);
+    g.DrawRectangle(&border, r);
+    for (int i = 1; i < 4; ++i) {
+        const float y = r.Y + r.Height * (i * 0.25f);
+        g.DrawLine(&border, r.X, y, r.X + r.Width, y);
+    }
+    const auto it = g_st.smoothedGrDb.find(meter.fx);
+    if (it == g_st.smoothedGrDb.end()) return;
+    const double level = std::clamp(-it->second / 24.0, 0.0, 1.0);
+    if (level > 0.005) {
+        Gdiplus::SolidBrush fill(meter.fill);
+        const float height = static_cast<float>(level) * r.Height;
+        g.FillRectangle(&fill, r.X + 1.0f, r.Y + 1.0f, r.Width - 2.0f, (std::max)(1.0f, height - 1.0f));
+    }
+}
+
 void DrawDynamicsGraph(Gdiplus::Graphics& g,
                        const Gdiplus::RectF& plot,
                        MediaTrack* track,
@@ -1002,22 +1074,18 @@ void DrawDynamicsGraph(Gdiplus::Graphics& g,
     const float gx = plot.X + plot.Width - grBarW - static_cast<float>(4.0 * dpi);
     const float gy = plot.Y + static_cast<float>(5.0 * dpi);
     const float gh = (std::max)(20.0f, plot.Height - static_cast<float>(10.0 * dpi));
-    Gdiplus::SolidBrush grBg(PalCol(rmf::theme::AdjustLuma(wellCol, pal.isDark ? -4 : -8)));
-    g.FillRectangle(&grBg, gx, gy, grBarW, gh);
-    Gdiplus::Pen grBorder(PalCol(fineGridCol), 1.0f);
-    g.DrawRectangle(&grBorder, gx, gy, grBarW, gh);
-    for (int ti = 1; ti < 4; ++ti) {
-        const float ty = gy + gh * (ti * 0.25f);
-        g.DrawLine(&grBorder, gx, ty, gx + grBarW, ty);
-    }
-
-    const double grDb = g_st.smoothedGrDb.count(fxIdx) ? g_st.smoothedGrDb[fxIdx] : 0.0;
-    const double grNorm = std::clamp(-grDb / 24.0, 0.0, 1.0);
-    if (grNorm > 0.005) {
-        const float fillH = static_cast<float>(grNorm) * gh;
-        Gdiplus::SolidBrush grFill(prof.category == FxCategory::Limiter ? PalCol(pal.vuHigh) : PalCol(lineCol));
-        g.FillRectangle(&grFill, gx + 1.0f, gy + 1.0f, grBarW - 2.0f, (std::max)(1.0f, fillH - 1.0f));
-    }
+    Gdiplus::RectF clip;
+    g.GetVisibleClipBounds(&clip);
+    RECT interior{
+        static_cast<LONG>(std::ceil((std::max)(gx, clip.X))),
+        static_cast<LONG>(std::ceil((std::max)(gy, clip.Y))),
+        static_cast<LONG>(std::floor((std::min)(gx + grBarW, clip.X + clip.Width))),
+        static_cast<LONG>(std::floor((std::min)(gy + gh, clip.Y + clip.Height)))};
+    const GainMeter meter{fxIdx, {gx, gy, grBarW, gh}, interior,
+                          PalCol(rmf::theme::AdjustLuma(wellCol, pal.isDark ? -4 : -8)),
+                          PalCol(fineGridCol), prof.category == FxCategory::Limiter ? PalCol(pal.vuHigh) : PalCol(lineCol)};
+    DrawGainMeter(g, meter);
+    if (prof.hasGainReduction && !IsRectEmpty(&interior)) g_st.visibleMeters.push_back(meter);
 }
 
 void DrawSpaceEnvelopeGraph(Gdiplus::Graphics& g,
@@ -1133,7 +1201,9 @@ void DrawLeftSendsStrip(Gdiplus::Graphics& g,
     y += hdrH + static_cast<float>(4.0 * dpi);
     if (!track) return;
 
-    const std::vector<TrackSendInfo> sends = ProjectContext::QueryTrackSends(track);
+    const auto sends = track == ProjectContext::Snapshot().activeTrack
+                           ? ProjectContext::ActiveTrackSends()
+                           : ProjectContext::QueryTrackSends(track);
     const float slotH = static_cast<float>(21.0 * dpi);
     const float slotGap = static_cast<float>(3.0 * dpi);
     const float availH = (std::max)(slotH, rc.Y + rc.Height - y - pad);
@@ -2008,12 +2078,29 @@ void PaintStripWindow(HWND hwnd) {
         return;
     }
 
+    // 只有一个表头失效时保留卡片和命中区域。滚动、布局或多个更新合并时仍走完整绘制。
+    if (!g_st.animating && !g_st.resizingSplitter && g_st.tab == ViewTab::MiniChain) {
+        for (const auto& meter : g_st.visibleMeters) {
+            if (!EqualRect(&ps.rcPaint, &meter.interior)) continue;
+            {
+                Gdiplus::Graphics g(hdc);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+                const auto& r = meter.interior;
+                g.SetClip(Gdiplus::Rect(r.left, r.top, r.right - r.left, r.bottom - r.top));
+                DrawGainMeter(g, meter);
+            }
+            EndPaint(hwnd, &ps);
+            return;
+        }
+    }
+
     g_gdip.Ensure();
     HDC memDc = CreateCompatibleDC(hdc);
     HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
     HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(memDc, memBmp));
 
     g_st.hits.clear();
+    g_st.visibleMeters.clear();
     const double dpi = GetDpiScale(hwnd);
 
     {
@@ -2205,6 +2292,11 @@ void PaintStripWindow(HWND hwnd) {
     DeleteObject(memBmp);
     DeleteDC(memDc);
     EndPaint(hwnd, &ps);
+    if (g_st.visibleMeters.empty()) {
+        if (g_st.meterTimer) StopMeters();
+    } else if (!g_st.meterTimer && g_st.drawerOpen) {
+        g_st.meterTimer = ReaperBridge::AddTimerCallback(SampleVisibleMeters);
+    }
 }
 
 const HitZone* FindHitAt(int x, int y) noexcept {
@@ -2481,6 +2573,7 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     const double curDb = std::clamp(VolLinearToDb(curLin), -60.0, 12.0);
                     const double stepDb = (delta > 0) ? 1.0 : -1.0;
                     const double nextDb = std::clamp(curDb + stepDb, -60.0, 12.0);
+                    ScopedUndoBlock undo("RMF：微调发送电平");
                     ProjectContext::SetTrackSendVolume(g_st.track, hz->a, nextDb <= -59.6 ? 0.0 : DbToVolLinear(nextDb));
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
@@ -2859,6 +2952,8 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 }
                 case HitKind::SendSlot: {
                     // Pro Tools 风格：向上拖增大发送电平，向下拖减小（按住 Shift 精调）
+                    if (!g_st.dragMoved) break;
+                    if (!g_st.sendDragUndo) g_st.sendDragUndo.emplace("RMF：调整发送电平");
                     const double dy = static_cast<double>(g_st.dragStartPt.y - my) / (125.0 * dpi) * scale;
                     const double nextNorm = std::clamp(g_st.dragStartNorm + dy, 0.0, 1.0);
                     g_st.activeSendDragDb = -60.0 + nextNorm * 72.0;
@@ -2918,19 +3013,15 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (g_st.dragging) {
                 const bool wasShiftSendClick = (g_st.dragHit.kind == HitKind::SendSlot &&
                                                 g_st.dragShiftAtDown && !g_st.dragMoved && g_st.track);
-                const bool wasSendDrag = (g_st.dragHit.kind == HitKind::SendSlot && g_st.dragMoved && g_st.track);
                 const int sendIdx = g_st.dragHit.a;
-                const double finalDb = g_st.activeSendDragDb;
                 g_st.dragging = false;
                 g_st.dragMoved = false;
                 g_st.dragShiftAtDown = false;
+                g_st.sendDragUndo.reset();
                 ReleaseCapture();
                 if (wasShiftSendClick && GetTrackSendInfo_Value) {
                     const bool curMute = GetTrackSendInfo_Value(g_st.track, 0, sendIdx, "B_MUTE") > 0.5;
                     ProjectContext::SetTrackSendMute(g_st.track, sendIdx, !curMute);
-                } else if (wasSendDrag) {
-                    ScopedUndoBlock undo("RMF：调整发送电平");
-                    ProjectContext::SetTrackSendVolume(g_st.track, sendIdx, finalDb <= -59.6 ? 0.0 : DbToVolLinear(finalDb));
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
@@ -2942,16 +3033,10 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 return 0;
             }
             if (g_st.dragging) {
-                const bool wasSendDrag = (g_st.dragHit.kind == HitKind::SendSlot && g_st.dragMoved && g_st.track);
-                const int sendIdx = g_st.dragHit.a;
-                const double finalDb = g_st.activeSendDragDb;
+                g_st.sendDragUndo.reset();
                 g_st.dragging = false;
                 g_st.dragMoved = false;
                 g_st.dragShiftAtDown = false;
-                if (wasSendDrag) {
-                    ScopedUndoBlock undo("RMF：调整发送电平");
-                    ProjectContext::SetTrackSendVolume(g_st.track, sendIdx, finalDb <= -59.6 ? 0.0 : DbToVolLinear(finalDb));
-                }
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
@@ -3034,8 +3119,10 @@ LRESULT CALLBACK StripWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
         case WM_DESTROY:
             if (g_st.hwnd == hwnd) {
+                g_st.sendDragUndo.reset();
                 g_st.hwnd = nullptr;
                 g_st.drawerOpen = false;
+                StopMeters();
             }
             return 0;
         default:
@@ -3066,69 +3153,35 @@ struct MixerHandles {
     HWND masterDisp = nullptr;
 };
 
-MixerHandles FindVisibleMixerHandles() {
-    MixerHandles out{};
-    auto scanRoot = [&](HWND root) {
-        if (!root || !IsWindow(root) || out.tracksDisp) return;
-        struct Ctx {
-            HWND anyDisp = nullptr;
-        } ctx{};
-        EnumChildWindows(
-            root,
-            [](HWND ch, LPARAM lp) -> BOOL {
-                auto* c = reinterpret_cast<Ctx*>(lp);
-                if (!ch || !IsWindowVisible(ch)) return TRUE;
-                wchar_t cls[64]{};
-                GetClassNameW(ch, cls, 64);
-                if (_wcsicmp(cls, L"REAPERMCPDisplay") == 0) {
-                    c->anyDisp = ch;
-                    return FALSE;
-                }
-                return TRUE;
-            },
-            reinterpret_cast<LPARAM>(&ctx));
-        if (!ctx.anyDisp) return;
-        HWND dlg = GetParent(ctx.anyDisp);
-        if (!dlg || !IsWindow(dlg)) return;
-        out.mixerDlg = dlg;
-        for (HWND ch = GetWindow(dlg, GW_CHILD); ch; ch = GetWindow(ch, GW_HWNDNEXT)) {
+// 启动时查找已存在的停靠或浮动窗口，之后优先使用窗口事件提供的句柄。
+MixerHandles FindMixerHandles(HWND display) {
+    auto findDisplay = [](HWND root, LPARAM param) -> BOOL {
+        EnumChildWindows(root, [](HWND child, LPARAM lp) -> BOOL {
             wchar_t cls[64]{};
-            GetClassNameW(ch, cls, 64);
-            if (_wcsicmp(cls, L"REAPERMCPDisplay") != 0) continue;
-            const std::wstring txt = ReaperBridge::GetWindowTextWStr(ch);
-            if (_wcsicmp(txt.c_str(), L"master") == 0) {
-                out.masterDisp = ch;
-            } else {
-                out.tracksDisp = ch;
-            }
-        }
+            GetClassNameW(child, cls, 64);
+            if (_wcsicmp(cls, L"REAPERMCPDisplay") != 0) return TRUE;
+            *reinterpret_cast<HWND*>(lp) = child;
+            return FALSE;
+        }, param);
+        return !*reinterpret_cast<HWND*>(param);
     };
-
-    scanRoot(ReaperBridge::MainHwnd());
-    if (!out.mixerDlg) {
-        struct TopCtx {
-            DWORD pid = 0;
-            HWND found = nullptr;
-        } tctx{GetCurrentProcessId(), nullptr};
-        EnumWindows(
-            [](HWND w, LPARAM lp) -> BOOL {
-                auto* c = reinterpret_cast<TopCtx*>(lp);
-                if (!w || !IsWindowVisible(w)) return TRUE;
-                DWORD p = 0;
-                GetWindowThreadProcessId(w, &p);
-                if (p != c->pid) return TRUE;
-                for (HWND ch = GetWindow(w, GW_CHILD); ch; ch = GetWindow(ch, GW_HWNDNEXT)) {
-                    wchar_t cls[64]{};
-                    GetClassNameW(ch, cls, 64);
-                    if (_wcsicmp(cls, L"REAPERMCPDisplay") == 0 && IsWindowVisible(ch)) {
-                        c->found = w;
-                        return FALSE;
-                    }
-                }
-                return TRUE;
-            },
-            reinterpret_cast<LPARAM>(&tctx));
-        if (tctx.found) scanRoot(tctx.found);
+    wchar_t className[64]{};
+    if (!display || !GetClassNameW(display, className, 64) || _wcsicmp(className, L"REAPERMCPDisplay") != 0) {
+        display = nullptr;
+        EnumThreadWindows(ReaperBridge::MainThreadId(), findDisplay, reinterpret_cast<LPARAM>(&display));
+    }
+    MixerHandles out{};
+    if (!display) return out;
+    out.mixerDlg = GetParent(display);
+    if (!out.mixerDlg) return {};
+    for (HWND ch = GetWindow(out.mixerDlg, GW_CHILD); ch; ch = GetWindow(ch, GW_HWNDNEXT)) {
+        wchar_t cls[64]{};
+        GetClassNameW(ch, cls, 64);
+        if (_wcsicmp(cls, L"REAPERMCPDisplay") != 0) continue;
+        if (_wcsicmp(ReaperBridge::GetWindowTextWStr(ch).c_str(), L"master") == 0)
+            out.masterDisp = ch;
+        else
+            out.tracksDisp = ch;
     }
     return out;
 }
@@ -3460,6 +3513,7 @@ LRESULT CALLBACK McpDisplaySubclassProc(
                 ScopedCursorShiftX cs(cursorShift);
                 const LRESULT mr = DefSubclassProc(hwnd, msg, wParam, shiftedLp);
                 if (isBtnDown || isBtnUp) {
+                    if (isBtnUp) QueueDrawerSync();
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 return mr;
@@ -3488,7 +3542,9 @@ LRESULT CALLBACK McpDisplaySubclassProc(
 
     const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
     // 调音台横向滚动或尺寸变更后立即重新对齐目标轨道右缘与推挤视口
-    if (g_st.drawerOpen && (msg == WM_HSCROLL || msg == WM_MOUSEWHEEL || msg == WM_SIZE)) {
+    if (msg == WM_WINDOWPOSCHANGED && GetParent(hwnd) != g_st.mixerDlgHwnd) QueueMixerAttach(hwnd);
+    if (g_st.drawerOpen && (msg == WM_HSCROLL || msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL ||
+                            msg == WM_SIZE || msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED)) {
         LayoutMixerDrawer();
     }
     return res;
@@ -3506,7 +3562,9 @@ LRESULT CALLBACK MixerDlgSubclassProc(
     }
 
     const LRESULT res = DefSubclassProc(hwnd, msg, wParam, lParam);
-    if ((msg == WM_SIZE && wParam != SIZE_MINIMIZED) || msg == WM_DPICHANGED) {
+    if (msg == WM_SHOWWINDOW) QueueMixerAttach();
+    if ((msg == WM_SIZE && wParam != SIZE_MINIMIZED) || msg == WM_DPICHANGED ||
+        msg == WM_HSCROLL || msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
         if (g_st.drawerOpen && g_st.mixerDlgHwnd == hwnd) {
             LayoutMixerDrawer();
         }
@@ -3515,6 +3573,9 @@ LRESULT CALLBACK MixerDlgSubclassProc(
 }
 
 void DetachMixerSubclasses(bool restoreMixer) {
+    StopMeters();
+    ReaperBridge::RemoveTimerCallback(g_st.syncTask);
+    g_st.syncTask = 0;
     HWND dlg = g_st.mixerDlgHwnd;
     if (g_st.tracksDisplay && IsWindow(g_st.tracksDisplay) && g_st.tracksSubclassed) {
         RemoveWindowSubclass(g_st.tracksDisplay, McpDisplaySubclassProc, kMcpDisplaySubclassId);
@@ -3550,12 +3611,18 @@ void DetachMixerSubclasses(bool restoreMixer) {
     }
 }
 
-bool EnsureMixerAttached() {
-    const MixerHandles mh = FindVisibleMixerHandles();
+bool EnsureMixerAttached(HWND display = nullptr) {
+    const MixerHandles mh = FindMixerHandles(display ? display : g_st.tracksDisplay);
     if (!mh.mixerDlg || !mh.tracksDisp) return false;
 
     if (g_st.mixerDlgHwnd != mh.mixerDlg) {
+        const bool reparented = g_st.drawerOpen && g_st.tracksDisplay == mh.tracksDisp;
         DetachMixerSubclasses(true);
+        if (reparented) {
+            g_st.drawerOpen = true;
+            g_st.animating = false;
+            g_st.dragging = false;
+        }
         g_st.mixerDlgHwnd = mh.mixerDlg;
         if (SetWindowSubclass(mh.mixerDlg, MixerDlgSubclassProc, kMixerDlgSubclassId, 0)) {
             g_st.mixerDlgSubclassed = true;
@@ -3601,20 +3668,9 @@ bool EnsureMixerAttached() {
     return g_st.hwnd != nullptr;
 }
 
-void OpenDrawer(MediaTrack* targetTrack, int forceTab) {
+void ShowAttachedDrawer(MediaTrack* targetTrack, int forceTab) {
     if (forceTab >= 0) {
         g_st.tab = static_cast<ViewTab>(std::clamp(forceTab, 0, 1));
-    }
-    const bool mixerVisible = (GetToggleCommandState && GetToggleCommandState(kCmdToggleMixer) == 1);
-    if (!mixerVisible && Main_OnCommandEx) {
-        Main_OnCommandEx(kCmdToggleMixer, 0, nullptr);
-    }
-
-    if (!EnsureMixerAttached()) {
-        g_st.pendingOpen = true;
-        g_st.pendingOpenTrack = targetTrack;
-        g_st.pendingOpenTab = forceTab;
-        return;
     }
     g_st.pendingOpen = false;
     g_st.pendingOpenTrack = nullptr;
@@ -3637,9 +3693,28 @@ void OpenDrawer(MediaTrack* targetTrack, int forceTab) {
         g_st.animating = false;
     }
     LayoutMixerDrawer();
+    QueueDrawerSync();
+}
+
+void OpenDrawer(MediaTrack* targetTrack, int forceTab) {
+    const bool mixerVisible = (GetToggleCommandState && GetToggleCommandState(kCmdToggleMixer) == 1);
+    if (!mixerVisible && Main_OnCommandEx) {
+        Main_OnCommandEx(kCmdToggleMixer, 0, nullptr);
+    }
+
+    if (!EnsureMixerAttached() || !IsWindowVisible(g_st.mixerDlgHwnd)) {
+        g_st.pendingOpen = true;
+        g_st.pendingOpenTrack = targetTrack;
+        g_st.pendingOpenTab = forceTab;
+        return;
+    }
+    ShowAttachedDrawer(targetTrack, forceTab);
 }
 
 void CloseDrawer(bool restoreMixer) {
+    StopMeters();
+    ReaperBridge::RemoveTimerCallback(g_st.syncTask);
+    g_st.syncTask = 0;
     g_st.pendingOpen = false;
     g_st.drawerOpen = false;
     g_st.animating = false;
@@ -3648,6 +3723,7 @@ void CloseDrawer(bool restoreMixer) {
     g_st.mcpPushCapture = false;
     g_st.resizingSplitter = false;
     g_st.dragging = false;
+    g_st.sendDragUndo.reset();
     g_st.hoverKind = HitKind::None;
     g_st.hoverA = -1;
     if (g_st.hwnd && IsWindow(g_st.hwnd)) {
@@ -3668,40 +3744,49 @@ void ToggleDrawerAction(int forceTab = -1) {
     }
 }
 
-void OnTimerTick() {
-    if (!g_modEnabled.load(std::memory_order_acquire)) return;
-
-    const ULONGLONG now = GetTickCount64();
-    const bool mixerOn = (GetToggleCommandState && GetToggleCommandState(kCmdToggleMixer) == 1);
-
-    if (mixerOn) {
-        if (g_st.pendingOpen) {
-            if (EnsureMixerAttached()) {
-                OpenDrawer(g_st.pendingOpenTrack, g_st.pendingOpenTab);
-            }
-        } else if (!g_st.mixerDlgHwnd || !IsWindow(g_st.mixerDlgHwnd) ||
-                   !g_st.tracksDisplay || !IsWindow(g_st.tracksDisplay)) {
-            if (now - g_st.lastMixerScanMs >= 250) {
-                g_st.lastMixerScanMs = now;
-                EnsureMixerAttached();
-                if (g_st.drawerOpen && g_st.mixerDlgHwnd && IsWindowVisible(g_st.mixerDlgHwnd)) {
-                    LayoutMixerDrawer();
-                }
-            }
-        } else if (g_st.drawerOpen && IsWindowVisible(g_st.mixerDlgHwnd) &&
-                   g_st.hwnd && IsWindow(g_st.hwnd) && !IsWindowVisible(g_st.hwnd)) {
-            // F3 重新展开调音台时同步恢复右侧抽屉布局
-            LayoutMixerDrawer();
+void QueueMixerAttach(HWND display) {
+    if (!g_modEnabled.load()) return;
+    if (display) g_st.pendingDisplay = display;
+    if (g_st.attachTask) return;
+    g_st.attachTask = ReaperBridge::ScheduleUiTask(1, [] {
+        g_st.attachTask = 0;
+        HWND hint = g_st.pendingDisplay;
+        g_st.pendingDisplay = nullptr;
+        if (!g_modEnabled.load() || !EnsureMixerAttached(hint)) return;
+        if (!IsWindowVisible(g_st.mixerDlgHwnd)) {
+            StopMeters();
+            return;
         }
-    }
+        if (g_st.pendingOpen) {
+            MediaTrack* track = g_st.pendingOpenTrack;
+            if (track && ValidatePtr2 && !ValidatePtr2(nullptr, track, "MediaTrack*")) track = nullptr;
+            ShowAttachedDrawer(track, g_st.pendingOpenTab);
+        } else if (g_st.drawerOpen) {
+            SyncMixerDrawer();
+            // 隐藏期间已停止表头采集，重绘后按实际可见表头重新订阅。
+            if (g_st.hwnd && IsWindowVisible(g_st.hwnd)) InvalidateRect(g_st.hwnd, nullptr, FALSE);
+        }
+    });
+}
 
-    if (!g_st.drawerOpen || !g_st.hwnd || !IsWindow(g_st.hwnd) || !IsWindowVisible(g_st.hwnd) ||
+void CancelMixerAttach() {
+    ReaperBridge::RemoveTimerCallback(g_st.attachTask);
+    g_st.attachTask = 0;
+    g_st.pendingDisplay = nullptr;
+    g_st.pendingOpen = false;
+    g_st.pendingOpenTrack = nullptr;
+}
+
+void SyncMixerDrawer() {
+    if (!g_modEnabled.load() || !g_st.drawerOpen || !g_st.hwnd || !IsWindow(g_st.hwnd) ||
         !g_st.mixerDlgHwnd || !IsWindowVisible(g_st.mixerDlgHwnd)) {
-        return; // 抽屉收起或 F3 调音台隐藏时完全休眠（0% CPU）
+        StopMeters();
+        return;
     }
 
     // 抽屉展开期间：在调音台底部轨号条或编排区切换选中轨道时自动平滑重新贴靠新轨道右缘
-    MediaTrack* selTr = ResolveActiveTrack();
+    const ProjectSnapshot snap = ProjectContext::Snapshot();
+    MediaTrack* selTr = snap.selectedTrackCount > 0 ? snap.activeTrack : ResolveActiveTrack();
     bool trackSwitched = false;
     if (selTr && selTr != g_st.lastObservedSelectedTrack) {
         g_st.lastObservedSelectedTrack = selTr;
@@ -3716,31 +3801,40 @@ void OnTimerTick() {
     bool needRepaint = false;
 
     if (tr != g_st.lastTrackPtr) {
+        if (g_st.dragging && g_st.dragHit.kind == HitKind::SendSlot) {
+            g_st.dragging = false;
+            g_st.sendDragUndo.reset();
+            if (GetCapture() == g_st.hwnd) ReleaseCapture();
+        }
         g_st.lastTrackPtr = tr;
         g_st.scrollX = 0;
         g_st.scrollY = 0;
         g_st.sendScrollOffset = 0;
         g_st.focusedFxIdx = -1;
+        StopMeters();
         g_st.smoothedGrDb.clear();
         needRepaint = true;
         trackSwitched = true;
     }
 
-    // 实时同步目标轨锚点（横向滚动/增删轨道/切换选中轨时零延迟紧贴目标轨右缘）
+    // 滚动和尺寸变化由子类窗口消息处理，这里补查宿主直接调整的锚点。
     if (!g_st.resizingSplitter && !g_st.animating) {
         const TrackAnchorRect anc = ComputeTrackAnchorInMixer(tr);
         if (anc.valid) {
             const int curAnchorX = g_st.expandRight ? anc.trRight : anc.trLeft;
             const int curAnchorH = anc.drawerBottom - anc.drawerTop;
-            if (trackSwitched || curAnchorX != g_st.lastAnchorX ||
+            if (trackSwitched || !IsWindowVisible(g_st.hwnd) || curAnchorX != g_st.lastAnchorX ||
                 anc.drawerTop != g_st.lastAnchorTop || curAnchorH != g_st.lastAnchorH) {
                 LayoutMixerDrawer();
                 needRepaint = true;
             }
+        } else if (IsWindowVisible(g_st.hwnd)) {
+            LayoutMixerDrawer();
         }
     }
 
     if (tr) {
+        const bool shared = tr == snap.activeTrack;
         char nameBuf[128]{};
         int tNum = 0;
         if (GetMasterTrack && tr == GetMasterTrack(0)) {
@@ -3750,7 +3844,8 @@ void OnTimerTick() {
             if (GetMediaTrackInfo_Value) {
                 tNum = static_cast<int>(std::lround(GetMediaTrackInfo_Value(tr, "IP_TRACKNUMBER")));
             }
-            if (GetTrackName) GetTrackName(tr, nameBuf, sizeof(nameBuf));
+            if (shared) std::snprintf(nameBuf, sizeof(nameBuf), "%s", snap.activeTrackName.c_str());
+            else if (GetTrackName) GetTrackName(tr, nameBuf, sizeof(nameBuf));
         }
         const std::string nm = nameBuf[0] ? std::string(nameBuf) : ("Track " + std::to_string((std::max)(1, tNum)));
         if (nm != g_st.trackName || tNum != g_st.trackNumber) {
@@ -3758,7 +3853,7 @@ void OnTimerTick() {
             g_st.trackNumber = tNum;
             needRepaint = true;
         }
-        const int colNative = GetTrackColor ? GetTrackColor(tr) : 0;
+        const int colNative = shared ? snap.activeTrackColorNative : (GetTrackColor ? GetTrackColor(tr) : 0);
         const bool hasCol = (colNative != 0);
         uint32_t rgb = 0x5A88C8;
         if (hasCol) {
@@ -3773,30 +3868,15 @@ void OnTimerTick() {
             needRepaint = true;
         }
 
-        const int fxCount = TrackFX_GetCount ? TrackFX_GetCount(tr) : 0;
+        const int fxCount = shared ? snap.activeTrackFxCount : (TrackFX_GetCount ? TrackFX_GetCount(tr) : 0);
         if (fxCount != g_st.lastFxCount) {
             g_st.lastFxCount = fxCount;
             needRepaint = true;
         }
-
-        if (g_st.tab == ViewTab::MiniChain) {
-            for (int fx = 0; fx < fxCount; ++fx) {
-                const auto& prof = AnalyzeTrackFxCached(tr, fx);
-                if (!prof.hasGainReduction) continue;
-                const double gr = QueryFxGainReductionDb(tr, fx);
-                const double prev = g_st.smoothedGrDb.count(fx) ? g_st.smoothedGrDb[fx] : 0.0;
-                const double next = (gr < prev) ? gr : (prev * 0.82);
-                if (std::fabs(next - prev) > 0.08) {
-                    g_st.smoothedGrDb[fx] = std::fabs(next) < 0.05 ? 0.0 : next;
-                    needRepaint = true;
-                }
-            }
-        }
     }
 
-    const ProjectSnapshot snap = ProjectContext::Snapshot();
-    if (snap.stateChangeCount != g_st.lastProjectState || snap.sendsVersion != g_st.lastSendsVersion) {
-        g_st.lastProjectState = snap.stateChangeCount;
+    if (snap.version != g_st.lastProjectVersion || snap.sendsVersion != g_st.lastSendsVersion) {
+        g_st.lastProjectVersion = snap.version;
         g_st.lastSendsVersion = snap.sendsVersion;
         needRepaint = true;
     }
@@ -3874,18 +3954,53 @@ public:
         ReaperBridge::AddContextGroup("Track control panel context", "🎛️  效果链与拆分器");
         ReaperBridge::AddContextGroup("Mixer context", "🎛️  效果链与拆分器");
 
-        auto onContextInvalidated = [](const EventPayload&) {
-            if (g_st.drawerOpen && g_st.hwnd && IsWindow(g_st.hwnd) && IsWindowVisible(g_st.hwnd)) {
-                ReaperBridge::PostUiTask([]() {
-                    if (g_st.hwnd && IsWindow(g_st.hwnd)) InvalidateRect(g_st.hwnd, nullptr, FALSE);
-                });
-            }
-        };
+        auto onContextInvalidated = [](const EventPayload&) { QueueDrawerSync(); };
         evTrack_ = EventBus::Subscribe("project.active_track_changed", onContextInvalidated);
-        evFx_ = EventBus::Subscribe("project.track_fx_changed", onContextInvalidated);
+        evFx_ = EventBus::Subscribe("project.track_fx_changed", [](const EventPayload&) {
+            StopMeters();
+            g_st.smoothedGrDb.clear();
+            g_st.focusedFxIdx = -1;
+            QueueDrawerSync();
+        });
+        evScroll_ = EventBus::Subscribe("project.mixer_scroll_changed", onContextInvalidated);
+        evDisplay_ = EventBus::Subscribe("project.fx_display_changed", [](const EventPayload& ev) {
+            if (ev.GetBool("profiles_changed")) InvalidateProfileCache();
+            if (!g_st.drawerOpen) return;
+            QueueDrawerSync();
+            if (g_st.hwnd && IsWindowVisible(g_st.hwnd)) InvalidateRect(g_st.hwnd, nullptr, FALSE);
+        });
+        evSendValues_ = EventBus::Subscribe("project.send_values_changed", [](const EventPayload&) {
+            // 抽屉可能固定在非活动轨道，其发送不在活动轨道快照中。
+            if (g_st.drawerOpen && g_st.showSendsCol && g_st.hwnd && IsWindowVisible(g_st.hwnd) &&
+                g_st.track != ProjectContext::Snapshot().activeTrack) InvalidateRect(g_st.hwnd, nullptr, FALSE);
+        });
         evMidiEd_ = EventBus::Subscribe("midi_editor.changed", onContextInvalidated);
-
-        timerToken_ = ReaperBridge::AddTimerCallback(OnTimerTick);
+        evProject_ = EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
+            const bool switched = ev.GetBool("project_switched");
+            if (switched) InvalidateProfileCache();
+            if (!g_st.drawerOpen && !g_st.pendingOpen) return;
+            if (g_st.pendingOpenTrack && (switched || !ValidatePtr2(nullptr, g_st.pendingOpenTrack, "MediaTrack*")))
+                g_st.pendingOpenTrack = nullptr;
+            if (switched || (g_st.track && !ValidatePtr2(nullptr, g_st.track, "MediaTrack*"))) {
+                StopMeters();
+                g_st.lastObservedSelectedTrack = nullptr;
+                g_st.lastTrackPtr = nullptr;
+                g_st.track = ProjectContext::Snapshot().activeTrack;
+                g_st.dragging = false;
+                g_st.sendDragUndo.reset();
+                if (g_st.hwnd && GetCapture() == g_st.hwnd) ReleaseCapture();
+            }
+            QueueDrawerSync();
+        });
+        evSends_ = EventBus::Subscribe("project.track_sends_changed", onContextInvalidated);
+        windowToken_ = Win32DialogObserver::SubscribeVisibility([](HWND hwnd, const wchar_t* cls, WindowEventKind kind) {
+            if (_wcsicmp(cls, L"REAPERMCPDisplay") == 0) {
+                QueueMixerAttach(hwnd);
+            } else if (kind != WindowEventKind::Created && g_st.tracksDisplay && IsChild(hwnd, g_st.tracksDisplay)) {
+                QueueMixerAttach();
+            }
+        });
+        QueueMixerAttach();
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
@@ -3932,20 +4047,27 @@ public:
         g_st.tab = static_cast<ViewTab>(state.GetInt("fxstrip_tab", 0, 1, 0));
         if (prev != next) {
             HookRegistry::SetModHooksEnabled(Id(), next);
-            if (!next) {
+            if (next) {
+                QueueMixerAttach();
+            } else {
+                CancelMixerAttach();
                 DetachMixerSubclasses(true);
             }
         }
     }
 
     void Shutdown(bool isProcessTerminating) override {
+        g_st.sendDragUndo.reset();
+        EventBus::Unsubscribe(evProject_);
+        EventBus::Unsubscribe(evSends_);
+        EventBus::Unsubscribe(evScroll_);
+        EventBus::Unsubscribe(evDisplay_);
+        EventBus::Unsubscribe(evSendValues_);
         if (evTrack_) { EventBus::Unsubscribe(evTrack_); evTrack_ = 0; }
         if (evFx_) { EventBus::Unsubscribe(evFx_); evFx_ = 0; }
         if (evMidiEd_) { EventBus::Unsubscribe(evMidiEd_); evMidiEd_ = 0; }
-        if (timerToken_) {
-            ReaperBridge::RemoveTimerCallback(timerToken_);
-            timerToken_ = 0;
-        }
+        Win32DialogObserver::Unsubscribe(windowToken_);
+        CancelMixerAttach();
         g_st.pushShiftActive = false;
         g_st.pushDrawerW = 0;
         HookRegistry::DisableModHooks(Id(), false);
@@ -3958,7 +4080,12 @@ public:
     }
 
 private:
-    uint64_t timerToken_ = 0;
+    Win32DialogObserver::Token windowToken_ = 0;
+    EventBus::Token evProject_ = 0;
+    EventBus::Token evSends_ = 0;
+    EventBus::Token evScroll_ = 0;
+    EventBus::Token evDisplay_ = 0;
+    EventBus::Token evSendValues_ = 0;
     EventBus::Token evTrack_ = 0;
     EventBus::Token evFx_ = 0;
     EventBus::Token evMidiEd_ = 0;

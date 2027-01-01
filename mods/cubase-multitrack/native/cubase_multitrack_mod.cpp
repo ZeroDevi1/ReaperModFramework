@@ -42,23 +42,23 @@ struct MultiTrackState {
 
     // Cubase Solo Editor 状态
     bool soloEditorActive = false;
+    ReaProject* soloProject = nullptr;
     std::unordered_map<MediaTrack*, double> savedSoloStates;
 
     // 编排视图点选片段跟选轨道防递归与变更检测
     bool inOwnTrackSync = false;
     bool arrangeSelInitialized = false;
     ReaProject* lastArrangeProj = nullptr;
-    std::vector<MediaItem*> lastSelItems;
-    std::vector<MediaTrack*> lastSelTracks;
+    uint64_t lastItemSelectionVersion = 0;
 
     // 文件夹分组联动编辑维护
     bool inFolderSync = false;
-    int lastFolderSyncStateCount = -1;
+    uint64_t folderTask = 0;
+    uint64_t arrangeTask = 0;
+    uint64_t trackTask = 0;
     int cmdToggleFolderGroup = 0;
 
     // 钩子与生命周期
-    ULONGLONG activateTickMs = 0;
-    bool tcpMenuHookInstalled = false;
     bool preCmdHookRegistered = false;
     bool postCmdHookRegistered = false;
 };
@@ -467,7 +467,12 @@ std::vector<MediaItem*> CollectSelectedMidiItems(ReaProject* proj) {
 }
 
 void ApplyCubaseMultiOpen(const std::vector<MediaItem*>& selectedMidiItems) {
-    if (selectedMidiItems.empty()) return;
+    if (!g_mt.enabled.load() || selectedMidiItems.empty()) return;
+    if (ValidatePtr2 && std::any_of(selectedMidiItems.begin(), selectedMidiItems.end(),
+        [](auto* item) { return !ValidatePtr2(nullptr, item, "MediaItem*"); })) {
+        MidiEditorContext::SetExplicitMultiItemSession(false);
+        return;
+    }
     HWND ed = MIDIEditor_GetActive ? MIDIEditor_GetActive() : MidiEditorContext::ActiveEditorHwnd();
     if (!ed || !IsWindow(ed)) return;
 
@@ -566,18 +571,20 @@ void CycleVisiblePartInEditor(int delta) {
 void RestoreSoloEditorState() {
     if (!g_mt.soloEditorActive) return;
     g_mt.soloEditorActive = false;
-    if (!CountTracks || !GetTrack || !SetMediaTrackInfo_Value) {
+    ReaProject* proj = g_mt.soloProject;
+    g_mt.soloProject = nullptr;
+    if ((proj && !ValidatePtr2(nullptr, proj, "ReaProject*")) ||
+        !CountTracks || !GetTrack || !SetMediaTrackInfo_Value) {
         g_mt.savedSoloStates.clear();
         return;
     }
-    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    ScopedUndoBlock undo("RMF：恢复独奏状态", proj);
     const int tc = CountTracks(proj);
     for (int ti = 0; ti < tc; ++ti) {
         MediaTrack* tr = GetTrack(proj, ti);
         if (!tr) continue;
         auto it = g_mt.savedSoloStates.find(tr);
-        const double val = (it != g_mt.savedSoloStates.end()) ? it->second : 0.0;
-        SetMediaTrackInfo_Value(tr, "I_SOLO", val);
+        if (it != g_mt.savedSoloStates.end()) SetMediaTrackInfo_Value(tr, "I_SOLO", it->second);
     }
     g_mt.savedSoloStates.clear();
 }
@@ -606,10 +613,14 @@ void ApplySoloEditorTargets() {
     if (targetTracks.empty()) return;
 
     ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    if (proj != g_mt.soloProject) return;
+    ScopedUndoBlock undo("RMF：独奏编辑器轨道", proj);
     const int tc = CountTracks(proj);
     for (int ti = 0; ti < tc; ++ti) {
         MediaTrack* tr = GetTrack(proj, ti);
         if (!tr) continue;
+        if (!g_mt.savedSoloStates.contains(tr) && GetMediaTrackInfo_Value)
+            g_mt.savedSoloStates.emplace(tr, GetMediaTrackInfo_Value(tr, "I_SOLO"));
         SetMediaTrackInfo_Value(tr, "I_SOLO", targetTracks.count(tr) > 0 ? 2.0 : 0.0);
     }
 }
@@ -623,6 +634,7 @@ void ToggleSoloEditor() {
     if (!ed || !IsWindow(ed) || !CountTracks || !GetTrack || !GetMediaTrackInfo_Value) return;
 
     ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    g_mt.soloProject = proj;
     g_mt.savedSoloStates.clear();
     const int tc = CountTracks(proj);
     for (int ti = 0; ti < tc; ++ti) {
@@ -635,12 +647,8 @@ void ToggleSoloEditor() {
 }
 
 // 点击另一条可编辑轨的音符（鼠标释放后）自动切换为 Active Part + 同步主轨选中
-void PollPianoRollNoteClickSwitch() {
+void FollowNoteSelection(const ProjectSnapshot& project) {
     if (!g_mt.clickNoteSwitchesPart || MidiEditorContext::IsActiveItemOnlyFocus() || MidiEditorContext::IsInInternalSync()) {
-        return;
-    }
-    // 拖拽音符或框选期间绝不中断
-    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) {
         return;
     }
 
@@ -649,17 +657,17 @@ void PollPianoRollNoteClickSwitch() {
         g_mt.lastPromotedTake = nullptr;
         return;
     }
-    if (!MIDIEditor_EnumTakes || !MIDI_EnumSelNotes || !GetMediaItemTake_Item) return;
+    if (!MIDI_EnumSelNotes || !GetMediaItemTake_Item) return;
 
     MediaItem_Take* soleSelectedTake = nullptr;
     int soleFirstNote = -1;
     int selectedTakeCount = 0;
-    int editableCount = 0;
-
-    for (int i = 0; i < 256; ++i) {
-        MediaItem_Take* tk = MIDIEditor_EnumTakes(ms.editorHwnd, i, true);
-        if (!tk) break;
-        ++editableCount;
+    if (ms.editableTakeCount < 2) {
+        g_mt.lastPromotedTake = nullptr;
+        return;
+    }
+    if (ms.projectVersion != project.version || !ProjectContext::IsCurrent(project)) return;
+    for (MediaItem_Take* tk : MidiEditorContext::EditableTakes()) {
         const int firstSel = MIDI_EnumSelNotes(tk, -1);
         if (firstSel >= 0) {
             ++selectedTakeCount;
@@ -667,13 +675,14 @@ void PollPianoRollNoteClickSwitch() {
                 soleSelectedTake = tk;
                 soleFirstNote = firstSel;
             } else {
-                // 同时框选多条轨道的音符：保持多轨共同操作，不强抢活动轨
+                // 多选结束后重新单选同一音符时，应允许再次激活。
+                g_mt.lastPromotedTake = nullptr;
                 return;
             }
         }
     }
 
-    if (editableCount < 2 || selectedTakeCount == 0) {
+    if (selectedTakeCount == 0 || soleSelectedTake == ms.activeTake) {
         g_mt.lastPromotedTake = nullptr;
         g_mt.lastPromotedFirstNote = -1;
         g_mt.lastPromotedSelCount = -1;
@@ -690,83 +699,55 @@ void PollPianoRollNoteClickSwitch() {
             selCnt == g_mt.lastPromotedSelCount) {
             return;
         }
-        g_mt.lastPromotedTake = soleSelectedTake;
-        g_mt.lastPromotedFirstNote = soleFirstNote;
-        g_mt.lastPromotedSelCount = selCnt;
-
         if (MediaItem* targetItem = GetMediaItemTake_Item(soleSelectedTake)) {
-            if (MidiEditorContext::ActivateItemInEditor(ms.editorHwnd, targetItem, true) && GetMediaItem_Track) {
-                g_mt.lastSyncedEditorTrack = GetMediaItem_Track(targetItem);
+            ScopedUndoBlock undo("RMF：跟随选中音符切换片段", project.project);
+            if (MidiEditorContext::ActivateItemInEditor(ms.editorHwnd, targetItem, true)) {
+                g_mt.lastPromotedTake = soleSelectedTake;
+                g_mt.lastPromotedFirstNote = soleFirstNote;
+                g_mt.lastPromotedSelCount = selCnt;
+                g_mt.lastSyncedEditorTrack = MidiEditorContext::Snapshot().activeTrack;
             }
         }
     }
 }
 
 // 编排视图点选片段自动跟随选中对应轨道（不影响直接点击 TCP/MCP 选轨）
-void PollArrangeItemFollowTrack() {
+void FollowArrangeItemSelection(const ProjectSnapshot& project) {
     if (!g_mt.itemAutoSelectTrack || g_mt.inOwnTrackSync || g_mt.inFolderSync || MidiEditorContext::IsInInternalSync()) {
         return;
     }
-    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) return;
-    if (!CountSelectedMediaItems || !GetSelectedMediaItem || !GetMediaItem_Track ||
-        !CountSelectedTracks || !GetSelectedTrack || !CountTracks || !GetTrack) {
-        return;
+    if (!GetMediaItem_Track || !CountSelectedTracks || !GetSelectedTrack) return;
+    if (g_mt.arrangeSelInitialized && project.itemSelectionVersion == g_mt.lastItemSelectionVersion) return;
+    ReaProject* proj = project.project;
+    const bool initialize = !g_mt.arrangeSelInitialized || proj != g_mt.lastArrangeProj;
+    g_mt.arrangeSelInitialized = true;
+    g_mt.lastArrangeProj = proj;
+    g_mt.lastItemSelectionVersion = project.itemSelectionVersion;
+    if (initialize) return;
+
+    std::vector<MediaTrack*> owningTracks;
+    std::unordered_set<MediaTrack*> want;
+    for (MediaItem* item : ProjectContext::SelectedItems()) {
+        if (auto* tr = GetMediaItem_Track(item); tr && want.insert(tr).second) owningTracks.push_back(tr);
     }
+    if (owningTracks.empty()) return;
+    const auto current = ProjectContext::SelectedTracks(proj);
+    if (current.size() == want.size() &&
+        std::all_of(current.begin(), current.end(), [&](auto* tr) { return want.contains(tr); })) return;
 
-    ReaProject* proj = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
-    const int ic = CountSelectedMediaItems(proj);
-    std::vector<MediaItem*> curItems;
-    curItems.reserve(static_cast<size_t>((std::max)(0, ic)));
-    for (int i = 0; i < ic; ++i) {
-        if (MediaItem* it = GetSelectedMediaItem(proj, i)) curItems.push_back(it);
-    }
-
-    const int tc = CountSelectedTracks(proj);
-    std::vector<MediaTrack*> curTracks;
-    curTracks.reserve(static_cast<size_t>((std::max)(0, tc)));
-    for (int i = 0; i < tc; ++i) {
-        if (MediaTrack* tr = GetSelectedTrack(proj, i)) curTracks.push_back(tr);
-    }
-
-    if (!g_mt.arrangeSelInitialized || proj != g_mt.lastArrangeProj) {
-        g_mt.arrangeSelInitialized = true;
-        g_mt.lastArrangeProj = proj;
-        g_mt.lastSelItems = std::move(curItems);
-        g_mt.lastSelTracks = std::move(curTracks);
-        return;
-    }
-
-    const bool itemsChanged = (curItems != g_mt.lastSelItems);
-    g_mt.lastSelItems = curItems;
-
-    if (itemsChanged && !curItems.empty()) {
-        std::vector<MediaTrack*> owningTracks;
-        for (MediaItem* it : curItems) {
-            if (MediaTrack* tr = GetMediaItem_Track(it)) {
-                if (std::find(owningTracks.begin(), owningTracks.end(), tr) == owningTracks.end()) {
-                    owningTracks.push_back(tr);
-                }
+    g_mt.inOwnTrackSync = true;
+    {
+        ScopedUndoBlock undo("RMF：跟随片段选择轨道", proj);
+        if (owningTracks.size() == 1 && SetOnlyTrackSelected) {
+            SetOnlyTrackSelected(owningTracks.front());
+        } else if (SetTrackSelected) {
+            for (auto* tr : current) {
+                if (!want.contains(tr)) SetTrackSelected(tr, false);
             }
-        }
-        if (!owningTracks.empty() && owningTracks != curTracks) {
-            g_mt.inOwnTrackSync = true;
-            if (owningTracks.size() == 1 && SetOnlyTrackSelected) {
-                SetOnlyTrackSelected(owningTracks.front());
-            } else if (SetTrackSelected) {
-                std::unordered_set<MediaTrack*> want(owningTracks.begin(), owningTracks.end());
-                const int allTc = CountTracks(proj);
-                for (int ti = 0; ti < allTc; ++ti) {
-                    if (MediaTrack* tr = GetTrack(proj, ti)) {
-                        SetTrackSelected(tr, want.count(tr) > 0);
-                    }
-                }
-            }
-            g_mt.lastSelTracks = owningTracks;
-            g_mt.inOwnTrackSync = false;
-            return;
+            for (auto* tr : owningTracks) SetTrackSelected(tr, true);
         }
     }
-    g_mt.lastSelTracks = curTracks;
+    g_mt.inOwnTrackSync = false;
 }
 
 bool OnPreCommand2(KbdSectionInfo* sec, int command, int /*val*/, int /*val2*/, int /*relmode*/, HWND /*hwnd*/) {
@@ -822,37 +803,51 @@ void OnPostCommand2(
     }
 }
 
-void OnTimerTick() {
-    const ULONGLONG now = GetTickCount64();
-    if (!g_mt.tcpMenuHookInstalled && (now - g_mt.activateTickMs >= 950ULL)) {
-        g_mt.tcpMenuHookInstalled = true;
-        if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
-            if (void* tpmAddr = reinterpret_cast<void*>(GetProcAddress(user32, "TrackPopupMenu"))) {
-                if (HookRegistry::RegisterHook(
-                        "cubase-multitrack", "TrackPopupMenu_FolderGroup", tpmAddr,
-                        reinterpret_cast<void*>(&Hook_FolderGroupTcpMenu),
-                        g_folderTcpMenuHook, HookPolicy::Chainable, false)) {
-                    HookRegistry::EnableModHooksBatched("cubase-multitrack");
-                }
+void InstallFolderMenu() {
+    if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+        if (void* tpmAddr = reinterpret_cast<void*>(GetProcAddress(user32, "TrackPopupMenu"))) {
+            if (HookRegistry::RegisterHook(
+                    "cubase-multitrack", "TrackPopupMenu_FolderGroup", tpmAddr,
+                    reinterpret_cast<void*>(&Hook_FolderGroupTcpMenu),
+                    g_folderTcpMenuHook, HookPolicy::Chainable, false)) {
+                HookRegistry::EnableModHooksBatched("cubase-multitrack");
             }
         }
     }
+}
 
-    if (!g_mt.enabled.load(std::memory_order_acquire)) return;
+void QueueArrangeSelection() {
+    if (!g_mt.enabled.load() || !g_mt.itemAutoSelectTrack || g_mt.arrangeTask) return;
+    g_mt.arrangeTask = ReaperBridge::ScheduleUiTask(1, [] {
+        g_mt.arrangeTask = 0;
+        if (!g_mt.enabled.load() || !g_mt.itemAutoSelectTrack) return;
+        const auto project = ProjectContext::Snapshot();
+        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) || MidiEditorContext::IsInInternalSync() ||
+            !ProjectContext::IsCurrent(project)) {
+            QueueArrangeSelection();
+            return;
+        }
+        FollowArrangeItemSelection(project);
+    });
+}
 
-    // 编辑器关闭时自动恢复 Solo Editor
-    if (g_mt.soloEditorActive && !MidiEditorContext::ActiveEditorHwnd()) {
-        RestoreSoloEditorState();
-    }
+void QueueFolderSync() {
+    if (!g_mt.enabled.load() || g_mt.folderTask) return;
+    g_mt.folderTask = ReaperBridge::ScheduleUiTask(100, [] {
+        g_mt.folderTask = 0;
+        const auto project = ProjectContext::Snapshot();
+        if (g_mt.enabled.load() && ProjectContext::IsCurrent(project)) MaintainAllEnabledFolders(project.project);
+    });
+}
 
-    PollPianoRollNoteClickSwitch();
-    PollArrangeItemFollowTrack();
-
-    const ProjectSnapshot ps = ProjectContext::Snapshot();
-    if (ps.stateChangeCount != g_mt.lastFolderSyncStateCount) {
-        g_mt.lastFolderSyncStateCount = ps.stateChangeCount;
-        MaintainAllEnabledFolders(ps.project);
-    }
+void CancelSelectionTasks() {
+    ReaperBridge::RemoveTimerCallback(g_mt.folderTask);
+    ReaperBridge::RemoveTimerCallback(g_mt.arrangeTask);
+    ReaperBridge::RemoveTimerCallback(g_mt.trackTask);
+    g_mt.folderTask = g_mt.arrangeTask = g_mt.trackTask = 0;
+    g_mt.pendingMultiOpenItems.clear();
+    g_mt.lastPromotedTake = nullptr;
+    g_mt.lastSyncedEditorTrack = nullptr;
 }
 
 class CubaseMultiTrackMod final : public IMod {
@@ -865,8 +860,7 @@ public:
     ModActivationResult Activate(const ModContext& /*ctx*/) override {
         ModActivationResult res{};
         int actions = 0;
-        g_mt.activateTickMs = GetTickCount64();
-        g_mt.tcpMenuHookInstalled = false;
+        hookTask_ = ReaperBridge::ScheduleUiTask(950, InstallFolderMenu);
 
         g_mt.clickNoteSwitchesPart = StateStore::GetBool("cmt_click_note_switches_part", true);
         g_mt.syncMainTrackOnPartSwitch = StateStore::GetBool("cmt_sync_main_track", true);
@@ -942,6 +936,7 @@ public:
                 []() {
                     g_mt.itemAutoSelectTrack = !g_mt.itemAutoSelectTrack;
                     StateStore::SetBool("cmt_item_auto_select_track", g_mt.itemAutoSelectTrack, true);
+                    if (g_mt.itemAutoSelectTrack) QueueArrangeSelection();
                 },
                 "📍  点选片段跟随选轨",
                 "🎛️  多轨编辑",
@@ -990,12 +985,19 @@ public:
             if (g_mt.syncMainTrackOnPartSwitch && ms.activeTrack &&
                 ms.activeTrack != g_mt.lastSyncedEditorTrack &&
                 !MidiEditorContext::IsInInternalSync()) {
-                g_mt.lastSyncedEditorTrack = ms.activeTrack;
-                MediaTrack* tr = ms.activeTrack;
-                ReaperBridge::PostUiTask([tr]() {
-                    if (!MidiEditorContext::IsInInternalSync() && SetOnlyTrackSelected) {
+                // 切轨与删轨可能发生在同一帧，执行时再读当前 Take 所在轨。
+                ReaperBridge::RemoveTimerCallback(g_mt.trackTask);
+                g_mt.trackTask = ReaperBridge::ScheduleUiTask(1, [] {
+                    g_mt.trackTask = 0;
+                    const auto current = MidiEditorContext::Snapshot();
+                    const auto project = ProjectContext::Snapshot();
+                    if (!g_mt.enabled.load() || !current.activeTrack || current.projectVersion != project.version ||
+                        MidiEditorContext::IsInInternalSync() || !ProjectContext::IsCurrent(project)) return;
+                    g_mt.lastSyncedEditorTrack = current.activeTrack;
+                    if (SetOnlyTrackSelected && (project.selectedTrackCount != 1 || project.activeTrack != current.activeTrack)) {
                         g_mt.inOwnTrackSync = true;
-                        SetOnlyTrackSelected(tr);
+                        ScopedUndoBlock undo("RMF：跟随 MIDI 活动轨道", project.project);
+                        SetOnlyTrackSelected(current.activeTrack);
                         g_mt.inOwnTrackSync = false;
                     }
                     if (g_mt.soloEditorActive) ApplySoloEditorTargets();
@@ -1009,7 +1011,23 @@ public:
             }
         });
 
-        timerToken_ = ReaperBridge::AddTimerCallback(OnTimerTick);
+        evNotes_ = EventBus::Subscribe("midi_editor.selection_invalidated", [](const EventPayload&) {
+            if (g_mt.enabled.load() && g_mt.clickNoteSwitchesPart)
+                FollowNoteSelection(ProjectContext::Snapshot());
+        });
+        evItems_ = EventBus::Subscribe("project.item_selection_changed", [](const EventPayload&) {
+            QueueArrangeSelection();
+        });
+        evProject_ = EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
+            if (ev.GetBool("project_switched")) {
+                CancelSelectionTasks();
+                RestoreSoloEditorState();
+                g_mt.arrangeSelInitialized = false;
+            }
+            QueueFolderSync();
+        });
+        QueueArrangeSelection();
+        QueueFolderSync();
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
@@ -1029,6 +1047,12 @@ public:
     void OnStateChanged(const StateSnapshot& state) override {
         const bool next = IsEnabledInState(state);
         const bool prev = g_mt.enabled.exchange(next, std::memory_order_acq_rel);
+        if (!next) CancelSelectionTasks();
+        if (!prev && next) {
+            g_mt.arrangeSelInitialized = false;
+            QueueArrangeSelection();
+            QueueFolderSync();
+        }
         if (prev && !next && g_mt.soloEditorActive) {
             ReaperBridge::PostUiTask([]() { RestoreSoloEditorState(); });
         }
@@ -1048,15 +1072,17 @@ public:
         }
         if (evMidiChanged_) { EventBus::Unsubscribe(evMidiChanged_); evMidiChanged_ = 0; }
         if (evFocusChanged_) { EventBus::Unsubscribe(evFocusChanged_); evFocusChanged_ = 0; }
-        if (timerToken_) {
-            ReaperBridge::RemoveTimerCallback(timerToken_);
-            timerToken_ = 0;
-        }
+        EventBus::Unsubscribe(evNotes_);
+        EventBus::Unsubscribe(evItems_);
+        EventBus::Unsubscribe(evProject_);
+        ReaperBridge::RemoveTimerCallback(hookTask_);
+        CancelSelectionTasks();
         HookRegistry::DisableModHooks(Id(), !isProcessTerminating, 300);
     }
 
 private:
-    uint64_t timerToken_ = 0;
+    uint64_t hookTask_ = 0;
+    EventBus::Token evNotes_ = 0, evItems_ = 0, evProject_ = 0;
     EventBus::Token evMidiChanged_ = 0;
     EventBus::Token evFocusChanged_ = 0;
 };

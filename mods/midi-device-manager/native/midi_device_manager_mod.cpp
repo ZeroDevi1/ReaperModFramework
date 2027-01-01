@@ -188,7 +188,8 @@ struct MidiManagerState {
 
     bool autoHotplug = true;
     bool deferWhilePlaying = true;
-    ULONGLONG hotplugDebounceTick = 0;
+    uint64_t hotplugTask = 0;
+    uint64_t activityTimer = 0;
     bool pendingReinitAfterStop = false;
     std::string lastWinMmFingerprint;
     std::string lastStatusBadge;
@@ -199,7 +200,7 @@ struct MidiManagerState {
     std::unordered_set<std::string> knownInputHistory;
     std::unordered_set<std::string> knownOutputHistory;
 
-    int lastRecentEventId = -1;
+    int lastRecentEventId = 0;
     std::string globalLastMidi;
     int scrollY = 0;
     int maxScrollY = 0;
@@ -237,7 +238,7 @@ std::string BuildWinMmFingerprint() {
     return fp;
 }
 
-void RefreshDeviceLists() {
+void RefreshDeviceLists(bool reinitialized = false) {
     using GetNoAliasFn = bool (*)(int, char*, int);
     static GetNoAliasFn getInNoAlias = reinterpret_cast<GetNoAliasFn>(ReaperBridge::GetReaperFunc("GetMIDIInputNameNoAlias"));
     static GetNoAliasFn getOutNoAlias = reinterpret_cast<GetNoAliasFn>(ReaperBridge::GetReaperFunc("GetMIDIOutputNameNoAlias"));
@@ -374,10 +375,11 @@ void RefreshDeviceLists() {
         if (r.online) ++onOut;
         if (r.enabledInReaper) ++enOut;
     }
-    MidiDeviceContext::Update(onIn, enIn, onOut, enOut, g_mm.globalLastMidi, g_mm.lastStatusBadge, false);
+    MidiDeviceContext::Update(onIn, enIn, onOut, enOut, g_mm.globalLastMidi, g_mm.lastStatusBadge, reinitialized);
 }
 
 void ExecuteSafeMidiReinit(const char* reasonBadge) {
+    g_mm.pendingReinitAfterStop = false;
     if (midi_reinit) {
         midi_reinit();
     }
@@ -387,10 +389,7 @@ void ExecuteSafeMidiReinit(const char* reasonBadge) {
     g_mm.lastWinMmFingerprint = BuildWinMmFingerprint();
     g_mm.lastStatusBadge = reasonBadge ? reasonBadge : "已重载 MIDI";
     g_mm.lastStatusTick = GetTickCount64();
-    RefreshDeviceLists();
-    const MidiDeviceSnapshot snap = MidiDeviceContext::Snapshot();
-    MidiDeviceContext::Update(snap.onlineInputs, snap.enabledInputs, snap.onlineOutputs, snap.enabledOutputs,
-                              g_mm.globalLastMidi, g_mm.lastStatusBadge, true);
+    RefreshDeviceLists(true);
     if (g_mm.panelHwnd && IsWindow(g_mm.panelHwnd) && IsWindowVisible(g_mm.panelHwnd)) {
         InvalidateRect(g_mm.panelHwnd, nullptr, FALSE);
     }
@@ -409,6 +408,7 @@ void PollLiveMidiActivity() {
     if (!MIDI_GetRecentInputEvent) return;
     const ULONGLONG now = GetTickCount64();
     bool anyUpdate = false;
+    const int previousId = g_mm.lastRecentEventId;
 
     for (int idx = 0; idx < 16; ++idx) {
         char buf[64]{};
@@ -418,18 +418,21 @@ void PollLiveMidiActivity() {
         double projPos = 0.0;
         int loopCnt = 0;
         const int evtId = MIDI_GetRecentInputEvent(idx, buf, &sz, &ts, &devIdx, &projPos, &loopCnt);
-        if (evtId <= 0) break;
-        if (idx == 0) {
-            if (evtId == g_mm.lastRecentEventId) break;
-            g_mm.lastRecentEventId = evtId;
-        }
+        if (evtId == 0 || evtId == previousId) break;
+        if (idx == 0) g_mm.lastRecentEventId = evtId;
         if (sz <= 0) continue;
 
         const std::string summary = FormatMidiMessageShort(reinterpret_cast<const unsigned char*>(buf), sz);
         if (!summary.empty()) {
-            if (idx == 0) g_mm.globalLastMidi = summary;
+            if (idx == 0 && g_mm.globalLastMidi != summary) {
+                g_mm.globalLastMidi = summary;
+                MidiDeviceContext::SetLastInput(summary);
+                anyUpdate = true;
+            }
             for (auto& r : g_mm.inputs) {
-                if (r.reaperDevIdx == devIdx) {
+                if (r.reaperDevIdx == (devIdx & 0xFFFF)) {
+                    // 历史按新到旧返回，保留同一设备本轮最新一条。
+                    if (r.lastActivityTick == now) break;
                     r.lastActivityTick = now;
                     r.lastEventSummary = summary;
                     anyUpdate = true;
@@ -439,14 +442,16 @@ void PollLiveMidiActivity() {
         }
     }
 
-    // 脉冲灯淡出阶段也需要刷新
-    if (!anyUpdate) {
-        for (const auto& r : g_mm.inputs) {
-            if (r.lastActivityTick != 0 && now - r.lastActivityTick < 520) {
-                anyUpdate = true;
-                break;
-            }
+    // 信号灯只有亮、灭两态，到期时重绘一次。
+    for (auto& r : g_mm.inputs) {
+        if (r.lastActivityTick && now - r.lastActivityTick >= 360) {
+            r.lastActivityTick = 0;
+            anyUpdate = true;
         }
+    }
+    if (g_mm.lastStatusTick && now - g_mm.lastStatusTick >= 4000) {
+        g_mm.lastStatusTick = 0;
+        anyUpdate = true;
     }
     if (anyUpdate && g_mm.panelHwnd && IsWindow(g_mm.panelHwnd) && IsWindowVisible(g_mm.panelHwnd)) {
         InvalidateRect(g_mm.panelHwnd, nullptr, FALSE);
@@ -698,7 +703,13 @@ void PaintManagerPanel(HWND hwnd) {
     EndPaint(hwnd, &ps);
 }
 
+void StopActivityTimer() {
+    ReaperBridge::RemoveTimerCallback(g_mm.activityTimer);
+    g_mm.activityTimer = 0;
+}
+
 void CloseMidiPanel() {
+    StopActivityTimer();
     HWND h = g_mm.panelHwnd;
     if (!h) return;
     g_mm.panelHwnd = nullptr;
@@ -742,11 +753,13 @@ LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     case HitKind::ToggleAutoHotplug:
                         g_mm.autoHotplug = !g_mm.autoHotplug;
                         StateStore::SetBool("midi_mgr_auto_hotplug", g_mm.autoHotplug, true);
+                        StateStore::NotifyListeners();
                         InvalidateRect(hwnd, nullptr, FALSE);
                         return 0;
                     case HitKind::ToggleDeferWhilePlay:
                         g_mm.deferWhilePlaying = !g_mm.deferWhilePlaying;
                         StateStore::SetBool("midi_mgr_defer_play", g_mm.deferWhilePlaying, true);
+                        StateStore::NotifyListeners();
                         InvalidateRect(hwnd, nullptr, FALSE);
                         return 0;
                     case HitKind::BtnResetAllMidi:
@@ -839,6 +852,7 @@ LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
         case WM_DESTROY:
             if (g_mm.panelHwnd == hwnd) {
+                StopActivityTimer();
                 g_mm.panelHwnd = nullptr;
                 g_mm.docked = false;
                 g_mm.draggingScroll = false;
@@ -850,12 +864,35 @@ LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+void CheckHotplug() {
+    g_mm.hotplugTask = 0;
+    if (!g_modEnabled.load(std::memory_order_acquire) || !g_mm.autoHotplug) return;
+    g_mm.pendingReinitAfterStop = false;
+    if (BuildWinMmFingerprint() == g_mm.lastWinMmFingerprint) return;
+    const auto transport = ProjectContext::Snapshot();
+    if (g_mm.deferWhilePlaying && (transport.isPlaying || transport.isRecording)) {
+        g_mm.pendingReinitAfterStop = true;
+        g_mm.lastStatusBadge = "待停止后重载 MIDI";
+        g_mm.lastStatusTick = GetTickCount64();
+        if (g_mm.panelHwnd) InvalidateRect(g_mm.panelHwnd, nullptr, FALSE);
+        return;
+    }
+    ExecuteSafeMidiReinit("热插拔已自动重连");
+}
+
+void CancelHotplug() {
+    ReaperBridge::RemoveTimerCallback(g_mm.hotplugTask);
+    g_mm.hotplugTask = 0;
+    g_mm.pendingReinitAfterStop = false;
+}
+
 // 零轮询系统设备插拔消息窗口
 LRESULT CALLBACK WatcherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_DEVICECHANGE) {
         if (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE || wParam == DBT_DEVNODES_CHANGED) {
             if (g_modEnabled.load(std::memory_order_acquire) && g_mm.autoHotplug) {
-                g_mm.hotplugDebounceTick = GetTickCount64() + 600;
+                CancelHotplug();
+                g_mm.hotplugTask = ReaperBridge::ScheduleUiTask(600, CheckHotplug);
             }
         }
     }
@@ -927,6 +964,12 @@ void OpenOrTogglePanel(bool forceShow = false) {
             ReaperBridge::SelfInstance(),
             nullptr);
         if (!g_mm.panelHwnd) return;
+        g_mm.activityTimer = ReaperBridge::AddTimerCallback([] {
+            const HWND panel = g_mm.panelHwnd;
+            if (g_modEnabled.load(std::memory_order_acquire) && panel && IsWindowVisible(panel) && !IsIconic(panel)) {
+                PollLiveMidiActivity();
+            }
+        });
         ApplyDarkChrome(g_mm.panelHwnd);
         if (DockWindowAddEx) {
             DockWindowAddEx(g_mm.panelHwnd, "MIDI 设备管理", kDockIdent, true);
@@ -950,42 +993,6 @@ void OpenOrTogglePanel(bool forceShow = false) {
         else SetForegroundWindow(g_mm.panelHwnd);
         StateStore::SetBool("midi_mgr_open", true, true);
         InvalidateRect(g_mm.panelHwnd, nullptr, FALSE);
-    }
-}
-
-void OnTimerTick() {
-    if (!g_modEnabled.load(std::memory_order_acquire)) return;
-    const ULONGLONG now = GetTickCount64();
-
-    // 1. 热插拔防抖到期处理
-    if (g_mm.hotplugDebounceTick != 0 && now >= g_mm.hotplugDebounceTick) {
-        g_mm.hotplugDebounceTick = 0;
-        const std::string curFp = BuildWinMmFingerprint();
-        if (curFp != g_mm.lastWinMmFingerprint) {
-            const int ps = ProjectContext::LivePlayState(nullptr);
-            const bool busyTransport = (ps & 5) != 0; // playing or recording
-            if (g_mm.deferWhilePlaying && busyTransport) {
-                g_mm.pendingReinitAfterStop = true;
-                g_mm.lastStatusBadge = "待停止后重载 MIDI";
-                g_mm.lastStatusTick = now;
-            } else {
-                ExecuteSafeMidiReinit("热插拔已自动重连");
-            }
-        }
-    }
-
-    // 2. 延后到停止播放/录音后的自动重连
-    if (g_mm.pendingReinitAfterStop) {
-        const int ps = ProjectContext::LivePlayState(nullptr);
-        if ((ps & 5) == 0) {
-            g_mm.pendingReinitAfterStop = false;
-            ExecuteSafeMidiReinit("热插拔已自动重连");
-        }
-    }
-
-    // 3. 仅在面板可见时刷新实时 MIDI 信号灯（关闭时 0% 额外开销）
-    if (g_mm.panelHwnd && IsWindow(g_mm.panelHwnd) && IsWindowVisible(g_mm.panelHwnd) && !IsIconic(g_mm.panelHwnd)) {
-        PollLiveMidiActivity();
     }
 }
 
@@ -1044,17 +1051,12 @@ public:
             ++actions;
         }
 
-        // 订阅共享走带事件：停止播放/录音瞬间零延迟触发挂起的热插拔重载
+        // 停播事件只负责唤醒，真正执行前再次核对硬件及走带状态。
         evTransport_ = EventBus::Subscribe("project.transport_changed", [](const EventPayload& ev) {
-            if (!g_mm.pendingReinitAfterStop) return;
-            const int ps = ev.GetInt("play_state", 0);
-            if ((ps & 5) == 0) {
-                g_mm.pendingReinitAfterStop = false;
-                ReaperBridge::PostUiTask([]() { ExecuteSafeMidiReinit("热插拔已自动重连"); });
+            if (g_mm.pendingReinitAfterStop && !g_mm.hotplugTask && (ev.GetInt("play_state") & 5) == 0) {
+                g_mm.hotplugTask = ReaperBridge::ScheduleUiTask(1, CheckHotplug);
             }
         });
-
-        timerToken_ = ReaperBridge::AddTimerCallback(OnTimerTick);
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
@@ -1080,6 +1082,11 @@ public:
         const bool prev = g_modEnabled.exchange(next, std::memory_order_acq_rel);
         g_mm.autoHotplug = state.GetBool("midi_mgr_auto_hotplug", true);
         g_mm.deferWhilePlaying = state.GetBool("midi_mgr_defer_play", true);
+        if (!next || !g_mm.autoHotplug) {
+            CancelHotplug();
+        } else if (g_mm.pendingReinitAfterStop && !g_mm.deferWhilePlaying && !g_mm.hotplugTask) {
+            g_mm.hotplugTask = ReaperBridge::ScheduleUiTask(1, CheckHotplug);
+        }
         if (prev != next && !next) {
             CloseMidiPanel();
         }
@@ -1087,10 +1094,8 @@ public:
 
     void Shutdown(bool /*isProcessTerminating*/) override {
         if (evTransport_) { EventBus::Unsubscribe(evTransport_); evTransport_ = 0; }
-        if (timerToken_) {
-            ReaperBridge::RemoveTimerCallback(timerToken_);
-            timerToken_ = 0;
-        }
+        CancelHotplug();
+        StopActivityTimer();
         StopDeviceWatcher();
         if (g_mm.panelHwnd && IsWindow(g_mm.panelHwnd)) {
             if (g_mm.docked && DockWindowRemove) {
@@ -1104,7 +1109,6 @@ public:
     }
 
 private:
-    uint64_t timerToken_ = 0;
     EventBus::Token evTransport_ = 0;
 };
 

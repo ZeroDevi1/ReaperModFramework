@@ -81,6 +81,7 @@
 #define REAPERAPI_WANT_GetMediaSourceParent
 #define REAPERAPI_WANT_GetMediaSourceType
 #define REAPERAPI_WANT_GetMediaTrackInfo_Value
+#define REAPERAPI_WANT_ValidatePtr2
 #define REAPERAPI_WANT_GetMIDIInputName
 #define REAPERAPI_WANT_GetMIDIOutputName
 #define REAPERAPI_WANT_GetNumMIDIInputs
@@ -131,6 +132,7 @@
 #define REAPERAPI_WANT_MIDI_DisableSort
 #define REAPERAPI_WANT_MIDI_EnumSelNotes
 #define REAPERAPI_WANT_MIDI_GetCC
+#define REAPERAPI_WANT_MIDI_GetHash
 #define REAPERAPI_WANT_MIDI_GetGrid
 #define REAPERAPI_WANT_MIDI_GetNote
 #define REAPERAPI_WANT_MIDI_GetPPQPosFromProjTime

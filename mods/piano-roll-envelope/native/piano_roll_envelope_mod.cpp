@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <commctrl.h>
 #include <cstdio>
@@ -14,13 +13,10 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
-#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -226,9 +222,6 @@ int g_hoverPointIdx = -1;
 int g_hoverSegIdx = -1;
 int g_hoverSelZone = 0; // 0=无, 1=选中带内部(整体移动/Alt复制), 2=顶部居中手柄(纯垂直整体移动)
 
-ReaProject* g_lastProject = nullptr;
-ULONGLONG g_lastTickMs = 0;
-
 void* g_badgeFont = nullptr;
 int g_badgeFontPx = 0;
 
@@ -276,12 +269,7 @@ void ReleaseBadgeFont() noexcept {
 }
 
 std::string GetTrackGuidStr(MediaTrack* track) {
-    if (!track || !GetTrackGUID || !guidToString) return {};
-    GUID* g = GetTrackGUID(track);
-    if (!g) return {};
-    char buf[64] = {};
-    guidToString(g, buf);
-    return std::string(buf);
+    return ProjectContext::TrackGuid(track);
 }
 
 const char* CommonCcChineseName(int cc) noexcept {
@@ -336,12 +324,9 @@ void InvalidateAllKnownEditors() noexcept {
         if (rec.midiViewHwnd && IsWindow(rec.midiViewHwnd)) InvalidateRect(rec.midiViewHwnd, nullptr, FALSE);
         if (rec.pianoViewHwnd && IsWindow(rec.pianoViewHwnd)) InvalidateRect(rec.pianoViewHwnd, nullptr, FALSE);
     }
-    if (MIDIEditor_GetActive) {
-        if (HWND ed = MIDIEditor_GetActive(); ed && IsWindow(ed)) {
-            if (HWND mv = GetDlgItem(ed, 1001)) InvalidateRect(mv, nullptr, FALSE);
-            if (HWND pv = GetDlgItem(ed, 1003)) InvalidateRect(pv, nullptr, FALSE);
-        }
-    }
+    const auto ms = MidiEditorContext::Snapshot();
+    if (ms.midiViewHwnd && IsWindow(ms.midiViewHwnd)) InvalidateRect(ms.midiViewHwnd, nullptr, FALSE);
+    if (ms.pianoViewHwnd && IsWindow(ms.pianoViewHwnd)) InvalidateRect(ms.pianoViewHwnd, nullptr, FALSE);
 }
 
 // ============================================================================
@@ -775,43 +760,12 @@ TrackEnvelope* EnsureReaControlMidiEnvelopeForCc(MediaTrack* track, int ccNum) {
 // ============================================================================
 // 通道解析：判断某 (track, laneType) 是普通原生通道还是原生包络通道
 // ============================================================================
-struct RawCcCacheEntry {
-    MediaItem_Take* take = nullptr;
-    int ccTotalCount = -1;
-    std::array<uint8_t, 128> hasCc{};
-};
-RawCcCacheEntry g_rawCcCache;
-
-bool TakeHasRawCcEvents(MediaItem_Take* take, int ccNum) noexcept {
-    if (!take || ccNum < 0 || ccNum > 127 || !MIDI_CountEvts || !MIDI_GetCC) return false;
-    int noteCnt = 0, ccCnt = 0, textCnt = 0;
-    MIDI_CountEvts(take, &noteCnt, &ccCnt, &textCnt);
-    if (ccCnt <= 0) return false;
-    if (g_rawCcCache.take != take || g_rawCcCache.ccTotalCount != ccCnt) {
-        g_rawCcCache.take = take;
-        g_rawCcCache.ccTotalCount = ccCnt;
-        g_rawCcCache.hasCc.fill(0);
-        const int cap = (std::min)(ccCnt, 20000);
-        for (int i = 0; i < cap; ++i) {
-            bool sel = false, muted = false;
-            double ppq = 0.0;
-            int chanmsg = 0, chan = 0, msg2 = 0, msg3 = 0;
-            if (MIDI_GetCC(take, i, &sel, &muted, &ppq, &chanmsg, &chan, &msg2, &msg3)) {
-                if (!muted && chanmsg == 0xB0 && msg2 >= 0 && msg2 <= 127) {
-                    g_rawCcCache.hasCc[static_cast<size_t>(msg2)] = 1;
-                }
-            }
-        }
-    }
-    return g_rawCcCache.hasCc[static_cast<size_t>(ccNum)] != 0;
-}
-
-ResolvedLaneEnv ResolveLaneEnvelope(MediaTrack* track, int laneType, MediaItem_Take* take = nullptr) {
+ResolvedLaneEnv ResolveLaneEnvelope(MediaTrack* track, int laneType, MediaItem_Take* take = nullptr,
+                                    const std::string* knownGuid = nullptr) {
     ResolvedLaneEnv res;
     if (!g_modEnabled || !track) return res;
 
-    const std::string guid = GetTrackGuidStr(track);
-    const LaneKey key{guid, laneType};
+    const LaneKey key{knownGuid ? *knownGuid : GetTrackGuidStr(track), laneType};
 
     // 1. 显式绑定优先（支持 Volume / Pan / 任意 FX 参数 / ReaControlMIDI）
     auto it = g_explicitBindings.find(key);
@@ -838,7 +792,7 @@ ResolvedLaneEnv ResolveLaneEnvelope(MediaTrack* track, int laneType, MediaItem_T
         TrackEnvelope* existingEnv = FindExistingCcEnvelopeOnTrack(track, laneType);
         // 若轨道尚未建立该 CC 的稀疏包络，但当前 MIDI Take 已经自带原生 MIDI CC（如外部导入的 CC64 延音踏板），
         // 绝不画空白包络将其盖住，直接透传 REAPER 原生 CC 显示与编辑（仍可随时右键一键转稀疏包络）！
-        if (!existingEnv && take && TakeHasRawCcEvents(take, laneType)) {
+        if (!existingEnv && take && MidiEditorContext::Controllers(take)->controllers.test(static_cast<size_t>(laneType))) {
             return res;
         }
         res.isEnvelopeLane = true;
@@ -857,6 +811,7 @@ ResolvedLaneEnv ResolveLaneEnvelope(MediaTrack* track, int laneType, MediaItem_T
 // ============================================================================
 void SaveProjectBindings() {
     if (!SetProjExtState) return;
+    ScopedUndoBlock undo("RMF：更新包络通道设置");
     SetProjExtState(nullptr, "RMF_PIANO_ROLL_ENV", "auto_cc", g_autoMapCcToEnvelope ? "1" : "0");
     SetProjExtState(nullptr, "RMF_PIANO_ROLL_ENV", "tool", std::to_string(static_cast<int>(g_activeTool)).c_str());
 
@@ -887,6 +842,11 @@ void LoadProjectBindings() {
     g_explicitBindings.clear();
     g_optedOutRawCcLanes.clear();
     g_domainCache.clear();
+    g_autoMapCcToEnvelope = true;
+    g_activeTool = EnvTool::Select;
+    g_snapQN = 0.25;
+    g_parabolaTension = 0.55;
+    g_wavePeriodQN = 1.0;
     if (!GetProjExtState) return;
 
     char buf[256] = {};
@@ -1282,6 +1242,7 @@ void ConvertTakeCcToSparseEnvelope(void* editor, int ccNum) {
             MIDI_DeleteCC(take, *it);
         }
         if (MIDI_Sort) MIDI_Sort(take);
+        MidiEditorContext::InvalidateControllers(take);
     }
     if (TrackList_AdjustWindows) TrackList_AdjustWindows(false);
     if (UpdateArrange) UpdateArrange();
@@ -1317,7 +1278,7 @@ void DrawLiceRectOutline(void* bmp, int x, int y, int w, int h, uint32_t color, 
     g_lice.lineInt(bmp, x, y + h - 1, x, y, color, alpha, 0, false);
 }
 
-SelectedSpan ComputeSelectedSpan(void* editor, const std::vector<EnvPointData>& pts) {
+SelectedSpan ComputeSelectedSpan(void* editor, const std::vector<EnvPointData>& pts, bool collectPoints = true) {
     SelectedSpan span;
     for (const auto& p : pts) {
         if (!p.selected) continue;
@@ -1328,7 +1289,7 @@ SelectedSpan ComputeSelectedSpan(void* editor, const std::vector<EnvPointData>& 
             span.minT = (std::min)(span.minT, p.time);
             span.maxT = (std::max)(span.maxT, p.time);
         }
-        span.points.push_back(p);
+        if (collectPoints) span.points.push_back(p);
         ++span.count;
     }
     if (span.count > 0) {
@@ -1431,9 +1392,10 @@ void RenderNativeEnvelopeLane(
         const EnvelopeDomain dom = GetEnvelopeDomainCached(laneEnv.env, false);
 
         // 4a. Cubase 风格选中点高亮垂直带 + 顶部居中垂直移动手柄（选区清晰醒目，带内任意处可整体拖动或 Alt+拖复制）
-        if (CountEnvelopePoints && GetEnvelopePoint) {
-            const auto allPts = ReadEnvelopePoints(laneEnv.env, dom);
-            const SelectedSpan sel = ComputeSelectedSpan(editor, allPts);
+        // 选区、悬停和节点共享本次绘制的点集，拖动时仍读取宿主最新状态。
+        const auto allPts = ReadEnvelopePoints(laneEnv.env, dom);
+        if (!allPts.empty()) {
+            const SelectedSpan sel = ComputeSelectedSpan(editor, allPts, false);
             if (sel.count >= 2) {
                 const int bx0 = std::clamp(sel.minX - 2, 0, viewW - 1);
                 const int bx1 = std::clamp(sel.maxX + 2, 0, viewW - 1);
@@ -1443,11 +1405,13 @@ void RenderNativeEnvelopeLane(
                     g_lice.lineInt(liceBmp, bx1, y0, bx1, y1 - 1, LiceRgb(255, 255, 255), 0.90f, 0, false);
                     // 顶部居中手柄（仿 Cubase `- - - -` 抓手：拖拽即可纯垂直整体抬升/压低选中区间）
                     const int midX = (bx0 + bx1) / 2;
-                    const int hx0 = std::clamp(midX - 15, bx0 + 2, viewW - 2);
-                    const int hx1 = std::clamp(midX + 15, hx0 + 4, (std::min)(bx1 - 2, viewW - 1));
-                    g_lice.fillRect(liceBmp, hx0, y0 + 1, hx1 - hx0, 5, LiceRgb(58, 66, 78), 0.92f, 0);
-                    for (int gx = hx0 + 4; gx <= hx1 - 5; gx += 6) {
-                        g_lice.fillRect(liceBmp, gx, y0 + 3, 3, 2, LiceRgb(242, 246, 250), 0.95f, 0);
+                    if (bx1 - bx0 >= 8) {
+                        const int hx0 = (std::max)(midX - 15, bx0 + 2);
+                        const int hx1 = (std::min)(midX + 15, bx1 - 2);
+                        g_lice.fillRect(liceBmp, hx0, y0 + 1, hx1 - hx0, 5, LiceRgb(58, 66, 78), 0.92f, 0);
+                        for (int gx = hx0 + 4; gx <= hx1 - 5; gx += 6) {
+                            g_lice.fillRect(liceBmp, gx, y0 + 3, 3, 2, LiceRgb(242, 246, 250), 0.95f, 0);
+                        }
                     }
                 }
             }
@@ -1482,20 +1446,18 @@ void RenderNativeEnvelopeLane(
         }
 
         // 悬停线段高亮（原生 REAPER 反馈：提示可直接上下拖拽线段或 Alt+拖弯曲）
-        if (g_hoverEditor == editor && g_hoverLaneIdx == laneIdx && g_hoverSegIdx >= 0 &&
-            CountEnvelopePoints && GetEnvelopePoint) {
-            const int ptCount = CountEnvelopePoints(laneEnv.env);
-            if (g_hoverSegIdx + 1 < ptCount) {
-                double tA = 0, vA = 0, tnA = 0, tB = 0, vB = 0, tnB = 0;
-                int shA = 0, shB = 0;
-                bool sA = false, sB = false;
-                if (GetEnvelopePoint(laneEnv.env, g_hoverSegIdx, &tA, &vA, &shA, &tnA, &sA) &&
-                    GetEnvelopePoint(laneEnv.env, g_hoverSegIdx + 1, &tB, &vB, &shB, &tnB, &sB)) {
+        if (g_hoverEditor == editor && g_hoverLaneIdx == laneIdx && g_hoverSegIdx >= 0) {
+            const size_t i = static_cast<size_t>(g_hoverSegIdx);
+            if (i + 1 < allPts.size()) {
+                const auto& a = allPts[i];
+                const auto& b = allPts[i + 1];
+                if (a.index == g_hoverSegIdx && b.index == g_hoverSegIdx + 1) {
+                    const double tA = a.time, tB = b.time, tnA = a.tension;
+                    const int shA = a.shape;
                     const int xA = static_cast<int>(std::round(EditorProjTimeToX(editor, tA)));
                     const int xB = static_cast<int>(std::round(EditorProjTimeToX(editor, tB)));
                     const int segs = std::clamp(std::abs(xB - xA) / 4, 2, 48);
-                    const double nA = RawToNorm(dom, vA);
-                    const double nB = RawToNorm(dom, vB);
+                    const double nA = a.norm, nB = b.norm;
                     int pX = xA;
                     int pY = std::clamp(static_cast<int>(std::round(NormToLaneY(nA, rc))), y0 + 2, y1 - 2);
                     const uint32_t colSegHi = LiceRgb(16, 178, 108);
@@ -1514,30 +1476,24 @@ void RenderNativeEnvelopeLane(
             }
         }
 
-        if (CountEnvelopePoints && GetEnvelopePoint) {
-            const int ptCount = CountEnvelopePoints(laneEnv.env);
-            for (int i = 0; i < ptCount; ++i) {
-                double ptTime = 0.0, rawVal = 0.0, tension = 0.0;
-                int shape = 0;
-                bool selected = false;
-                if (!GetEnvelopePoint(laneEnv.env, i, &ptTime, &rawVal, &shape, &tension, &selected)) continue;
-                const int px = static_cast<int>(std::round(EditorProjTimeToX(editor, ptTime)));
-                if (px < -6 || px > viewW + 6) continue;
-                const int py = std::clamp(static_cast<int>(std::round(NormToLaneY(RawToNorm(dom, rawVal), rc))), y0 + 3, y1 - 3);
-                const bool hovered = (g_hoverEditor == editor && g_hoverLaneIdx == laneIdx && g_hoverPointIdx == i);
-                // 原生 REAPER 圆润节点风格（未选中实心绿点，选中/悬停白心亮环）
-                const uint32_t edgeCol = (selected || hovered) ? LiceRgb(16, 128, 78) : LiceRgb(20, 112, 68);
-                const uint32_t fillCol = selected ? LiceRgb(255, 255, 255) : (hovered ? LiceRgb(236, 253, 245) : LiceRgb(32, 160, 96));
-                if (selected || hovered) {
-                    g_lice.fillRect(liceBmp, px - 3, py - 2, 7, 5, edgeCol, 1.0f, 0);
-                    g_lice.fillRect(liceBmp, px - 2, py - 3, 5, 7, edgeCol, 1.0f, 0);
-                    g_lice.fillRect(liceBmp, px - 2, py - 1, 5, 3, fillCol, 1.0f, 0);
-                    g_lice.fillRect(liceBmp, px - 1, py - 2, 3, 5, fillCol, 1.0f, 0);
-                } else {
-                    g_lice.fillRect(liceBmp, px - 2, py - 1, 5, 3, edgeCol, 1.0f, 0);
-                    g_lice.fillRect(liceBmp, px - 1, py - 2, 3, 5, edgeCol, 1.0f, 0);
-                    g_lice.fillRect(liceBmp, px - 1, py - 1, 3, 3, fillCol, 1.0f, 0);
-                }
+        for (const auto& point : allPts) {
+            const int px = static_cast<int>(std::round(EditorProjTimeToX(editor, point.time)));
+            if (px < -6 || px > viewW + 6) continue;
+            const int py = std::clamp(static_cast<int>(std::round(NormToLaneY(point.norm, rc))), y0 + 3, y1 - 3);
+            const bool selected = point.selected;
+            const bool hovered = (g_hoverEditor == editor && g_hoverLaneIdx == laneIdx && g_hoverPointIdx == point.index);
+            // 原生 REAPER 圆润节点风格（未选中实心绿点，选中/悬停白心亮环）
+            const uint32_t edgeCol = (selected || hovered) ? LiceRgb(16, 128, 78) : LiceRgb(20, 112, 68);
+            const uint32_t fillCol = selected ? LiceRgb(255, 255, 255) : (hovered ? LiceRgb(236, 253, 245) : LiceRgb(32, 160, 96));
+            if (selected || hovered) {
+                g_lice.fillRect(liceBmp, px - 3, py - 2, 7, 5, edgeCol, 1.0f, 0);
+                g_lice.fillRect(liceBmp, px - 2, py - 3, 5, 7, edgeCol, 1.0f, 0);
+                g_lice.fillRect(liceBmp, px - 2, py - 1, 5, 3, fillCol, 1.0f, 0);
+                g_lice.fillRect(liceBmp, px - 1, py - 2, 3, 5, fillCol, 1.0f, 0);
+            } else {
+                g_lice.fillRect(liceBmp, px - 2, py - 1, 5, 3, edgeCol, 1.0f, 0);
+                g_lice.fillRect(liceBmp, px - 1, py - 2, 3, 5, edgeCol, 1.0f, 0);
+                g_lice.fillRect(liceBmp, px - 1, py - 1, 3, 3, fillCol, 1.0f, 0);
             }
         }
     } else {
@@ -3231,8 +3187,9 @@ void DrawLanes(void* editor, void* liceBmp, int w, const std::vector<Lane>& lane
         return;
     }
 
+    const auto guid = ProjectContext::TrackGuid(track);
     for (const auto& [index, type, top, height] : lanes) {
-        auto env = ResolveLaneEnvelope(track, type, take);
+        auto env = ResolveLaneEnvelope(track, type, take, &guid);
         if (env.isEnvelopeLane)
             RenderNativeEnvelopeLane(editor, liceBmp, w, index, top, height, item, env);
     }
@@ -3325,19 +3282,6 @@ void SelectToolAndNotify(EnvTool tool) {
     InvalidateAllKnownEditors();
 }
 
-void OnLightweightTimerTick() {
-    const ULONGLONG now = GetTickCount64();
-    if (g_lastTickMs != 0 && now - g_lastTickMs < 250) return;
-    g_lastTickMs = now;
-
-    const ProjectSnapshot ps = ProjectContext::Snapshot();
-    if (ps.project != g_lastProject) {
-        g_lastProject = ps.project;
-        LoadProjectBindings();
-        InvalidateAllKnownEditors();
-    }
-}
-
 // ============================================================================
 // Mod 类实现与自注册
 // ============================================================================
@@ -3352,7 +3296,6 @@ public:
         ModActivationResult res;
         int actions = 0;
 
-        g_lastProject = ProjectContext::Snapshot().project;
         LoadProjectBindings();
         PhraseContext::expression = [](MediaTrack* track, int cc) {
             return ResolveLaneEnvelope(track, cc).env;
@@ -3433,18 +3376,26 @@ public:
         regMidiTool("RMF_PRE_MIDI_TOOL_SQUARE", "RMF 包络工具：方波", EnvTool::Square);
         regMidiTool("RMF_PRE_MIDI_TOOL_ERASE", "RMF 包络工具：擦除", EnvTool::Erase);
 
-        projectStateToken_ = EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
-            if (ev.GetBool("project_switched", false)) {
-                ReaperBridge::PostUiTask([]() {
-                    g_lastProject = ProjectContext::Snapshot().project;
-                    LoadProjectBindings();
-                    InvalidateAllKnownEditors();
-                });
-            }
+        actionToken_ = EventBus::Subscribe("midi_editor.action_completed", [](const EventPayload&) {
+            if (g_modEnabled) InvalidateAllKnownEditors();
         });
-
-        timerToken_ = ReaperBridge::AddTimerCallback([]() {
-            OnLightweightTimerTick();
+        fxToken_ = EventBus::Subscribe("project.fx_display_changed", [](const EventPayload& ev) {
+            if (!ev.GetBool("profiles_changed")) return;
+            g_domainCache.clear();
+            if (g_modEnabled) InvalidateAllKnownEditors();
+        });
+        projectStateToken_ = EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
+            const bool switched = ev.GetBool("project_switched", false);
+            if (switched || (g_drag.env && !ValidatePtr2(nullptr, g_drag.env, "TrackEnvelope*"))) {
+                const HWND captured = g_drag.midiViewHwnd;
+                g_drag = {};
+                if (captured && GetCapture() == captured) ReleaseCapture();
+            }
+            if (switched) {
+                g_hoverEditor = nullptr;
+                LoadProjectBindings();
+                InvalidateAllKnownEditors();
+            }
         });
 
         SettingsUi::RegisterSection(SettingsSection{
@@ -3475,10 +3426,8 @@ public:
 
     void Shutdown(bool isProcessTerminating) override {
         PhraseContext::expression = nullptr;
-        if (timerToken_) {
-            ReaperBridge::RemoveTimerCallback(timerToken_);
-            timerToken_ = 0;
-        }
+        EventBus::Unsubscribe(actionToken_);
+        EventBus::Unsubscribe(fxToken_);
         if (projectStateToken_) {
             EventBus::Unsubscribe(projectStateToken_);
             projectStateToken_ = 0;
@@ -3506,7 +3455,8 @@ public:
     }
 
 private:
-    uint64_t timerToken_ = 0;
+    EventBus::Token actionToken_ = 0;
+    EventBus::Token fxToken_ = 0;
     EventBus::Token projectStateToken_ = 0;
 };
 

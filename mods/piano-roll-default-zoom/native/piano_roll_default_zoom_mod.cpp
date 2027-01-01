@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -162,6 +163,7 @@ int ReadInt(std::string_view line, int column) {
 
 // SDK 没有行高查询。仅在打开时读取活动 Take 的视图参数，不回写 Item Chunk。
 PianoLayout ReadLayout(MediaItem* item, int takeIndex, std::string& buffer, bool readLanes) {
+    if (buffer.empty()) buffer.resize(65536);
     size_t length;
     for (;;) {
         if (GetItemStateChunk(item, buffer.data(), static_cast<int>(buffer.size()), false) &&
@@ -211,13 +213,13 @@ struct LayoutKey {
 LayoutKey CurrentLayout(const MidiEditorSnapshot& ms, const RECT& rect) {
     LayoutKey key{ms.midiViewHwnd, ms.activeTake, rect.right, rect.bottom,
                   static_cast<int>(QueryWindowDpi(ms.editorHwnd)), {ms.activeTake}, {}};
-    if (!MIDIEditor_EnumTakes) return key;
-    for (int i = 0; auto* take = MIDIEditor_EnumTakes(ms.editorHwnd, i, true); ++i) {
-        if (take != ms.activeTake) key.editable.push_back(take);
+    if (ms.visibleTakeCount <= 1 && ms.editableTakeCount <= 1) return key;
+    std::unordered_set<MediaItem_Take*> included{ms.activeTake};
+    for (auto* take : MidiEditorContext::EditableTakes()) {
+        if (included.insert(take).second) key.editable.push_back(take);
     }
-    for (int i = 0; auto* take = MIDIEditor_EnumTakes(ms.editorHwnd, i, false); ++i) {
-        if (std::find(key.editable.begin(), key.editable.end(), take) == key.editable.end())
-            key.references.push_back(take);
+    for (auto* take : MidiEditorContext::VisibleTakes()) {
+        if (included.insert(take).second) key.references.push_back(take);
     }
     return key;
 }
@@ -322,6 +324,7 @@ struct Opening {
     HWND editor = nullptr, view = nullptr, piano = nullptr;
     ULONGLONG started = 0, stableSince = 0, nextCheck = 0;
     LayoutKey key;
+    std::string chunkBuffer;
     Bounds bounds;
     int passes = 0, fittedRow = 0;
     bool cancelled = false, preparing = false, paintDeferred = false;
@@ -529,6 +532,11 @@ void FitOnOpen() {
         !MIDI_GetProjQNFromPPQPos || !TimeMap2_timeToQN || !TimeMap2_QNToTime) return StopFit();
     if (now < g_open.nextCheck || MidiEditorContext::IsInInternalSync()) return;
 
+    const auto project = ProjectContext::Snapshot();
+    if (!ProjectContext::IsCurrent(project)) return;
+    if (g_open.passes || MidiEditorContext::Snapshot().projectVersion != project.version)
+        MidiEditorContext::RefreshTakes();
+    if (g_open.editor != editor || g_open.cancelled) return;
     const auto ms = MidiEditorContext::Snapshot();
     if (ms.editorHwnd != editor || ms.mode != MidiViewMode::PianoRoll || !ms.activeTake ||
         !ms.activeItem || MIDIEditor_GetTake(editor) != ms.activeTake) return;
@@ -558,7 +566,7 @@ void FitOnOpen() {
     const auto live = NativeMidiLaneRegistry::EndViewportMeasurement(editor);
     if (g_open.cancelled || MIDIEditor_GetTake(editor) != ms.activeTake) return StopFit();
     const int index = static_cast<int>(GetMediaItemTakeInfo_Value(ms.activeTake, "IP_TAKENUMBER"));
-    std::string buffer(65536, '\0');
+    auto& buffer = g_open.chunkBuffer;
     const bool haveRows = live.rowHeight > 0 && live.topPitch >= 0 && live.topPitch <= 127;
     const auto layout = haveRows && live.endX > live.startX
         ? PianoLayout{} : ReadLayout(ms.activeItem, index, buffer, true);

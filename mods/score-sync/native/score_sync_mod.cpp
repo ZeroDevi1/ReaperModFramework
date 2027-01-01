@@ -636,10 +636,6 @@ ScoreImportReport ExecuteImportScoreIntoReaper(const ScoreDocument& doc, const S
             const int rootPc = KeyFifthsToRootPc(doc.keyFifths);
             HarmonyContext::SetKeyScale(rootPc, "major", 0x0AB5, "score-sync");
             HarmonyContext::SetFollowChordTrack(false, "score-sync");
-            EventBus::Publish("scale_assistant.lock_scale", {
-                {"root", std::to_string(rootPc)},
-                {"scale_id", "major"},
-            });
         }
     }
 

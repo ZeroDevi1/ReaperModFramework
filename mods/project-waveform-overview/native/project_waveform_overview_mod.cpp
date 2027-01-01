@@ -183,12 +183,17 @@ struct OverviewState {
     // 增量采集队列
     std::vector<PendingTakeJob> pendingJobs;
     size_t nextJobIdx = 0;
-    int buildingStateCount = -1;
+    uint64_t buildingVersion = 0;
     bool dirtyWave = true;
-    ULONGLONG resizeDebounceTick = 0;
+    uint64_t resizeTask = 0;
+    uint64_t mixTask = 0;
+    ULONGLONG lastMixChange = 0;
+    uint64_t syncTask = 0;
+    uint64_t viewportTask = 0;
+    HWND arrangeView = nullptr;
+    uint64_t buildTimer = 0;
 
     // 工程指纹
-    int lastProjectStateCount = -1;
     uint64_t lastMarkersVersion = 0;
     uint64_t lastSelectionVersion = 0;
     uint64_t lastHarmonyTimelineVersion = 0;
@@ -198,8 +203,8 @@ struct OverviewState {
     double lastViewEnd = -1.0;
     double lastLoopStart = -1.0;
     double lastLoopEnd = -1.0;
-    double lastPlaySec = -1.0;
-    double lastEditSec = -1.0;
+    int lastPlayX = -1;
+    int lastEditX = -1;
     int lastPlayState = -1;
 
     // 直接操纵交互状态
@@ -210,9 +215,6 @@ struct OverviewState {
     int hoverZone = 0; // 0=none, 1=inside, 2=leftEdge, 3=rightEdge
 
     // Hook 与发现状态
-    ULONGLONG activateTickMs = 0;
-    ULONGLONG lastNavScanMs = 0;
-    bool menuHookInstalled = false;
     bool cmdHookRegistered = false;
 };
 
@@ -222,7 +224,11 @@ HookHandle g_navTpmHook;
 HookHandle g_navTpmExHook;
 
 bool EnsureNavigatorAttached();
+void QueueNavigatorSync(unsigned delay = 1);
+void SyncViewport();
+void QueueViewportSync();
 void ApplyViewMode();
+void UpdateWaveContent(bool immediate);
 void SetWaveformState(bool active, const WaveMode* optMode = nullptr, bool ensureNavigatorOpen = false);
 void ToggleNavigatorWaveform(bool fromAction);
 bool HandleInjectedNavMenuCmd(UINT cmd);
@@ -287,8 +293,8 @@ void RasterizeBackgroundWave() {
 
     // 2. Region 顶条色带 + 共享 HarmonyContext 和弦底条
     if (g_ov.showRegions && regionBarH > 0) {
-        const auto markers = ProjectContext::Markers();
-        for (const auto& m : markers) {
+        const auto markers = ProjectContext::SharedMarkers();
+        for (const auto& m : *markers) {
             if (!m.isRegion || m.endSec <= m.startSec) continue;
             const int x0 = SecToX(m.startSec, w, g_ov.spanSec);
             const int x1 = SecToX(m.endSec, w, g_ov.spanSec);
@@ -301,7 +307,8 @@ void RasterizeBackgroundWave() {
                 }
             }
         }
-        const auto chords = HarmonyContext::ChordTimeline();
+        const auto timeline = HarmonyContext::SharedChordTimeline();
+        const auto& chords = *timeline;
         const int chordH = (std::max)(2, static_cast<int>(std::lround(2.5 * dpi)));
         if (!chords.empty() && h > chordH + 6) {
             const int cy0 = h - chordH;
@@ -386,7 +393,7 @@ void RasterizeBackgroundWave() {
     }
 }
 
-void BeginWaveRebuild() {
+void BeginWaveRebuild(const ProjectSnapshot& project) {
     if (!g_ov.waveHwnd || !IsWindow(g_ov.waveHwnd)) return;
     RECT rc{};
     GetClientRect(g_ov.waveHwnd, &rc);
@@ -408,7 +415,10 @@ void BeginWaveRebuild() {
 
     g_ov.pendingJobs.clear();
     g_ov.nextJobIdx = 0;
-    g_ov.buildingStateCount = GetProjectStateChangeCount ? GetProjectStateChangeCount(nullptr) : 0;
+    g_ov.buildingVersion = project.version;
+    g_ov.lastSelectionVersion = project.selectionVersion;
+    g_ov.lastMarkersVersion = project.markersVersion;
+    g_ov.lastHarmonyTimelineVersion = HarmonyContext::Snapshot().timelineVersion;
     g_ov.dirtyWave = false;
 
     if (!CountTracks || !GetTrack || !CountTrackMediaItems || !GetTrackMediaItem) {
@@ -488,13 +498,14 @@ void BeginWaveRebuild() {
     }
 }
 
-void ProcessPendingTakeJobsStep() {
+void ProcessPendingTakeJobsStep(const ProjectSnapshot& project) {
     if (g_ov.nextJobIdx >= g_ov.pendingJobs.size()) return;
-    const int curState = GetProjectStateChangeCount ? GetProjectStateChangeCount(nullptr) : 0;
-    if (curState != g_ov.buildingStateCount) {
+    // 分帧队列持有宿主指针，使用前仍需检查同一帧内发生的编辑或工程切换。
+    if (project.version != g_ov.buildingVersion || !ProjectContext::IsCurrent(project)) {
         g_ov.pendingJobs.clear();
         g_ov.nextJobIdx = 0;
         g_ov.dirtyWave = true;
+        QueueNavigatorSync(100);
         return;
     }
 
@@ -602,6 +613,50 @@ void ProcessPendingTakeJobsStep() {
     }
 }
 
+bool IsWaveVisible() {
+    return g_modEnabled.load(std::memory_order_acquire) && g_ov.waveformActive &&
+           g_ov.waveHwnd && IsWindowVisible(g_ov.waveHwnd);
+}
+
+void StopWaveJobs() {
+    ReaperBridge::RemoveTimerCallback(g_ov.buildTimer);
+    g_ov.buildTimer = 0;
+}
+
+void ContinueWaveJobs() {
+    if (!IsWaveVisible()) return StopWaveJobs();
+    const auto project = ProjectContext::Snapshot();
+    ProcessPendingTakeJobsStep(project);
+    if (g_ov.nextJobIdx >= g_ov.pendingJobs.size()) StopWaveJobs();
+}
+
+void StartWaveJobs() {
+    if (!g_ov.buildTimer && g_ov.nextJobIdx < g_ov.pendingJobs.size())
+        g_ov.buildTimer = ReaperBridge::AddTimerCallback(ContinueWaveJobs);
+}
+
+// 仅光标移动时只擦除旧列、绘制新列。使用上次实际绘出的像素处理合并的 WM_PAINT。
+void InvalidateCursors(const ProjectSnapshot& snap) {
+    const int w = g_ov.cachedW;
+    if (w <= 0 || g_ov.cachedH <= 0) return;
+    const int play = ProjectContext::IsPlayheadVisible(snap.playState)
+        ? SecToX(snap.playPosSec, w, g_ov.spanSec) : -1;
+    const int edit = SecToX(snap.editCursorSec, w, g_ov.spanSec);
+    auto invalidate = [w](int x) {
+        if (x < 0) return;
+        const RECT column{x, 0, (std::min)(w, x + 12), g_ov.cachedH};
+        InvalidateRect(g_ov.waveHwnd, &column, FALSE);
+    };
+    if (play != g_ov.lastPlayX || snap.playState != g_ov.lastPlayState) {
+        invalidate(g_ov.lastPlayX);
+        invalidate(play);
+    }
+    if (edit != g_ov.lastEditX) {
+        invalidate(g_ov.lastEditX);
+        invalidate(edit);
+    }
+}
+
 void PaintOverview(HWND hwnd) {
     PAINTSTRUCT ps{};
     HDC hdc = BeginPaint(hwnd, &ps);
@@ -619,9 +674,14 @@ void PaintOverview(HWND hwnd) {
         return;
     }
 
-    // 1. 静态波形缓存背景（O(1)）
+    const int left = std::clamp(static_cast<int>(ps.rcPaint.left), 0, w);
+    const int right = std::clamp(static_cast<int>(ps.rcPaint.right), left, w);
+    if (right <= left) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
     if (g_ov.bgSurface.memDc && g_ov.bgSurface.width == w && g_ov.bgSurface.height == h) {
-        BitBlt(g_ov.frameSurface.memDc, 0, 0, w, h, g_ov.bgSurface.memDc, 0, 0, SRCCOPY);
+        BitBlt(g_ov.frameSurface.memDc, left, 0, right - left, h, g_ov.bgSurface.memDc, left, 0, SRCCOPY);
     } else {
         const Rgb bg = ThemeBgColor();
         const uint32_t bgPacked = PackBgra(bg.r, bg.g, bg.b, 255);
@@ -632,26 +692,20 @@ void PaintOverview(HWND hwnd) {
     const double dpi = GetWindowDpiScale(hwnd);
 
     // 2. 循环/时间选区高亮
-    double loopStart = 0.0, loopEnd = 0.0;
-    if (GetSet_LoopTimeRange2) {
-        GetSet_LoopTimeRange2(nullptr, false, false, &loopStart, &loopEnd, false);
-    }
+    const double loopStart = g_ov.lastLoopStart, loopEnd = g_ov.lastLoopEnd;
     if (loopEnd > loopStart + 0.001) {
         const int lx0 = SecToX(loopStart, w, g_ov.spanSec);
         const int lx1 = SecToX(loopEnd, w, g_ov.spanSec);
         for (int y = 0; y < h; ++y) {
             uint32_t* row = px + static_cast<size_t>(y) * w;
-            for (int x = lx0; x <= lx1 && x < w; ++x) {
+            for (int x = (std::max)(left, lx0); x <= lx1 && x < right; ++x) {
                 row[x] = BlendPixel(row[x], 80, 162, 255, 0.16f);
             }
         }
     }
 
     // 3. 当前主编排视野框（与原生 Navigator 一致的白框直接操纵区）
-    double v0 = 0.0, v1 = 0.0;
-    if (GetSet_ArrangeView2) {
-        GetSet_ArrangeView2(nullptr, false, 0, 0, &v0, &v1);
-    }
+    const double v0 = g_ov.lastViewStart, v1 = g_ov.lastViewEnd;
     if (v1 > v0) {
         int vx0 = SecToX(v0, w, g_ov.spanSec);
         int vx1 = SecToX(v1, w, g_ov.spanSec);
@@ -659,8 +713,8 @@ void PaintOverview(HWND hwnd) {
 
         for (int y = 0; y < h; ++y) {
             uint32_t* row = px + static_cast<size_t>(y) * w;
-            for (int x = 0; x < vx0; ++x) row[x] = BlendPixel(row[x], 0, 0, 0, 0.34f);
-            for (int x = vx1 + 1; x < w; ++x) row[x] = BlendPixel(row[x], 0, 0, 0, 0.34f);
+            for (int x = left; x < vx0 && x < right; ++x) row[x] = BlendPixel(row[x], 0, 0, 0, 0.34f);
+            for (int x = (std::max)(left, vx1 + 1); x < right; ++x) row[x] = BlendPixel(row[x], 0, 0, 0, 0.34f);
         }
 
         const int borderPx = (std::max)(1, static_cast<int>(std::lround(1.5 * dpi)));
@@ -668,7 +722,7 @@ void PaintOverview(HWND hwnd) {
         for (int y = 0; y < h; ++y) {
             uint32_t* row = px + static_cast<size_t>(y) * w;
             const bool isTopBot = (y < borderPx || y >= h - borderPx);
-            for (int x = vx0; x <= vx1 && x < w; ++x) {
+            for (int x = (std::max)(left, vx0); x <= vx1 && x < right; ++x) {
                 if (isTopBot) {
                     row[x] = BlendPixel(row[x], 235, 240, 248, 0.88f);
                 } else if (x < vx0 + borderPx) {
@@ -690,19 +744,23 @@ void PaintOverview(HWND hwnd) {
 
     // 4. 编辑光标与听感对齐实时播放头
     const auto& pal = rmf::theme::CurrentPalette();
-    const double editSec = ProjectContext::LiveEditCursorSec(nullptr);
-    const int editX = SecToX(editSec, w, g_ov.spanSec);
-    if (editX >= 0 && editX < w) {
+    const auto snap = ProjectContext::Snapshot();
+    const int editX = SecToX(snap.editCursorSec, w, g_ov.spanSec);
+    if (editX >= left && editX < right) {
+        g_ov.lastEditX = editX;
         for (int y = 0; y < h; ++y) {
             uint32_t& c = px[static_cast<size_t>(y) * w + editX];
             c = BlendPixel(c, pal.editCursor.r, pal.editCursor.g, pal.editCursor.b, 0.85f);
         }
     }
 
-    const int playState = ProjectContext::LivePlayState(nullptr);
-    if (ProjectContext::IsPlayheadVisible(playState)) {
-        const double playSec = ProjectContext::LivePlayPosSec(nullptr);
-        const int playX = SecToX(playSec, w, g_ov.spanSec);
+    const int playState = snap.playState;
+    g_ov.lastPlayState = playState;
+    if (!ProjectContext::IsPlayheadVisible(playState)) {
+        g_ov.lastPlayX = -1;
+    } else {
+        const int playX = SecToX(snap.playPosSec, w, g_ov.spanSec);
+        if (playX >= left && playX < right) g_ov.lastPlayX = playX;
         const bool isRec = (playState & 4) != 0;
         const uint8_t pr = isRec ? pal.recRed.r : pal.playhead.r;
         const uint8_t pg = isRec ? pal.recRed.g : pal.playhead.g;
@@ -710,14 +768,14 @@ void PaintOverview(HWND hwnd) {
         const int lineW = (std::max)(1, static_cast<int>(std::lround(1.5 * dpi)));
         for (int dx = 0; dx < lineW; ++dx) {
             const int x = playX + dx;
-            if (x < 0 || x >= w) continue;
+            if (x < left || x >= right) continue;
             for (int y = 0; y < h; ++y) {
                 px[static_cast<size_t>(y) * w + x] = PackBgra(pr, pg, pb, 255);
             }
         }
     }
 
-    BitBlt(hdc, 0, 0, w, h, g_ov.frameSurface.memDc, 0, 0, SRCCOPY);
+    BitBlt(hdc, left, 0, right - left, h, g_ov.frameSurface.memDc, left, 0, SRCCOPY);
     EndPaint(hwnd, &ps);
 }
 
@@ -726,8 +784,7 @@ int HitTestViewportZone(HWND hwnd, int mx) noexcept {
     GetClientRect(hwnd, &rc);
     const int w = static_cast<int>(rc.right - rc.left);
     if (w <= 1 || !GetSet_ArrangeView2) return 0;
-    double v0 = 0.0, v1 = 0.0;
-    GetSet_ArrangeView2(nullptr, false, 0, 0, &v0, &v1);
+    const double v0 = g_ov.lastViewStart, v1 = g_ov.lastViewEnd;
     if (v1 <= v0) return 0;
     const int vx0 = SecToX(v0, w, g_ov.spanSec);
     const int vx1 = SecToX(v1, w, g_ov.spanSec);
@@ -779,6 +836,7 @@ void ShowWaveformContextMenu(HWND hwnd, int screenX, int screenY) {
             g_ov.showMidiDensity = !g_ov.showMidiDensity;
             StateStore::SetBool("wave_overview_midi", g_ov.showMidiDensity, true);
             g_ov.dirtyWave = true;
+            QueueNavigatorSync();
             break;
         case 202:
             g_ov.showRegions = !g_ov.showRegions;
@@ -791,6 +849,7 @@ void ShowWaveformContextMenu(HWND hwnd, int screenX, int screenY) {
             break;
         case 302:
             g_ov.dirtyWave = true;
+            QueueNavigatorSync();
             break;
         default:
             break;
@@ -887,6 +946,7 @@ BOOL WINAPI Hook_NavigatorTrackPopupMenuEx(
 }
 
 bool OnNavPreCommand2(KbdSectionInfo* /*sec*/, int command, int /*val*/, int /*val2*/, int /*relmode*/, HWND /*hwnd*/) {
+    if (command == kCmdShowNavigator) QueueNavigatorSync();
     if (command >= static_cast<int>(kNavMenuCmdNative) && command <= static_cast<int>(kNavMenuCmdSelected)) {
         return HandleInjectedNavMenuCmd(static_cast<UINT>(command));
     }
@@ -929,33 +989,54 @@ void SyncCanvasBounds() {
     }
 }
 
+// 编排滚动、缩放和时间选区不一定产生工程事件。窗口过程只合并请求。
+LRESULT CALLBACK ArrangeViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ArrangeViewProc, id);
+        if (g_ov.arrangeView == hwnd) g_ov.arrangeView = nullptr;
+    } else if (msg == WM_PAINT || msg == WM_HSCROLL || msg == WM_SIZE || msg == WM_MOUSEWHEEL ||
+               msg == WM_MOUSEHWHEEL || msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) {
+        QueueViewportSync();
+    }
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void WatchArrangeView(HWND view) {
+    if (g_ov.arrangeView == view) return;
+    if (g_ov.arrangeView) RemoveWindowSubclass(g_ov.arrangeView, ArrangeViewProc, kNavCtlSubclassId);
+    g_ov.arrangeView = view && SetWindowSubclass(view, ArrangeViewProc, kNavCtlSubclassId, 0) ? view : nullptr;
+}
+
+void PauseOverview() {
+    WatchArrangeView(nullptr);
+    StopWaveJobs();
+    if (g_ov.mixTask) g_ov.dirtyWave = true;
+    ReaperBridge::RemoveTimerCallback(g_ov.mixTask);
+    g_ov.mixTask = 0;
+    ReaperBridge::RemoveTimerCallback(g_ov.viewportTask);
+    ReaperBridge::RemoveTimerCallback(g_ov.resizeTask);
+    g_ov.viewportTask = g_ov.resizeTask = 0;
+}
+
 void ApplyViewMode() {
     if (!g_ov.navCtl || !IsWindow(g_ov.navCtl) || !g_ov.waveHwnd || !IsWindow(g_ov.waveHwnd)) return;
     const bool showWave = g_modEnabled.load(std::memory_order_acquire) && g_ov.waveformActive;
+    if (showWave && !IsWindowVisible(g_ov.navCtl)) {
+        PauseOverview();
+        return;
+    }
     if (showWave) {
         ApplyNavClipStyle(g_ov.navCtl, true);
         SyncCanvasBounds();
-        RECT rc{};
-        GetClientRect(g_ov.waveHwnd, &rc);
-        const int w = static_cast<int>(rc.right - rc.left);
-        const int h = static_cast<int>(rc.bottom - rc.top);
-        if (w > 0 && h > 0 && (g_ov.dirtyWave || g_ov.cachedW != w || g_ov.cachedH != h)) {
-            BeginWaveRebuild();
-            if (g_ov.nextJobIdx < g_ov.pendingJobs.size()) {
-                ProcessPendingTakeJobsStep();
-            }
-        }
-        if (!IsWindowVisible(g_ov.waveHwnd)) {
-            ShowWindow(g_ov.waveHwnd, SW_SHOWNA);
-        }
+        if (!IsWindowVisible(g_ov.waveHwnd)) ShowWindow(g_ov.waveHwnd, SW_SHOWNA);
+        UpdateWaveContent(true);
         RedrawWindow(g_ov.waveHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
     } else {
+        PauseOverview();
         if (GetCapture() == g_ov.waveHwnd) ReleaseCapture();
         g_ov.dragKind = DragKind::None;
         g_ov.hoverZone = 0;
-        if (IsWindowVisible(g_ov.waveHwnd)) {
-            ShowWindow(g_ov.waveHwnd, SW_HIDE);
-        }
+        ShowWindow(g_ov.waveHwnd, SW_HIDE);
         ApplyNavClipStyle(g_ov.navCtl, false);
         InvalidateRect(g_ov.navCtl, nullptr, TRUE);
     }
@@ -969,7 +1050,11 @@ LRESULT CALLBACK WaveCanvasWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             PaintOverview(hwnd);
             return 0;
         case WM_SIZE:
-            g_ov.resizeDebounceTick = GetTickCount64() + 90;
+            ReaperBridge::RemoveTimerCallback(g_ov.resizeTask);
+            g_ov.resizeTask = ReaperBridge::ScheduleUiTask(90, [] {
+                g_ov.resizeTask = 0;
+                if (IsWaveVisible()) QueueNavigatorSync();
+            });
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_SETCURSOR: {
@@ -1024,7 +1109,7 @@ LRESULT CALLBACK WaveCanvasWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                     if (SetEditCurPos2) SetEditCurPos2(nullptr, curSec, false, false);
                 }
                 GetSet_ArrangeView2(nullptr, true, 0, 0, &n0, &n1);
-                InvalidateRect(hwnd, nullptr, FALSE);
+                SyncViewport();
             }
             return 0;
         }
@@ -1034,8 +1119,8 @@ LRESULT CALLBACK WaveCanvasWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             RECT rc{};
             GetClientRect(hwnd, &rc);
             const int w = static_cast<int>(rc.right - rc.left);
-            double v0 = 0.0, v1 = 10.0;
-            if (GetSet_ArrangeView2) GetSet_ArrangeView2(nullptr, false, 0, 0, &v0, &v1);
+            SyncViewport();
+            const double v0 = g_ov.lastViewStart, v1 = g_ov.lastViewEnd;
             g_ov.dragOrigViewStart = v0;
             g_ov.dragOrigViewEnd = v1;
             g_ov.dragAnchorSec = XToSec(mx, w, g_ov.spanSec);
@@ -1054,7 +1139,7 @@ LRESULT CALLBACK WaveCanvasWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 double n1 = n0 + span;
                 if (GetSet_ArrangeView2) GetSet_ArrangeView2(nullptr, true, 0, 0, &n0, &n1);
                 if (SetEditCurPos2) SetEditCurPos2(nullptr, g_ov.dragAnchorSec, false, false);
-                InvalidateRect(hwnd, nullptr, FALSE);
+                SyncViewport();
             }
             return 0;
         }
@@ -1094,7 +1179,7 @@ LRESULT CALLBACK WaveCanvasWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             double n0 = std::clamp(anchorSec - nextSpan * ratio, 0.0, (std::max)(0.0, g_ov.spanSec - nextSpan));
             double n1 = n0 + nextSpan;
             GetSet_ArrangeView2(nullptr, true, 0, 0, &n0, &n1);
-            InvalidateRect(hwnd, nullptr, FALSE);
+            SyncViewport();
             return 0;
         }
         case WM_RBUTTONUP: {
@@ -1118,6 +1203,7 @@ LRESULT CALLBACK WaveCanvasWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 
 LRESULT CALLBACK NavCtlSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR uid, DWORD_PTR /*ref*/) {
     if (msg == WM_NCDESTROY) {
+        PauseOverview();
         g_ov.navClipApplied = false;
         g_ov.navHadClipChildren = false;
         if (g_ov.waveHwnd && IsWindow(g_ov.waveHwnd)) {
@@ -1129,6 +1215,7 @@ LRESULT CALLBACK NavCtlSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, U
         return DefSubclassProc(hwnd, msg, wp, lp);
     }
 
+    if (msg == WM_SHOWWINDOW) QueueNavigatorSync();
     if (msg == WM_COMMAND && HandleInjectedNavMenuCmd(static_cast<UINT>(LOWORD(wp)))) {
         return 0;
     }
@@ -1163,12 +1250,15 @@ LRESULT CALLBACK NavCtlSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, U
             PAINTSTRUCT ps{};
             BeginPaint(hwnd, &ps);
             EndPaint(hwnd, &ps);
+            QueueViewportSync();
             return 0;
         }
     }
 
     if (msg == WM_SIZE || msg == WM_WINDOWPOSCHANGED) {
         const LRESULT ret = DefSubclassProc(hwnd, msg, wp, lp);
+        HWND parent = GetParent(hwnd);
+        if (parent != (g_ov.navDlg ? g_ov.navDlg : ReaperBridge::MainHwnd())) QueueNavigatorSync();
         SyncCanvasBounds();
         return ret;
     }
@@ -1182,6 +1272,7 @@ LRESULT CALLBACK NavDlgSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, U
         RemoveWindowSubclass(hwnd, NavDlgSubclassProc, uid);
         return DefSubclassProc(hwnd, msg, wp, lp);
     }
+    if (msg == WM_SHOWWINDOW) QueueNavigatorSync();
     if (msg == WM_COMMAND && HandleInjectedNavMenuCmd(static_cast<UINT>(LOWORD(wp)))) {
         return 0;
     }
@@ -1197,6 +1288,7 @@ LRESULT CALLBACK NavDlgSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, U
 
 void DetachNavigator(bool isProcessTerminating) {
     if (!isProcessTerminating) {
+        PauseOverview();
         if (g_ov.navCtl && IsWindow(g_ov.navCtl)) {
             ApplyNavClipStyle(g_ov.navCtl, false);
         }
@@ -1278,7 +1370,9 @@ bool EnsureNavigatorAttached() {
     HWND ctl = FindNativeNavigatorControl();
     if (!ctl || !IsWindow(ctl)) return false;
 
-    if (g_ov.navCtl == ctl && g_ov.waveHwnd && IsWindow(g_ov.waveHwnd)) {
+    HWND dlg = GetParent(ctl);
+    if (dlg == ReaperBridge::MainHwnd()) dlg = nullptr;
+    if (g_ov.navCtl == ctl && g_ov.navDlg == dlg && g_ov.waveHwnd && IsWindow(g_ov.waveHwnd)) {
         SyncCanvasBounds();
         return true;
     }
@@ -1302,13 +1396,11 @@ bool EnsureNavigatorAttached() {
     g_ov.waveHwnd = cv;
     SetWindowSubclass(ctl, NavCtlSubclassProc, kNavCtlSubclassId, 0);
 
-    HWND dlg = GetParent(ctl);
-    if (dlg && IsWindow(dlg) && dlg != ReaperBridge::MainHwnd()) {
+    if (dlg && IsWindow(dlg)) {
         g_ov.navDlg = dlg;
         SetWindowSubclass(dlg, NavDlgSubclassProc, kNavDlgSubclassId, 0);
     }
 
-    ApplyViewMode();
     return true;
 }
 
@@ -1345,11 +1437,7 @@ void ToggleNavigatorWaveform(bool fromAction) {
     SetWaveformState(!g_ov.waveformActive, nullptr, false);
 }
 
-void InstallNavigatorMenuHooksIfReady(ULONGLONG now) {
-    if (g_ov.menuHookInstalled) return;
-    if (now - g_ov.activateTickMs < 600ULL) return;
-    g_ov.menuHookInstalled = true;
-
+void InstallNavigatorMenuHooks() {
     if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
         bool anyReg = false;
         if (void* tpmAddr = reinterpret_cast<void*>(GetProcAddress(user32, "TrackPopupMenu"))) {
@@ -1374,102 +1462,90 @@ void InstallNavigatorMenuHooksIfReady(ULONGLONG now) {
     }
 }
 
-void OnTimerTick() {
-    const ULONGLONG now = GetTickCount64();
-    InstallNavigatorMenuHooksIfReady(now);
-
-    if (!g_modEnabled.load(std::memory_order_acquire)) return;
-
-    // 自动探测并挂载 REAPER 原生导航器（关闭时零开销休眠）
-    if (!g_ov.navCtl || !IsWindow(g_ov.navCtl)) {
-        const bool navOpen = !GetToggleCommandState || (GetToggleCommandState(kCmdShowNavigator) == 1);
-        if (!navOpen) return;
-        if (now - g_ov.lastNavScanMs < 200ULL) return;
-        g_ov.lastNavScanMs = now;
-        if (!EnsureNavigatorAttached()) return;
-    } else if (!g_ov.waveHwnd || !IsWindow(g_ov.waveHwnd)) {
-        if (!EnsureNavigatorAttached()) return;
-    }
-
-    if (!g_ov.navCtl || !IsWindow(g_ov.navCtl) || !IsWindowVisible(g_ov.navCtl)) {
-        return; // 导航器隐藏时彻底休眠（0% CPU）
-    }
-
-    const bool waveVisible = g_ov.waveHwnd && IsWindow(g_ov.waveHwnd) && IsWindowVisible(g_ov.waveHwnd);
-    if (g_ov.waveformActive != waveVisible) {
-        ApplyViewMode();
-    }
-    if (!g_ov.waveformActive || !g_ov.waveHwnd || !IsWindowVisible(g_ov.waveHwnd)) {
-        return; // 原生导航器模式下零采样、零绘制（0% CPU）
-    }
-
-    SyncCanvasBounds();
-
-    const ProjectSnapshot snap = ProjectContext::Snapshot();
-
-    if (g_ov.resizeDebounceTick != 0 && now >= g_ov.resizeDebounceTick) {
-        g_ov.resizeDebounceTick = 0;
-        RECT rc{};
-        GetClientRect(g_ov.waveHwnd, &rc);
-        if (static_cast<int>(rc.right - rc.left) != g_ov.cachedW ||
-            static_cast<int>(rc.bottom - rc.top) != g_ov.cachedH) {
-            g_ov.dirtyWave = true;
-        }
-    }
-
-    if (snap.stateChangeCount != g_ov.lastProjectStateCount) {
-        g_ov.lastProjectStateCount = snap.stateChangeCount;
-        g_ov.dirtyWave = true;
-    }
-    const HarmonySnapshot hSnap = HarmonyContext::Snapshot();
-    if (snap.markersVersion != g_ov.lastMarkersVersion ||
-        hSnap.timelineVersion != g_ov.lastHarmonyTimelineVersion) {
-        g_ov.lastMarkersVersion = snap.markersVersion;
-        g_ov.lastHarmonyTimelineVersion = hSnap.timelineVersion;
-        if (!g_ov.dirtyWave) {
-            RasterizeBackgroundWave();
-            InvalidateRect(g_ov.waveHwnd, nullptr, FALSE);
-        }
-    }
-    if (g_ov.mode == WaveMode::SelectedOnly && snap.selectionVersion != g_ov.lastSelectionVersion) {
-        g_ov.lastSelectionVersion = snap.selectionVersion;
-        g_ov.dirtyWave = true;
-    }
-
-    if (g_ov.dirtyWave) {
-        BeginWaveRebuild();
-    }
-    if (g_ov.nextJobIdx < g_ov.pendingJobs.size()) {
-        ProcessPendingTakeJobsStep();
-    }
-
+void SyncViewport() {
+    if (!IsWaveVisible()) return;
     double v0 = 0.0, v1 = 0.0;
     if (GetSet_ArrangeView2) GetSet_ArrangeView2(nullptr, false, 0, 0, &v0, &v1);
     double l0 = 0.0, l1 = 0.0;
     if (GetSet_LoopTimeRange2) GetSet_LoopTimeRange2(nullptr, false, false, &l0, &l1, false);
-    const int playState = ProjectContext::LivePlayState(nullptr);
-    const double playSec = ProjectContext::IsPlayheadVisible(playState) ? ProjectContext::LivePlayPosSec(nullptr) : -1.0;
-    const double editSec = ProjectContext::LiveEditCursorSec(nullptr);
-
     const bool dynamicChanged =
         std::fabs(v0 - g_ov.lastViewStart) > 1e-4 ||
         std::fabs(v1 - g_ov.lastViewEnd) > 1e-4 ||
         std::fabs(l0 - g_ov.lastLoopStart) > 1e-4 ||
-        std::fabs(l1 - g_ov.lastLoopEnd) > 1e-4 ||
-        playState != g_ov.lastPlayState ||
-        std::fabs(playSec - g_ov.lastPlaySec) > 1e-3 ||
-        std::fabs(editSec - g_ov.lastEditSec) > 1e-3;
+        std::fabs(l1 - g_ov.lastLoopEnd) > 1e-4;
 
     if (dynamicChanged) {
         g_ov.lastViewStart = v0;
         g_ov.lastViewEnd = v1;
         g_ov.lastLoopStart = l0;
         g_ov.lastLoopEnd = l1;
-        g_ov.lastPlayState = playState;
-        g_ov.lastPlaySec = playSec;
-        g_ov.lastEditSec = editSec;
         InvalidateRect(g_ov.waveHwnd, nullptr, FALSE);
     }
+}
+
+void QueueViewportSync() {
+    if (g_ov.viewportTask || !IsWaveVisible()) return;
+    g_ov.viewportTask = ReaperBridge::ScheduleUiTask(50, [] {
+        g_ov.viewportTask = 0;
+        SyncViewport();
+    });
+}
+
+void RefreshSettledMix() {
+    const auto elapsed = GetTickCount64() - g_ov.lastMixChange;
+    if (elapsed < 150 && IsWaveVisible()) {
+        g_ov.mixTask = ReaperBridge::ScheduleUiTask(static_cast<unsigned>(150 - elapsed), RefreshSettledMix);
+        return;
+    }
+    g_ov.mixTask = 0;
+    g_ov.dirtyWave = true;
+    if (IsWaveVisible()) QueueNavigatorSync();
+}
+
+void SyncNavigator() {
+    if (!g_modEnabled.load() || !EnsureNavigatorAttached()) return;
+    if (!IsWindowVisible(g_ov.navCtl)) {
+        PauseOverview();
+        return;
+    }
+    if (!g_ov.waveformActive || !IsWindowVisible(g_ov.waveHwnd)) {
+        ApplyViewMode();
+        return;
+    }
+    UpdateWaveContent(false);
+}
+
+void UpdateWaveContent(bool immediate) {
+    WatchArrangeView(ProjectContext::ArrangeTrackViewHwnd());
+    const auto snap = ProjectContext::Snapshot();
+    RECT rc{};
+    GetClientRect(g_ov.waveHwnd, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) return;
+    const bool resized = (immediate || !g_ov.resizeTask) && (rc.right != g_ov.cachedW || rc.bottom != g_ov.cachedH);
+    if (resized || g_ov.dirtyWave || snap.version != g_ov.buildingVersion ||
+        (g_ov.mode == WaveMode::SelectedOnly && snap.selectionVersion != g_ov.lastSelectionVersion)) {
+        BeginWaveRebuild(snap);
+        if (immediate) ProcessPendingTakeJobsStep(snap);
+    } else {
+        const auto timeline = HarmonyContext::Snapshot().timelineVersion;
+        if (snap.markersVersion != g_ov.lastMarkersVersion || timeline != g_ov.lastHarmonyTimelineVersion) {
+            g_ov.lastMarkersVersion = snap.markersVersion;
+            g_ov.lastHarmonyTimelineVersion = timeline;
+            RasterizeBackgroundWave();
+            InvalidateRect(g_ov.waveHwnd, nullptr, FALSE);
+        }
+    }
+    SyncViewport();
+    if (!immediate) InvalidateCursors(snap);
+    StartWaveJobs();
+}
+
+void QueueNavigatorSync(unsigned delay) {
+    if (g_ov.syncTask || !g_modEnabled.load()) return;
+    g_ov.syncTask = ReaperBridge::ScheduleUiTask(delay, [] {
+        g_ov.syncTask = 0;
+        SyncNavigator();
+    });
 }
 
 class ProjectWaveformOverviewMod final : public IMod {
@@ -1483,8 +1559,6 @@ public:
         ModActivationResult res{};
         int actions = 0;
 
-        g_ov.activateTickMs = GetTickCount64();
-        g_ov.menuHookInstalled = false;
         g_ov.mode = static_cast<WaveMode>(StateStore::GetInt("wave_overview_mode", 0, 2, 0));
         g_ov.showMidiDensity = StateStore::GetBool("wave_overview_midi", true);
         g_ov.showRegions = StateStore::GetBool("wave_overview_regions", true);
@@ -1526,9 +1600,7 @@ public:
                 "RMF：刷新工程总波形",
                 []() {
                     g_ov.dirtyWave = true;
-                    if (g_ov.waveHwnd && IsWindow(g_ov.waveHwnd)) {
-                        InvalidateRect(g_ov.waveHwnd, nullptr, FALSE);
-                    }
+                    if (IsWaveVisible()) QueueNavigatorSync();
                 },
                 "🔄  刷新工程总波形",
                 "🧭  导航器总波形",
@@ -1541,24 +1613,35 @@ public:
             g_ov.cmdHookRegistered = true;
         }
 
-        evState_ = EventBus::Subscribe("project.state_changed", [](const EventPayload&) {
-            g_ov.dirtyWave = true;
-        });
-        evTrack_ = EventBus::Subscribe("project.active_track_changed", [](const EventPayload&) {
-            if (g_ov.mode == WaveMode::SelectedOnly) g_ov.dirtyWave = true;
-        });
-        evHarmony_ = EventBus::Subscribe("harmony.timeline_changed", [](const EventPayload&) {
-            if (g_ov.waveformActive && g_ov.waveHwnd && IsWindow(g_ov.waveHwnd) && IsWindowVisible(g_ov.waveHwnd)) {
-                ReaperBridge::PostUiTask([]() {
-                    if (!g_ov.dirtyWave && g_ov.waveHwnd && IsWindow(g_ov.waveHwnd)) {
-                        RasterizeBackgroundWave();
-                        InvalidateRect(g_ov.waveHwnd, nullptr, FALSE);
-                    }
-                });
+        menuTask_ = ReaperBridge::ScheduleUiTask(600, InstallNavigatorMenuHooks);
+        windowToken_ = Win32DialogObserver::SubscribeVisibility([](HWND hwnd, const wchar_t* cls, WindowEventKind kind) {
+            if (_wcsicmp(cls, L"REAPERnavctl") == 0 ||
+                (kind != WindowEventKind::Created && g_ov.navCtl && IsChild(hwnd, g_ov.navCtl))) {
+                QueueNavigatorSync();
             }
         });
-
-        timerToken_ = ReaperBridge::AddTimerCallback(OnTimerTick);
+        projectToken_ = EventBus::Subscribe("project.state_changed", [](const EventPayload&) {
+            if (IsWaveVisible()) QueueNavigatorSync(100);
+        });
+        mixToken_ = EventBus::Subscribe("project.mix_changed", [](const EventPayload&) {
+            // 连续自动化期间先让已有分帧采集完成，停稳后按最终电平重建一次。
+            if (!IsWaveVisible()) {
+                g_ov.dirtyWave = true;
+                return;
+            }
+            g_ov.lastMixChange = GetTickCount64();
+            if (!g_ov.mixTask) g_ov.mixTask = ReaperBridge::ScheduleUiTask(150, RefreshSettledMix);
+        });
+        selectionToken_ = EventBus::Subscribe("project.active_track_changed", [](const EventPayload&) {
+            if (IsWaveVisible() && g_ov.mode == WaveMode::SelectedOnly) QueueNavigatorSync(100);
+        });
+        auto syncVisible = [](const EventPayload&) { if (IsWaveVisible()) QueueNavigatorSync(); };
+        harmonyToken_ = EventBus::Subscribe("harmony.timeline_changed", syncVisible);
+        arrangeToken_ = EventBus::Subscribe("project.arrange_view_changed", syncVisible);
+        QueueNavigatorSync();
+        positionToken_ = EventBus::Subscribe("project.position_changed", [](const EventPayload&) {
+            if (IsWaveVisible()) InvalidateCursors(ProjectContext::Snapshot());
+        });
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
@@ -1578,12 +1661,21 @@ public:
     void OnStateChanged(const StateSnapshot& state) override {
         const bool next = IsEnabledInState(state);
         const bool prev = g_modEnabled.exchange(next, std::memory_order_acq_rel);
-        g_ov.mode = static_cast<WaveMode>(state.GetInt("wave_overview_mode", 0, 2, 0));
-        g_ov.showMidiDensity = state.GetBool("wave_overview_midi", true);
-        g_ov.showRegions = state.GetBool("wave_overview_regions", true);
-        g_ov.dirtyWave = true;
-        if (prev != next) {
+        const auto mode = static_cast<WaveMode>(state.GetInt("wave_overview_mode", 0, 2, 0));
+        const bool midiDensity = state.GetBool("wave_overview_midi", true);
+        const bool regions = state.GetBool("wave_overview_regions", true);
+        if (g_ov.mode != mode || g_ov.showMidiDensity != midiDensity || g_ov.showRegions != regions) {
+            g_ov.mode = mode;
+            g_ov.showMidiDensity = midiDensity;
+            g_ov.showRegions = regions;
+            g_ov.dirtyWave = true;
+        }
+        if (!next && prev) {
+            ReaperBridge::RemoveTimerCallback(g_ov.syncTask);
+            g_ov.syncTask = 0;
             ApplyViewMode();
+        } else if (next && (!prev || (g_ov.dirtyWave && IsWaveVisible()))) {
+            QueueNavigatorSync();
         }
     }
 
@@ -1592,13 +1684,17 @@ public:
             plugin_register("-hookcommand2", reinterpret_cast<void*>(&OnNavPreCommand2));
             g_ov.cmdHookRegistered = false;
         }
-        if (evState_) { EventBus::Unsubscribe(evState_); evState_ = 0; }
-        if (evTrack_) { EventBus::Unsubscribe(evTrack_); evTrack_ = 0; }
-        if (evHarmony_) { EventBus::Unsubscribe(evHarmony_); evHarmony_ = 0; }
-        if (timerToken_) {
-            ReaperBridge::RemoveTimerCallback(timerToken_);
-            timerToken_ = 0;
-        }
+        Win32DialogObserver::Unsubscribe(windowToken_);
+        EventBus::Unsubscribe(positionToken_);
+        EventBus::Unsubscribe(projectToken_);
+        EventBus::Unsubscribe(selectionToken_);
+        EventBus::Unsubscribe(mixToken_);
+        EventBus::Unsubscribe(harmonyToken_);
+        EventBus::Unsubscribe(arrangeToken_);
+        ReaperBridge::RemoveTimerCallback(menuTask_);
+        ReaperBridge::RemoveTimerCallback(g_ov.syncTask);
+        g_ov.syncTask = 0;
+        PauseOverview();
         HookRegistry::DisableModHooks(Id(), !isProcessTerminating, 300);
         DetachNavigator(isProcessTerminating);
         g_ov.bgSurface.Release();
@@ -1606,10 +1702,14 @@ public:
     }
 
 private:
-    uint64_t timerToken_ = 0;
-    EventBus::Token evState_ = 0;
-    EventBus::Token evTrack_ = 0;
-    EventBus::Token evHarmony_ = 0;
+    uint64_t menuTask_ = 0;
+    Win32DialogObserver::Token windowToken_ = 0;
+    EventBus::Token projectToken_ = 0;
+    EventBus::Token selectionToken_ = 0;
+    EventBus::Token mixToken_ = 0;
+    EventBus::Token harmonyToken_ = 0;
+    EventBus::Token arrangeToken_ = 0;
+    EventBus::Token positionToken_ = 0;
 };
 
 } // namespace

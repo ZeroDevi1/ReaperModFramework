@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <commctrl.h>
@@ -21,7 +20,6 @@
 #include <shlobj.h>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -212,8 +210,9 @@ size_t g_editorNext = 0;
 
 void* g_liceFont = nullptr;
 int g_liceFontPx = 0;
-ReaProject* g_lastProject = nullptr;
-ULONGLONG g_lastTickMs = 0;
+uint64_t g_syncTask = 0;
+std::set<std::string> g_publishedTracks;
+void QueueArticulationSync();
 
 std::unordered_map<UINT, MenuCmdAction> g_menuActions;
 
@@ -482,7 +481,7 @@ ExpressionMapDef* FindMapById(const std::string& id) noexcept {
 }
 
 ExpressionMapDef* GetTrackBoundMap(MediaTrack* tr) noexcept {
-    if (!tr) return nullptr;
+    if (!tr || g_trackToMapId.empty()) return nullptr;
     const std::string guid = GetTrackGuidStr(tr);
     if (guid.empty()) return nullptr;
     auto it = g_trackToMapId.find(guid);
@@ -682,6 +681,7 @@ std::vector<std::string> SplitChar(const std::string& s, char sep) {
 }
 
 void SaveCustomMaps() {
+    QueueArticulationSync();
     const auto path = GetCustomMapsPath();
     if (path.empty()) return;
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
@@ -771,10 +771,11 @@ void LoadCustomMaps() {
     }
 }
 
-void SyncBoundTrackArticulationsToContext(bool force = false);
+void SyncBoundTrackArticulationsToContext();
 
 void SaveProjectBindings() {
     if (!SetProjExtState) return;
+    ScopedUndoBlock undo("RMF：更新表达映射绑定");
     std::ostringstream oss;
     for (const auto& kv : g_trackToMapId) {
         oss << kv.first << "=" << kv.second << "\n";
@@ -786,7 +787,7 @@ void SaveProjectBindings() {
         loss << lk.trackGuid << "|" << lk.laneType << "\n";
     }
     SetProjExtState(nullptr, "RMF_EXPR_MAP", "explicit_lanes", loss.str().c_str());
-    SyncBoundTrackArticulationsToContext(true);
+    SyncBoundTrackArticulationsToContext();
 }
 
 void LoadProjectBindings() {
@@ -1283,65 +1284,47 @@ void AuditionArticulationSlot(const ArticulationSlot& slot) {
 // ============================================================================
 std::vector<ActiveArticulationEvent> ReadTakeArticulations(MediaItem_Take* take, const ExpressionMapDef& map) {
     std::vector<ActiveArticulationEvent> out;
-    if (!take || !MIDI_CountEvts || !MIDI_GetCC || !MIDI_GetProjTimeFromPPQPos) return out;
-
-    int noteCnt = 0, ccCnt = 0, textCnt = 0;
-    MIDI_CountEvts(take, &noteCnt, &ccCnt, &textCnt);
-    if (ccCnt <= 0) return out;
-
-    struct RawEvt {
-        int idx;
-        double ppq;
-        int chanmsg;
-        int chan;
-        int msg2;
-        int msg3;
-    };
-    std::vector<RawEvt> relevant;
-    for (int i = 0; i < ccCnt; ++i) {
-        bool sel = false, muted = false;
-        double ppq = 0.0;
-        int chanmsg = 0, chan = 0, msg2 = 0, msg3 = 0;
-        if (!MIDI_GetCC(take, i, &sel, &muted, &ppq, &chanmsg, &chan, &msg2, &msg3)) continue;
-        if (muted) continue;
-        if ((chanmsg == 0xB0 && (msg2 == 0 || msg2 == 32)) || chanmsg == 0xC0) {
-            relevant.push_back(RawEvt{i, ppq, chanmsg, chan, msg2, msg3});
-        }
+    if (!take || !MIDI_GetProjTimeFromPPQPos || map.slots.empty()) return out;
+    const auto data = MidiEditorContext::Controllers(take);
+    if (data->bankPrograms.empty()) return out;
+    std::array<int, 128> programs;
+    programs.fill(-1);
+    for (size_t i = 0; i < map.slots.size(); ++i) {
+        const int program = map.slots[i].program;
+        if (program >= 0 && program < 128 && programs[program] < 0) programs[program] = static_cast<int>(i);
     }
-
-    int curMsb = -1, curLsb = -1;
-    int lastMsbIdx = -1, lastLsbIdx = -1;
-    double lastMsbPpq = -1e9, lastLsbPpq = -1e9;
-
-    for (const auto& ev : relevant) {
-        if (ev.chanmsg == 0xB0 && ev.msg2 == 0) {
-            curMsb = ev.msg3;
-            lastMsbIdx = ev.idx;
+    struct BankState {
+        int curMsb = -1, curLsb = -1;
+        int lastMsbIdx = -1, lastLsbIdx = -1;
+        double lastMsbPpq = -1e9, lastLsbPpq = -1e9;
+    };
+    std::array<BankState, 16> banks{};
+    for (const auto& ev : data->bankPrograms) {
+        if (ev.channel < 0 || ev.channel >= 16) continue;
+        auto& [curMsb, curLsb, lastMsbIdx, lastLsbIdx, lastMsbPpq, lastLsbPpq] = banks[ev.channel];
+        if (ev.status == 0xB0 && ev.data1 == 0) {
+            curMsb = ev.data2;
+            lastMsbIdx = ev.index;
             lastMsbPpq = ev.ppq;
-        } else if (ev.chanmsg == 0xB0 && ev.msg2 == 32) {
-            curLsb = ev.msg3;
-            lastLsbIdx = ev.idx;
+        } else if (ev.status == 0xB0 && ev.data1 == 32) {
+            curLsb = ev.data2;
+            lastLsbIdx = ev.index;
             lastLsbPpq = ev.ppq;
-        } else if (ev.chanmsg == 0xC0) {
-            const bool bankMatch = (curMsb < 0) || (curMsb == map.bankMsb && (curLsb < 0 || curLsb == map.bankLsb));
+        } else if (ev.status == 0xC0) {
+            const bool bankMatch = (curMsb < 0 || curMsb == map.bankMsb) && (curLsb < 0 || curLsb == map.bankLsb);
             if (!bankMatch) continue;
-            int matchedSlot = -1;
-            for (size_t si = 0; si < map.slots.size(); ++si) {
-                if (map.slots[si].program == ev.msg2) {
-                    matchedSlot = static_cast<int>(si);
-                    break;
-                }
-            }
+            if (ev.data1 < 0 || ev.data1 >= 128) continue;
+            const int matchedSlot = programs[ev.data1];
             if (matchedSlot < 0) continue;
 
             ActiveArticulationEvent ae;
-            ae.ccIndexPc = ev.idx;
+            ae.ccIndexPc = ev.index;
             if (std::abs(ev.ppq - lastMsbPpq) <= 2.0) ae.ccIndexMsb = lastMsbIdx;
             if (std::abs(ev.ppq - lastLsbPpq) <= 2.0) ae.ccIndexLsb = lastLsbIdx;
             ae.ppq = ev.ppq;
             ae.projTime = MIDI_GetProjTimeFromPPQPos(take, ev.ppq);
-            ae.channel = ev.chan;
-            ae.program = ev.msg2;
+            ae.channel = ev.channel;
+            ae.program = ev.data1;
             ae.slotIdx = matchedSlot;
             ae.group = map.slots[static_cast<size_t>(matchedSlot)].group;
             out.push_back(ae);
@@ -1354,16 +1337,26 @@ std::vector<ActiveArticulationEvent> ReadTakeArticulations(MediaItem_Take* take,
     return out;
 }
 
-void DeleteArticulationEvent(MediaItem_Take* take, const ActiveArticulationEvent& ae) {
-    if (!take || !MIDI_DeleteCC) return;
-    std::vector<int> indices;
-    if (ae.ccIndexPc >= 0) indices.push_back(ae.ccIndexPc);
-    if (ae.ccIndexLsb >= 0) indices.push_back(ae.ccIndexLsb);
-    if (ae.ccIndexMsb >= 0) indices.push_back(ae.ccIndexMsb);
-    std::sort(indices.rbegin(), indices.rend());
-    indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
-    for (int idx : indices) MIDI_DeleteCC(take, idx);
+// 一次编辑只使用一份实时索引，合并重复的 Bank 事件后从后向前删除。
+template <class Predicate>
+bool DeleteMatchingArticulations(MediaItem_Take* take, const std::vector<ActiveArticulationEvent>& events, Predicate matches) {
+    if (!take || !MIDI_DeleteCC) return false;
+    std::set<int> indices;
+    std::set<int> retainedBanks;
+    for (const auto& ev : events) {
+        const bool remove = matches(ev);
+        if (remove && ev.ccIndexPc >= 0) indices.insert(ev.ccIndexPc);
+        auto& banks = remove ? indices : retainedBanks;
+        if (ev.ccIndexMsb >= 0) banks.insert(ev.ccIndexMsb);
+        if (ev.ccIndexLsb >= 0) banks.insert(ev.ccIndexLsb);
+    }
+    if (indices.empty()) return false;
+    for (auto it = indices.rbegin(); it != indices.rend(); ++it) {
+        if (!retainedBanks.contains(*it)) MIDI_DeleteCC(take, *it);
+    }
     if (MIDI_Sort) MIDI_Sort(take);
+    MidiEditorContext::InvalidateControllers(take);
+    return true;
 }
 
 void InsertArticulationAtTime(MediaItem_Take* take, const ExpressionMapDef& map, int slotIdx, double projTime) {
@@ -1377,17 +1370,17 @@ void InsertArticulationAtTime(MediaItem_Take* take, const ExpressionMapDef& map,
     const double ppq = (std::max)(0.0, rawPpq - 3.0);
 
     ScopedUndoBlock undo("RMF: 插入表达映射演奏法");
+    MidiEditorContext::InvalidateControllers(take);
     const auto existing = ReadTakeArticulations(take, map);
-    for (auto it = existing.rbegin(); it != existing.rend(); ++it) {
-        if (it->group == slot.group && std::abs(it->ppq - ppq) <= 18.0) {
-            DeleteArticulationEvent(take, *it);
-        }
-    }
+    DeleteMatchingArticulations(take, existing, [&](const auto& ev) {
+        return ev.channel == 0 && ev.group == slot.group && std::abs(ev.ppq - ppq) <= 18.0;
+    });
 
     MIDI_InsertCC(take, false, false, ppq, 0xB0, 0, 0, map.bankMsb);
     MIDI_InsertCC(take, false, false, ppq, 0xB0, 0, 32, map.bankLsb);
     MIDI_InsertCC(take, false, false, ppq, 0xC0, 0, slot.program, 0);
     if (MIDI_Sort) MIDI_Sort(take);
+    MidiEditorContext::InvalidateControllers(take);
     if (UpdateArrange) UpdateArrange();
 }
 
@@ -1402,18 +1395,20 @@ void MoveArticulationEventToTime(MediaItem_Take* take, const ExpressionMapDef& m
 
     ScopedUndoBlock undo("RMF：移动演奏法切换位置");
     // 先按当前实际索引重新定位并删除旧事件以及新位置附近同组冲突事件
+    MidiEditorContext::InvalidateControllers(take);
     const auto curEvts = ReadTakeArticulations(take, map);
-    for (auto it = curEvts.rbegin(); it != curEvts.rend(); ++it) {
-        const bool isOrig = (it->slotIdx == origEvt.slotIdx && std::abs(it->ppq - origEvt.ppq) <= 4.0);
-        const bool nearTarget = (it->group == slot.group && std::abs(it->ppq - newPpq) <= 18.0);
-        if (isOrig || nearTarget) {
-            DeleteArticulationEvent(take, *it);
-        }
-    }
-    MIDI_InsertCC(take, false, false, newPpq, 0xB0, 0, 0, map.bankMsb);
-    MIDI_InsertCC(take, false, false, newPpq, 0xB0, 0, 32, map.bankLsb);
-    MIDI_InsertCC(take, false, false, newPpq, 0xC0, 0, slot.program, 0);
+    const auto original = [&](const auto& ev) {
+        return ev.channel == origEvt.channel && ev.slotIdx == origEvt.slotIdx && std::abs(ev.ppq - origEvt.ppq) < 1e-6;
+    };
+    if (std::none_of(curEvts.begin(), curEvts.end(), original)) return;
+    DeleteMatchingArticulations(take, curEvts, [&](const auto& ev) {
+        return original(ev) || (ev.channel == origEvt.channel && ev.group == slot.group && std::abs(ev.ppq - newPpq) <= 18.0);
+    });
+    MIDI_InsertCC(take, false, false, newPpq, 0xB0, origEvt.channel, 0, map.bankMsb);
+    MIDI_InsertCC(take, false, false, newPpq, 0xB0, origEvt.channel, 32, map.bankLsb);
+    MIDI_InsertCC(take, false, false, newPpq, 0xC0, origEvt.channel, slot.program, 0);
     if (MIDI_Sort) MIDI_Sort(take);
+    MidiEditorContext::InvalidateControllers(take);
     if (UpdateArrange) UpdateArrange();
 }
 
@@ -1455,9 +1450,10 @@ double SnapTimeToGrid(double projTime, bool bypassSnap) noexcept {
     return (std::max)(0.0, TimeMap2_QNToTime(nullptr, snapped));
 }
 
-bool IsExpressionMapLane(MediaTrack* tr, int laneType) noexcept {
+bool IsExpressionMapLane(MediaTrack* tr, int laneType, const std::string* knownGuid = nullptr) noexcept {
     if (!tr || laneType == -1) return false;
-    const LaneKey lk{GetTrackGuidStr(tr), laneType};
+    if (g_optedOutExprLanes.empty() && g_explicitExprLanes.empty()) return laneType == g_detectedBankProgLaneType;
+    const LaneKey lk{knownGuid ? *knownGuid : GetTrackGuidStr(tr), laneType};
     if (g_optedOutExprLanes.count(lk) > 0) return false;
     if (g_explicitExprLanes.count(lk) > 0) return true;
     return laneType == g_detectedBankProgLaneType;
@@ -1710,10 +1706,10 @@ void RenderExpressionMapLane(
 
         int x1 = static_cast<int>(std::lround(EditorProjTimeToX(editor, startT)));
         int x2 = static_cast<int>(std::lround(EditorProjTimeToX(editor, endT)));
-        const bool edgeVisible = (x1 >= blockMinX && x1 < rightBound);
-        x1 = std::clamp(x1, blockMinX, rightBound);
-        x2 = std::clamp(x2, x1 + 6, rightBound);
-        if (x2 <= blockMinX || x1 >= rightBound) continue;
+        if (rightBound <= blockMinX || x2 <= blockMinX || x1 >= rightBound) continue;
+        const bool edgeVisible = x1 >= blockMinX;
+        x1 = (std::max)(x1, blockMinX);
+        x2 = (std::min)(rightBound, (std::max)(x1 + 6, x2));
 
         const auto& slot = map->slots[static_cast<size_t>(ev.slotIdx)];
         const bool hovered = (rec && rec->hoverCompactIdx == static_cast<int>(i));
@@ -1769,6 +1765,18 @@ void RenderExpressionMapLane(
         }
     }
 
+    // 一次计算各互斥组的下一事件，按插槽索引绘制，避免每一行遍历和复制全部事件。
+    std::vector<std::vector<std::pair<int, int>>> blocks(map->slots.size());
+    std::unordered_map<int, int> nextX;
+    const int itemEndX = static_cast<int>(std::lround(EditorProjTimeToX(editor, itemEndSec)));
+    for (auto it = events.rbegin(); it != events.rend(); ++it) {
+        const int x1 = static_cast<int>(std::lround(EditorProjTimeToX(editor, VisualArticulationProjTime(take, *it))));
+        const auto next = nextX.find(it->group);
+        const int x2 = next == nextX.end() ? itemEndX : next->second;
+        nextX[it->group] = x1;
+        if (x2 > 0 && x1 < viewW - 8) blocks[it->slotIdx].emplace_back(x1, x2);
+    }
+
     for (const auto& row : rows) {
         if (row.topY >= laneTopY + laneH) break;
         const int rh = (std::min)(row.height, laneTopY + laneH - row.topY);
@@ -1791,19 +1799,10 @@ void RenderExpressionMapLane(
         g_lice.fillRect(liceBmp, 0, row.topY + rh - 1, viewW - 8, 1, ThemeToLice(pal.borderSubtle), 0.85f, 0);
 
         // 绘制持续演奏法块
-        std::vector<ActiveArticulationEvent> grpEvts;
-        for (const auto& ev : events) {
-            if (ev.group == row.group) grpEvts.push_back(ev);
-        }
-        for (size_t i = 0; i < grpEvts.size(); ++i) {
-            if (grpEvts[i].slotIdx != row.slotIdx) continue;
-            const double startT = VisualArticulationProjTime(take, grpEvts[i]);
-            const double endT = (i + 1 < grpEvts.size()) ? VisualArticulationProjTime(take, grpEvts[i + 1]) : itemEndSec;
-            int x1 = static_cast<int>(std::lround(EditorProjTimeToX(editor, startT)));
-            int x2 = static_cast<int>(std::lround(EditorProjTimeToX(editor, endT)));
-            x1 = std::clamp(x1, 0, viewW - 8);
-            x2 = std::clamp(x2, x1 + 10, viewW - 8);
-            if (x2 <= 0 || x1 >= viewW - 8) continue;
+        const auto& slotBlocks = blocks[row.slotIdx];
+        for (auto it = slotBlocks.rbegin(); it != slotBlocks.rend(); ++it) {
+            const int x1 = (std::max)(0, it->first);
+            const int x2 = (std::min)(viewW - 8, (std::max)(x1 + 10, it->second));
 
             g_lice.fillRect(liceBmp, x1, row.topY + 2, x2 - x1 - 1, rh - 4, RgbToLice(slot.colorRgb), 0.82f, 0);
             g_lice.fillRect(liceBmp, x1, row.topY + 2, 4, rh - 4, RgbToLice(slot.colorRgb), 1.0f, 0);
@@ -3194,8 +3193,11 @@ std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         for (size_t i = 0; i < primary.size(); ++i) {
             const double st = VisualArticulationProjTime(tk, primary[i]);
             const double et = (i + 1 < primary.size()) ? VisualArticulationProjTime(tk, primary[i + 1]) : itemEndSec;
-            const int x1 = std::clamp(static_cast<int>(std::lround(EditorProjTimeToX(editor, st))), minX, maxX);
-            const int x2 = std::clamp(static_cast<int>(std::lround(EditorProjTimeToX(editor, et))), x1 + 6, maxX);
+            const int start = static_cast<int>(std::lround(EditorProjTimeToX(editor, st)));
+            const int end = static_cast<int>(std::lround(EditorProjTimeToX(editor, et)));
+            if (end <= minX || start >= maxX) continue;
+            const int x1 = (std::max)(start, minX);
+            const int x2 = (std::min)(maxX, (std::max)(x1 + 6, end));
             if (x >= x1 && x <= x2) {
                 outIdx = static_cast<int>(i);
                 outOnEdge = false;
@@ -3429,6 +3431,7 @@ std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             int hitEvtIdx = -1;
             ExprEditorRecord* rec = FindEditorRec(editor);
             if (map) {
+                MidiEditorContext::InvalidateControllers(tk);
                 evts = ReadTakeArticulations(tk, *map);
                 int rowSlot = -1;
                 if (!compact && pt.y > topY + divH + sumH) {
@@ -3484,14 +3487,26 @@ std::optional<LRESULT> OnLaneInput(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             const UINT cmd = static_cast<UINT>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, scr.x, scr.y, hwnd, nullptr));
             DestroyMenu(menu);
 
+            // 弹出菜单会嵌套宿主消息循环，返回时目标 Take、映射和 CC 索引都可能改变。
+            if (cmd == 1001 || cmd >= 2000u) {
+                if (!ValidatePtr2(nullptr, tk, "MediaItem_Take*") || !GetMediaItemTake_Track ||
+                    GetMediaItemTake_Track(tk) != tr || !map || GetTrackBoundMap(tr) != map) return 0;
+            }
             if (cmd >= 2000u && map && cmd < 2000u + map->slots.size()) {
                 const int slotIdx = static_cast<int>(cmd - 2000u);
                 InsertArticulationAtTime(tk, *map, slotIdx, snapT);
                 AuditionArticulationSlot(map->slots[static_cast<size_t>(slotIdx)]);
                 InvalidateAllEditors();
             } else if (cmd == 1001 && hitEvtIdx >= 0) {
+                const auto& target = evts[static_cast<size_t>(hitEvtIdx)];
+                MidiEditorContext::InvalidateControllers(tk);
+                const auto current = ReadTakeArticulations(tk, *map);
+                auto found = std::find_if(current.begin(), current.end(), [&](const auto& ev) {
+                    return ev.channel == target.channel && ev.program == target.program && std::abs(ev.ppq - target.ppq) < 1e-6;
+                });
+                if (found == current.end()) return 0;
                 ScopedUndoBlock undo("RMF: 删除表达映射演奏法");
-                DeleteArticulationEvent(tk, evts[static_cast<size_t>(hitEvtIdx)]);
+                DeleteMatchingArticulations(tk, current, [&](const auto& ev) { return ev.ccIndexPc == found->ccIndexPc; });
                 if (UpdateArrange) UpdateArrange();
                 InvalidateAllEditors();
             } else if (cmd == 1008) {
@@ -3560,8 +3575,10 @@ void DrawLanes(void* editor, void* liceBmp, int w, const std::vector<Lane>& lane
     MediaItem_Take* take = nullptr; MediaItem* item = nullptr; MediaTrack* track = nullptr;
     if (!GetEditorContext(editor, take, item, track) || !track) return;
 
+    const auto guid = g_optedOutExprLanes.empty() && g_explicitExprLanes.empty()
+                          ? std::string{} : ProjectContext::TrackGuid(track);
     for (const auto& lane : lanes) {
-        if (IsExpressionMapLane(track, lane.type))
+        if (IsExpressionMapLane(track, lane.type, &guid))
             RenderExpressionMapLane(editor, liceBmp, w, lane.top, lane.height, take, item, track);
     }
 }
@@ -3734,15 +3751,14 @@ MenuHandler BuildLaneMenu(HMENU hMenu, MenuContext* ctx) {
     };
 }
 
-void SyncBoundTrackArticulationsToContext(bool force) {
-    static int s_lastStateCount = -1;
-    static ReaProject* s_lastProj = nullptr;
-    const ProjectSnapshot ps = ProjectContext::Snapshot();
-    if (!force && ps.project == s_lastProj && ps.stateChangeCount == s_lastStateCount) {
+void SyncBoundTrackArticulationsToContext() {
+    ReaperBridge::RemoveTimerCallback(g_syncTask);
+    g_syncTask = 0;
+    if (!g_modEnabled || g_trackToMapId.empty()) {
+        for (const auto& guid : g_publishedTracks) ArticulationContext::SetTrackArticulations(guid, {}, "expression-map");
+        g_publishedTracks.clear();
         return;
     }
-    s_lastProj = ps.project;
-    s_lastStateCount = ps.stateChangeCount;
 
     if (!CountTracks || !GetTrack || !CountTrackMediaItems || !GetTrackMediaItem ||
         !GetActiveTake || !GetMediaItemInfo_Value) {
@@ -3773,44 +3789,33 @@ void SyncBoundTrackArticulationsToContext(bool force) {
         return name;
     };
 
+    std::set<std::string> published;
     const int tc = CountTracks(nullptr);
-    for (int i = 0; i < tc; ++i) {
+    for (int i = 0; i < tc && published.size() < g_trackToMapId.size(); ++i) {
         MediaTrack* tr = GetTrack(nullptr, i);
         if (!tr) continue;
-        const ExpressionMapDef* map = GetTrackBoundMap(tr);
-        const std::string guid = GetTrackGuidStr(tr);
-        if (guid.empty()) continue;
-        if (!map) {
-            ArticulationContext::SetTrackArticulations(guid, {}, "expression-map");
-            continue;
-        }
+        const std::string guid = ProjectContext::TrackGuid(tr);
+        const auto binding = g_trackToMapId.find(guid);
+        if (binding == g_trackToMapId.end()) continue;
+        const auto* map = FindMapById(binding->second);
+        if (!map) continue;
+        published.insert(guid);
         std::vector<TimedArticulation> spans;
         const int ic = CountTrackMediaItems(tr);
         for (int k = 0; k < ic; ++k) {
             MediaItem* item = GetTrackMediaItem(tr, k);
             if (!item) continue;
             MediaItem_Take* take = GetActiveTake(item);
-            if (!take) continue;
+            if (!take || (TakeIsMIDI && !TakeIsMIDI(take))) continue;
             const double itemPos = GetMediaItemInfo_Value(item, "D_POSITION");
             const double itemLen = GetMediaItemInfo_Value(item, "D_LENGTH");
             const double itemEnd = itemPos + (std::max)(0.05, itemLen);
-            const auto evs = ReadTakeArticulations(take, *map);
-            std::vector<ActiveArticulationEvent> primary;
-            for (const auto& ev : evs) {
-                if (ev.group == 1) primary.push_back(ev);
-            }
-            if (primary.empty()) primary = evs;
+            const auto primary = FilterPrimaryArticulations(ReadTakeArticulations(take, *map));
             for (size_t e = 0; e < primary.size(); ++e) {
                 const auto& ev = primary[e];
                 if (ev.slotIdx < 0 || ev.slotIdx >= static_cast<int>(map->slots.size())) continue;
                 const auto& slot = map->slots[static_cast<size_t>(ev.slotIdx)];
-                double st = ev.projTime;
-                if (MIDI_GetProjTimeFromPPQPos) {
-                    const double snappedPpq = std::round(ev.ppq / 120.0) * 120.0;
-                    if (snappedPpq > ev.ppq && (snappedPpq - ev.ppq) <= 5.0) {
-                        st = MIDI_GetProjTimeFromPPQPos(take, snappedPpq);
-                    }
-                }
+                const double st = VisualArticulationProjTime(take, ev);
                 const double et = (e + 1 < primary.size()) ? primary[e + 1].projTime : itemEnd;
                 spans.push_back(TimedArticulation{
                     st, (std::max)(st + 0.02, et), slot.name, makeShortLabel(slot.name), slot.colorRgb
@@ -3819,22 +3824,18 @@ void SyncBoundTrackArticulationsToContext(bool force) {
         }
         ArticulationContext::SetTrackArticulations(guid, std::move(spans), "expression-map");
     }
+    for (const auto& guid : g_publishedTracks) {
+        if (!published.contains(guid)) ArticulationContext::SetTrackArticulations(guid, {}, "expression-map");
+    }
+    g_publishedTracks = std::move(published);
 }
 
-void OnTimerTick() {
-    const ULONGLONG now = GetTickCount64();
-    if (g_lastTickMs != 0 && now - g_lastTickMs < 250) return;
-    g_lastTickMs = now;
-
-    const ProjectSnapshot ps = ProjectContext::Snapshot();
-    if (ps.project != g_lastProject) {
-        g_lastProject = ps.project;
-        LoadProjectBindings();
-        SyncBoundTrackArticulationsToContext(true);
-        InvalidateAllEditors();
-    } else if (g_modEnabled) {
-        SyncBoundTrackArticulationsToContext(false);
-    }
+void QueueArticulationSync() {
+    if (!g_modEnabled || g_syncTask || (g_trackToMapId.empty() && g_publishedTracks.empty())) return;
+    g_syncTask = ReaperBridge::ScheduleUiTask(80, [] {
+        g_syncTask = 0;
+        SyncBoundTrackArticulationsToContext();
+    });
 }
 
 // ============================================================================
@@ -3966,23 +3967,23 @@ public:
                 InvalidateAllEditors();
             });
         });
-        projectStateToken_ = EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
-            const bool switched = ev.GetBool("project_switched", false);
-            ReaperBridge::PostUiTask([switched]() {
-                if (switched) {
-                    g_lastProject = ProjectContext::Snapshot().project;
-                    LoadProjectBindings();
-                }
-                SyncBoundTrackArticulationsToContext(switched);
-                if (switched) {
-                    InvalidateAllEditors();
-                }
-            });
+        actionToken_ = EventBus::Subscribe("midi_editor.action_completed", [](const EventPayload&) {
+            if (!g_modEnabled) return;
+            QueueArticulationSync();
+            InvalidateAllEditors();
         });
-
-        g_lastProject = ProjectContext::Snapshot().project;
-        SyncBoundTrackArticulationsToContext(true);
-        timerToken_ = ReaperBridge::AddTimerCallback([]() { OnTimerTick(); });
+        projectStateToken_ = EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
+            if (!ev.GetBool("project_switched")) {
+                QueueArticulationSync();
+                return;
+            }
+            g_publishedTracks.clear(); // 框架已清空上一工程的 ArticulationContext
+            LoadProjectBindings();
+            SyncBoundTrackArticulationsToContext();
+            if (g_ui.hwnd && IsWindowVisible(g_ui.hwnd)) RefreshManagerAll();
+            InvalidateAllEditors();
+        });
+        SyncBoundTrackArticulationsToContext();
 
         SettingsUi::RegisterSection(SettingsSection{
             Id(),
@@ -3999,16 +4000,19 @@ public:
     }
 
     void OnStateChanged(const StateSnapshot& state) override {
-        g_modEnabled = IsEnabledInState(state);
+        const bool enabled = IsEnabledInState(state);
+        if (enabled == g_modEnabled) return;
+        g_modEnabled = enabled;
+        SyncBoundTrackArticulationsToContext();
         InvalidateAllEditors();
     }
 
     void Shutdown(bool isProcessTerminating) override {
         PhraseContext::keyswitches = nullptr;
-        if (timerToken_) {
-            ReaperBridge::RemoveTimerCallback(timerToken_);
-            timerToken_ = 0;
-        }
+        ReaperBridge::RemoveTimerCallback(g_syncTask);
+        g_syncTask = 0;
+        g_publishedTracks.clear();
+        EventBus::Unsubscribe(actionToken_);
         if (midiChangedToken_) {
             EventBus::Unsubscribe(midiChangedToken_);
             midiChangedToken_ = 0;
@@ -4033,7 +4037,7 @@ public:
     }
 
 private:
-    uint64_t timerToken_ = 0;
+    EventBus::Token actionToken_ = 0;
     EventBus::Token midiChangedToken_ = 0;
     EventBus::Token projectStateToken_ = 0;
 };

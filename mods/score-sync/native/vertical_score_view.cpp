@@ -1285,9 +1285,9 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(bool followTrackList,
     }
 
     // 4. 融合共享 HarmonyContext 的和弦轨时间线（修改和弦轨实时反映在总谱顶部！）
-    const auto sharedChords = HarmonyContext::ChordTimeline();
-    if (!sharedChords.empty()) {
-        for (const auto& c : sharedChords) {
+    const auto sharedChords = HarmonyContext::SharedChordTimeline();
+    if (!sharedChords->empty()) {
+        for (const auto& c : *sharedChords) {
             if (c.label.empty()) continue;
             doc.chords.push_back(ScoreChordSymbol{
                 doc.FindMeasureAtSec(c.startSec),
@@ -1320,7 +1320,8 @@ LiveScoreSnapshot BuildLiveScoreFromReaper(bool followTrackList,
     }
 
     // 5. 读取共享 ProjectContext 缓存的段落标记与工程 Regions（去重并在段落/Region 边界自动补双小节线）
-    for (const auto& mk : ProjectContext::Markers()) {
+    const auto sharedMarkers = ProjectContext::SharedMarkers();
+    for (const auto& mk : *sharedMarkers) {
         if (!mk.name.empty()) {
             const int mi = doc.FindMeasureAtSec(mk.startSec);
             const int tk = secToTick(mk.startSec);
@@ -1890,9 +1891,11 @@ public:
         playheadValid_ = true;
     }
 
-    void SetLoopRange(double startSec, double endSec) noexcept {
+    bool SetLoopRange(double startSec, double endSec) noexcept {
+        if (loopStartSec_ == startSec && loopEndSec_ == endSec) return false;
         loopStartSec_ = startSec;
         loopEndSec_ = endSec;
+        return true;
     }
 
     float DocWidth() const noexcept { return docW_; }
@@ -4871,14 +4874,16 @@ struct VerticalHookState {
     std::unordered_set<std::string> hiddenTrackGuids;
 
     ReaProject* lastProject = nullptr;
-    int lastProjStateCount = -2;
-    uint64_t lastHarmonyVer = 0;
+    uint64_t lastProjectVersion = 0;
+    uint64_t lastScaleVersion = 0;
     uint64_t lastHarmonyTimelineVer = 0;
     uint64_t lastArtVer = 0;
+    uint64_t lastVisibleTakesVersion = 0;
+    HWND lastTakeEditor = nullptr;
     std::vector<MediaItem_Take*> lastVisibleTakes;
     bool lastFollowTrackList = true;
-    ULONGLONG pendingRebuildSinceMs = 0;
-    ULONGLONG prefsSaveDueMs = 0;
+    uint64_t rebuildTask = 0;
+    uint64_t prefsSaveTask = 0;
     bool forceRebuild = true;
 
     float scrollX = 0.0f;
@@ -4910,8 +4915,13 @@ struct VerticalHookState {
     bool localLinksLoaded = false;
     std::vector<std::pair<std::string, std::wstring>> localProjectLinks;
 
-    uint64_t timerToken = 0;
-    EventBus::Token modeEvtToken = 0;
+    uint64_t syncTask = 0;
+    uint64_t guardTask = 0;
+    uint64_t loopTimer = 0;
+    EventBus::Token layoutEvtToken = 0;
+    EventBus::Token editorEvtToken = 0;
+    EventBus::Token projectEvtToken = 0;
+    EventBus::Token positionEvtToken = 0;
     EventBus::Token takesEvtToken = 0;
     EventBus::Token harmEvtToken = 0;
     EventBus::Token harmScaleEvtToken = 0;
@@ -5672,6 +5682,15 @@ void ClampScroll() {
     g_vh.renderer->SetScroll(g_vh.scrollX, g_vh.scrollY);
 }
 
+void SyncVerticalScoreOverlayTick();
+void QueueScoreSync() {
+    if (g_vh.syncTask) return;
+    g_vh.syncTask = ReaperBridge::ScheduleUiTask(1, [] {
+        g_vh.syncTask = 0;
+        SyncVerticalScoreOverlayTick();
+    });
+}
+
 void RebuildLiveScoreIfNeeded(bool force) {
     VerticalScorePrefs prefs;
     {
@@ -5686,17 +5705,28 @@ void RebuildLiveScoreIfNeeded(bool force) {
                          ? ms.editorHwnd
                          : ((g_vh.hookedEditor && IsWindow(g_vh.hookedEditor)) ? g_vh.hookedEditor : nullptr);
 
-    std::vector<MediaItem_Take*> visTakes;
+    const bool useSharedTakes = refEditor && refEditor == ms.editorHwnd && ms.projectVersion == ps.version;
+    const bool followChanged = prefs.followEditorTrackList != g_vh.lastFollowTrackList;
+    const bool projectSwitched = ps.project != g_vh.lastProject;
+    bool takesChanged = false;
     if (prefs.followEditorTrackList) {
-        visTakes = CollectEditorVisibleTakes(refEditor);
+        // 焦点离开 MIDI 编辑器后，仍可显示原窗口的谱面，此时才单独查询该窗口。
+        if (!useSharedTakes || force || followChanged || projectSwitched ||
+            g_vh.lastTakeEditor != refEditor || g_vh.lastVisibleTakesVersion != ms.visibleTakesVersion) {
+            auto takes = useSharedTakes ? MidiEditorContext::VisibleTakes() : CollectEditorVisibleTakes(refEditor);
+            if (useSharedTakes) {
+                std::sort(takes.begin(), takes.end());
+                takes.erase(std::unique(takes.begin(), takes.end()), takes.end());
+            }
+            takesChanged = takes != g_vh.lastVisibleTakes;
+            g_vh.lastVisibleTakes = std::move(takes);
+            g_vh.lastTakeEditor = refEditor;
+            g_vh.lastVisibleTakesVersion = ms.visibleTakesVersion;
+        }
     }
-
     const uint64_t artVer = ArticulationContext::Version();
-    const bool projectSwitched = (ps.project != g_vh.lastProject);
-    const bool followChanged = (prefs.followEditorTrackList != g_vh.lastFollowTrackList);
-    const bool takesChanged = prefs.followEditorTrackList && (visTakes != g_vh.lastVisibleTakes);
-    const bool stateDirty = (ps.stateChangeCount != g_vh.lastProjStateCount) ||
-                            (hs.version != g_vh.lastHarmonyVer) ||
+    const bool stateDirty = (ps.version != g_vh.lastProjectVersion) ||
+                            (hs.scaleVersion != g_vh.lastScaleVersion) ||
                             (hs.timelineVersion != g_vh.lastHarmonyTimelineVer) ||
                             (artVer != g_vh.lastArtVer);
 
@@ -5706,30 +5736,21 @@ void RebuildLiveScoreIfNeeded(bool force) {
         g_vh.activeSourcePath.clear();
     }
 
-    if (!force && !g_vh.forceRebuild && !projectSwitched && !followChanged && !takesChanged) {
-        if (!stateDirty) {
-            g_vh.pendingRebuildSinceMs = 0;
-            return;
-        }
-        const ULONGLONG now = GetTickCount64();
-        if (g_vh.pendingRebuildSinceMs == 0) {
-            g_vh.pendingRebuildSinceMs = now;
-            return;
-        }
-        if (now - g_vh.pendingRebuildSinceMs < 120ULL) {
-            return;
-        }
-    }
-
-    g_vh.pendingRebuildSinceMs = 0;
+    if (!force && !g_vh.forceRebuild && !projectSwitched && !followChanged && !takesChanged && !stateDirty) return;
+    ReaperBridge::RemoveTimerCallback(g_vh.rebuildTask);
+    g_vh.rebuildTask = 0;
     g_vh.forceRebuild = false;
     g_vh.lastProject = ps.project;
-    g_vh.lastProjStateCount = ps.stateChangeCount;
-    g_vh.lastHarmonyVer = hs.version;
+    g_vh.lastProjectVersion = ps.version;
+    g_vh.lastScaleVersion = hs.scaleVersion;
     g_vh.lastHarmonyTimelineVer = hs.timelineVersion;
     g_vh.lastArtVer = artVer;
     g_vh.lastFollowTrackList = prefs.followEditorTrackList;
-    g_vh.lastVisibleTakes = visTakes;
+    if (!prefs.followEditorTrackList) g_vh.lastVisibleTakes.clear();
+    // 首帧也可能由窗口消息同步触发，此时宿主可能已在本次定时器采集后切换工程。
+    const auto visTakes = useSharedTakes && prefs.followEditorTrackList && !ProjectContext::IsCurrent(ps)
+                              ? CollectEditorVisibleTakes(refEditor)
+                              : g_vh.lastVisibleTakes;
 
     const std::wstring srcPath = ResolveProjectSourceScorePath(ps.project);
     g_vh.activeSourcePath = srcPath;
@@ -5804,7 +5825,7 @@ void ApplyLayoutOnlyRefresh() {
     const ProjectSnapshot ps = ProjectContext::Snapshot();
     g_vh.renderer->SetData(&g_vh.liveDoc, prefs);
     const bool transportActive = ps.isPlaying || ps.isPaused;
-    const double curSec = transportActive ? ps.playPosSec : ps.editCursorSec;
+    const double curSec = ps.ReferencePositionSec();
     g_vh.renderer->UpdatePlayhead(curSec, transportActive);
     g_vh.lastDrawnSec = curSec;
     g_vh.lastDrawnPlaying = transportActive;
@@ -5814,7 +5835,6 @@ void ApplyLayoutOnlyRefresh() {
     }
 }
 
-void SyncVerticalScoreOverlayTick();
 
 void ApplyPrefsUpdate(const VerticalScorePrefs& nextPrefs, bool deferDiskSave) {
     VerticalScorePrefs prevPrefs;
@@ -5822,11 +5842,16 @@ void ApplyPrefsUpdate(const VerticalScorePrefs& nextPrefs, bool deferDiskSave) {
         std::lock_guard<std::mutex> lock(g_vh.mutex);
         prevPrefs = g_vh.prefs;
         g_vh.prefs = nextPrefs;
+        ReaperBridge::RemoveTimerCallback(g_vh.prefsSaveTask);
+        g_vh.prefsSaveTask = 0;
         if (!deferDiskSave) {
-            g_vh.prefsSaveDueMs = 0;
             SavePrefsToStore(g_vh.prefs);
         } else {
-            g_vh.prefsSaveDueMs = GetTickCount64() + 300;
+            g_vh.prefsSaveTask = ReaperBridge::ScheduleUiTask(300, [] {
+                std::lock_guard<std::mutex> guard(g_vh.mutex);
+                g_vh.prefsSaveTask = 0;
+                SavePrefsToStore(g_vh.prefs);
+            });
         }
     }
 
@@ -6288,6 +6313,8 @@ LRESULT CALLBACK VerticalCanvasWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             break;
         }
         case WM_DESTROY: {
+            ReaperBridge::RemoveTimerCallback(g_vh.loopTimer);
+            g_vh.loopTimer = 0;
             if (g_vh.renderer) g_vh.renderer->Shutdown();
             g_vh.renderer.reset();
             g_vh.canvasHwnd = nullptr;
@@ -6309,6 +6336,8 @@ void HideCanvasOverlay() {
             ShowWindow(g_vh.canvasHwnd, SW_HIDE);
         }
     }
+    ReaperBridge::RemoveTimerCallback(g_vh.loopTimer);
+    g_vh.loopTimer = 0;
     const bool wasVisible = g_vh.canvasVisible;
     g_vh.canvasVisible = false;
     g_vh.draggingLoop = false;
@@ -6321,6 +6350,13 @@ void HideCanvasOverlay() {
             InvalidateRect(g_vh.hookedMidiView, nullptr, TRUE);
         }
     }
+}
+
+void RefreshLoopRange() {
+    if (!g_vh.canvasVisible || !g_vh.renderer || !g_vh.canvasHwnd || !IsWindowVisible(g_vh.canvasHwnd)) return;
+    double start = 0.0, end = 0.0;
+    if (GetSet_LoopTimeRange2) GetSet_LoopTimeRange2(nullptr, false, true, &start, &end, false);
+    if (g_vh.renderer->SetLoopRange(start, end)) InvalidateRect(g_vh.canvasHwnd, nullptr, FALSE);
 }
 
 void ActivateCanvasOverlayOnHost(HWND host) {
@@ -6347,6 +6383,8 @@ void ActivateCanvasOverlayOnHost(HWND host) {
         RebuildLiveScoreIfNeeded(false);
     }
     ShowWindow(g_vh.canvasHwnd, SW_SHOWNA);
+    if (!g_vh.loopTimer) g_vh.loopTimer = ReaperBridge::AddTimerCallback(RefreshLoopRange, 150);
+    RefreshLoopRange();
     RedrawWindow(g_vh.canvasHwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
     s_inActivate = false;
 }
@@ -6435,6 +6473,8 @@ LRESULT CALLBACK MidiViewSizeSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 }
 
 void DetachHookedMidiView(bool isProcessTerminating) {
+    ReaperBridge::RemoveTimerCallback(g_vh.loopTimer);
+    g_vh.loopTimer = 0;
     if (!isProcessTerminating) {
         if (g_vh.hookedMidiView && IsWindow(g_vh.hookedMidiView)) {
             ApplyMidiViewClipStyle(g_vh.hookedMidiView, false);
@@ -6525,15 +6565,12 @@ bool EnsureCanvasAttached(HWND editorHwnd, HWND midiViewHwnd) {
     return true;
 }
 
+void UpdateScorePlayhead();
 void SyncVerticalScoreOverlayTick() {
     VerticalScorePrefs p;
     {
         std::lock_guard<std::mutex> lock(g_vh.mutex);
         p = g_vh.prefs;
-        if (g_vh.prefsSaveDueMs != 0 && GetTickCount64() >= g_vh.prefsSaveDueMs) {
-            g_vh.prefsSaveDueMs = 0;
-            SavePrefsToStore(g_vh.prefs);
-        }
     }
 
     const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
@@ -6547,7 +6584,15 @@ void SyncVerticalScoreOverlayTick() {
 
     // 只要 MIDI 编辑器存在 midiscoreview（无论导入谱轨还是普通多轨），提前预挂载隐藏画布与子类化，
     // 确保切入乐谱模式收到 WM_SHOWWINDOW 的同一毫秒即刻接管，彻底消除先闪一帧原生视图。
-    if (p.enabled && ms.editorHwnd && !ShouldSuppressNotationOverlay(ms.editorHwnd) &&
+    const bool suppressed = ms.editorHwnd && ShouldSuppressNotationOverlay(ms.editorHwnd);
+    if (suppressed && !g_vh.guardTask && g_vh.seenEditors.contains(ms.editorHwnd) &&
+        GetTickCount64() - g_vh.seenEditors.at(ms.editorHwnd).firstSeenMs <= kNewEditorPianoRollGuardMs) {
+        g_vh.guardTask = ReaperBridge::ScheduleUiTask(static_cast<unsigned>(kNewEditorPianoRollGuardMs + 1), [] {
+            g_vh.guardTask = 0;
+            SyncVerticalScoreOverlayTick();
+        });
+    }
+    if (p.enabled && ms.editorHwnd && !suppressed &&
         ms.scoreViewHwnd && IsWindow(ms.scoreViewHwnd) &&
         g_vh.hookedMidiView != ms.scoreViewHwnd) {
         EnsureCanvasAttached(ms.editorHwnd, ms.scoreViewHwnd);
@@ -6570,7 +6615,7 @@ void SyncVerticalScoreOverlayTick() {
 
     // 默认打开模式隔离由 SyncEditorTrackMode 负责；一旦处于乐谱模式，所有普通多轨与导入轨均启用 MuseScore 纵向渲染
     const bool wantOverlay = p.enabled && targetEditor != nullptr && targetHost != nullptr &&
-                             !ShouldSuppressNotationOverlay(targetEditor);
+                             !(targetEditor == ms.editorHwnd ? suppressed : ShouldSuppressNotationOverlay(targetEditor));
 
     if (!wantOverlay) {
         HideCanvasOverlay();
@@ -6582,19 +6627,20 @@ void SyncVerticalScoreOverlayTick() {
 
     if (!g_vh.canvasVisible) {
         ActivateCanvasOverlayOnHost(targetHost);
+    } else {
+        RebuildLiveScoreIfNeeded(false);
+        RefreshLoopRange();
     }
+    UpdateScorePlayhead();
+}
 
-    RebuildLiveScoreIfNeeded(false);
-
-    // 同步循环区与实时播放指针（取消函数内 static 节流，保证重开/缩放后立即可见）
-    const ProjectSnapshot ps = ProjectContext::Snapshot();
+// 播放只推进指针与滚动，不探测窗口、不枚举 Take，也不检查排谱数据。
+void UpdateScorePlayhead() {
+    if (!g_vh.canvasVisible || !g_vh.canvasHwnd || !IsWindowVisible(g_vh.canvasHwnd)) return;
+    const auto ps = ProjectContext::Snapshot();
     if (g_vh.renderer) {
-        double ls = 0.0, le = 0.0;
-        if (GetSet_LoopTimeRange2) GetSet_LoopTimeRange2(nullptr, false, true, &ls, &le, false);
-        g_vh.renderer->SetLoopRange(ls, le);
-
         const bool transportActive = ps.isPlaying || ps.isPaused;
-        const double curSec = transportActive ? ps.playPosSec : ps.editCursorSec;
+        const double curSec = ps.ReferencePositionSec();
         const bool needPlayheadRedraw = (std::abs(curSec - g_vh.lastDrawnSec) > 0.004) ||
                                         (transportActive != g_vh.lastDrawnPlaying);
         bool scrolled = false;
@@ -6618,7 +6664,12 @@ void SyncVerticalScoreOverlayTick() {
         g_vh.lastTickPlaying = ps.isPlaying;
 
         const bool manualScrollCooldown = (g_vh.lastManualScrollMs != 0) && ((nowMs - g_vh.lastManualScrollMs) < 2500);
-        if (ps.isPlaying && p.followPlayback && !manualScrollCooldown &&
+        bool followPlayback = false;
+        if (ps.isPlaying && !manualScrollCooldown) {
+            std::lock_guard<std::mutex> lock(g_vh.mutex);
+            followPlayback = g_vh.prefs.followPlayback;
+        }
+        if (followPlayback &&
             !g_vh.draggingScrollbar && !g_vh.draggingLoop) {
             RECT rc{};
             GetClientRect(g_vh.canvasHwnd, &rc);
@@ -6667,23 +6718,33 @@ void NativeNotationVerticalHook::Initialize() {
     }
     g_vh.forceRebuild = true;
 
-    g_vh.modeEvtToken = EventBus::Subscribe("midi_editor.mode_changed", [](const EventPayload&) {
-        ReaperBridge::PostUiTask([]() { SyncVerticalScoreOverlayTick(); });
+    g_vh.layoutEvtToken = EventBus::Subscribe("midi_editor.layout_changed", [](const EventPayload&) { QueueScoreSync(); });
+    g_vh.editorEvtToken = EventBus::Subscribe("midi_editor.changed", [](const EventPayload&) { QueueScoreSync(); });
+    g_vh.positionEvtToken = EventBus::Subscribe("project.position_changed", [](const EventPayload&) { UpdateScorePlayhead(); });
+    g_vh.projectEvtToken = EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
+        if (ev.GetBool("project_switched")) {
+            QueueScoreSync();
+        } else if (g_vh.canvasVisible && !g_vh.rebuildTask) {
+            g_vh.rebuildTask = ReaperBridge::ScheduleUiTask(120, [] {
+                g_vh.rebuildTask = 0;
+                if (g_vh.canvasVisible) SyncVerticalScoreOverlayTick();
+            });
+        }
     });
-    g_vh.takesEvtToken = EventBus::Subscribe("midi_editor.takes_changed", [](const EventPayload&) {
-        ReaperBridge::PostUiTask([]() { SyncVerticalScoreOverlayTick(); });
+    g_vh.takesEvtToken = EventBus::Subscribe("midi_editor.takes_changed", [](const EventPayload& ev) {
+        if (ev.GetBool("visible_changed", true)) QueueScoreSync();
     });
     g_vh.harmEvtToken = EventBus::Subscribe("harmony.timeline_changed", [](const EventPayload&) {
         if (g_vh.canvasVisible && g_vh.liveDoc.fromSourceFile) {
             g_vh.harmonyEditedSinceSourceLoad = true;
         }
-        g_vh.forceRebuild = true;
+        NativeNotationVerticalHook::RequestRebuild();
     });
     g_vh.harmScaleEvtToken = EventBus::Subscribe("harmony.scale_changed", [](const EventPayload&) {
-        g_vh.forceRebuild = true;
+        NativeNotationVerticalHook::RequestRebuild();
     });
     g_vh.artEvtToken = EventBus::Subscribe("articulation.changed", [](const EventPayload&) {
-        g_vh.forceRebuild = true;
+        NativeNotationVerticalHook::RequestRebuild();
     });
     if (!g_vh.cbtHook) {
         const DWORD mainTid = ReaperBridge::MainThreadId() ? ReaperBridge::MainThreadId() : GetCurrentThreadId();
@@ -6697,9 +6758,7 @@ void NativeNotationVerticalHook::Initialize() {
         plugin_register("hookpostcommand2", reinterpret_cast<void*>(&OnScorePostCommand2));
         g_vh.postCmdHookRegistered = true;
     }
-    g_vh.timerToken = ReaperBridge::AddTimerCallback([]() {
-        SyncVerticalScoreOverlayTick();
-    });
+    QueueScoreSync();
 }
 
 void NativeNotationVerticalHook::Shutdown(bool isProcessTerminating) {
@@ -6734,19 +6793,20 @@ void NativeNotationVerticalHook::Shutdown(bool isProcessTerminating) {
     g_vh.seenEditors.clear();
     {
         std::lock_guard<std::mutex> lock(g_vh.mutex);
-        if (g_vh.prefsSaveDueMs != 0) {
-            g_vh.prefsSaveDueMs = 0;
+        if (g_vh.prefsSaveTask) {
+            ReaperBridge::RemoveTimerCallback(g_vh.prefsSaveTask);
+            g_vh.prefsSaveTask = 0;
             SavePrefsToStore(g_vh.prefs);
         }
     }
-    if (g_vh.timerToken) {
-        ReaperBridge::RemoveTimerCallback(g_vh.timerToken);
-        g_vh.timerToken = 0;
-    }
-    if (g_vh.modeEvtToken) {
-        EventBus::Unsubscribe(g_vh.modeEvtToken);
-        g_vh.modeEvtToken = 0;
-    }
+    ReaperBridge::RemoveTimerCallback(g_vh.syncTask);
+    ReaperBridge::RemoveTimerCallback(g_vh.guardTask);
+    ReaperBridge::RemoveTimerCallback(g_vh.rebuildTask);
+    g_vh.syncTask = g_vh.guardTask = g_vh.rebuildTask = 0;
+    EventBus::Unsubscribe(g_vh.layoutEvtToken);
+    EventBus::Unsubscribe(g_vh.editorEvtToken);
+    EventBus::Unsubscribe(g_vh.projectEvtToken);
+    EventBus::Unsubscribe(g_vh.positionEvtToken);
     if (g_vh.takesEvtToken) {
         EventBus::Unsubscribe(g_vh.takesEvtToken);
         g_vh.takesEvtToken = 0;
@@ -6775,7 +6835,8 @@ void NativeNotationVerticalHook::SetEnabled(bool enabled) {
     {
         std::lock_guard<std::mutex> lock(g_vh.mutex);
         g_vh.prefs.enabled = enabled;
-        g_vh.prefsSaveDueMs = 0;
+        ReaperBridge::RemoveTimerCallback(g_vh.prefsSaveTask);
+        g_vh.prefsSaveTask = 0;
         SavePrefsToStore(g_vh.prefs);
     }
     SyncVerticalScoreOverlayTick();
@@ -6792,6 +6853,7 @@ void NativeNotationVerticalHook::SetPrefs(const VerticalScorePrefs& prefs) {
 
 void NativeNotationVerticalHook::RequestRebuild() {
     g_vh.forceRebuild = true;
+    if (g_vh.canvasVisible) QueueScoreSync();
 }
 
 void NativeNotationVerticalHook::SyncNow() {

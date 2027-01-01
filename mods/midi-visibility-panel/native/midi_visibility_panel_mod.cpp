@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <atomic>
 #include <commctrl.h>
-#include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -14,7 +13,6 @@ namespace rmf::mods {
 namespace {
 
 constexpr int kMidiSectionId = 32060;
-constexpr int kMidiCmdToggleTrackList = 40818;
 constexpr UINT_PTR kEditorSubclassId = 0x524D5650u;
 constexpr int kSplitterHitHalfPx = 5;
 
@@ -41,14 +39,10 @@ struct State {
     int cachedEdW = 0;
     bool forwardingSplitDrag = false;
 
-    uint64_t timerToken = 0;
+    EventBus::Token layoutToken = 0;
 };
 
 State g_st;
-
-bool IsNativeTrackListOpen() noexcept {
-    return GetToggleCommandStateEx && GetToggleCommandStateEx(kMidiSectionId, kMidiCmdToggleTrackList) == 1;
-}
 
 bool IsCanvasWindow(HWND child, const wchar_t* cls) noexcept {
     if (_wcsicmp(cls, L"REAPERmidiview") == 0 ||
@@ -68,14 +62,9 @@ bool IsCanvasWindow(HWND child, const wchar_t* cls) noexcept {
 // 其余主区域子控件（midipianoview / midiview / 滚动条 / 底部栏）保持 REAPER 计算的原生宽高并整体右移。
 void ApplyNativeTrackListLeft(HWND ed) {
     if (!ed || !IsWindow(ed) || g_st.inRelayout) return;
-    if (!g_st.enabled.load(std::memory_order_acquire) || !g_st.dockLeft || !IsNativeTrackListOpen()) {
-        g_st.currentlyDockedLeft = false;
-        g_st.cachedStripW = 0;
-        return;
-    }
-
     const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
-    if (ms.mode == MidiViewMode::Notation) {
+    if (!g_st.enabled.load(std::memory_order_acquire) || !g_st.dockLeft ||
+        ms.editorHwnd != ed || !ms.trackListOpen || ms.mode == MidiViewMode::Notation) {
         g_st.currentlyDockedLeft = false;
         g_st.cachedStripW = 0;
         return;
@@ -377,14 +366,14 @@ void ShowGhostScopeMenu() {
     }
 }
 
-void OnTimerTick() {
+void SyncEditorLayout() {
     if (!g_st.enabled.load(std::memory_order_acquire)) return;
     const MidiEditorSnapshot ms = MidiEditorContext::Snapshot();
     if (ms.editorHwnd && IsWindow(ms.editorHwnd)) {
         if (ms.editorHwnd != g_st.editorHwnd) {
             AttachToEditor(ms.editorHwnd);
-        } else if (g_st.dockLeft && !g_st.forwardingSplitDrag) {
-            ApplyNativeTrackListLeft(ms.editorHwnd);
+        } else if (!g_st.forwardingSplitDrag) {
+            NativeEditorLayout::Apply(ms.editorHwnd);
         }
     } else if (g_st.editorHwnd) {
         DetachEditor();
@@ -437,7 +426,10 @@ public:
                 []() { ShowGhostScopeMenu(); },
                 "👁️  幽灵音符范围...");
 
-        g_st.timerToken = ReaperBridge::AddTimerCallback(OnTimerTick);
+        g_st.layoutToken = EventBus::Subscribe("midi_editor.layout_changed", [](const EventPayload&) {
+            SyncEditorLayout();
+        });
+        SyncEditorLayout();
 
         ModActivationResult res;
         res.status = ModHealthStatus::Active;
@@ -455,16 +447,14 @@ public:
             } else if (g_st.editorHwnd && IsWindow(g_st.editorHwnd)) {
                 NativeEditorLayout::Restore(g_st.editorHwnd);
             } else {
-                OnTimerTick();
+                SyncEditorLayout();
             }
         }
     }
 
     void Shutdown(bool /*isProcessTerminating*/) override {
-        if (g_st.timerToken != 0) {
-            ReaperBridge::RemoveTimerCallback(g_st.timerToken);
-            g_st.timerToken = 0;
-        }
+        EventBus::Unsubscribe(g_st.layoutToken);
+        g_st.layoutToken = 0;
         DetachEditor();
     }
 };

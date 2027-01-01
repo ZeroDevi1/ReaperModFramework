@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <commctrl.h>
+#include <memory>
 #include <mutex>
 #include <unordered_set>
 #include <vector>
@@ -19,6 +20,12 @@ struct ObserverSub {
 
 std::mutex g_obsMutex;
 std::vector<ObserverSub> g_subs;
+struct VisibilitySub {
+    Win32DialogObserver::Token token;
+    Win32DialogObserver::VisibilityCallback cb;
+};
+using VisibilityList = std::vector<VisibilitySub>;
+auto g_visibilitySubs = std::make_shared<VisibilityList>();
 std::atomic<uint64_t> g_nextObsToken{1};
 std::atomic<bool> g_running{false};
 HHOOK g_cbtHook = nullptr;
@@ -109,10 +116,24 @@ void DispatchEvent(HWND hwnd, WindowEventKind kind) {
     }
 }
 
+void DispatchVisibility(HWND hwnd, WindowEventKind kind) {
+    wchar_t cls[128]{};
+    if (!GetClassNameW(hwnd, cls, 128)) return;
+    // 批量恢复工作区时复用订阅列表，允许在回调内取消订阅。
+    std::shared_ptr<const VisibilityList> subs;
+    {
+        std::lock_guard<std::mutex> lock(g_obsMutex);
+        subs = g_visibilitySubs;
+    }
+    for (const auto& sub : *subs) sub.cb(hwnd, cls, kind);
+}
+
 LRESULT CALLBACK CbtHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode >= 0 && g_running.load(std::memory_order_acquire)) {
         HWND hwnd = reinterpret_cast<HWND>(wParam);
-        if (nCode == HCBT_ACTIVATE && hwnd) {
+        if (nCode == HCBT_CREATEWND && hwnd && !g_winEventHook) {
+            DispatchVisibility(hwnd, WindowEventKind::Created);
+        } else if (nCode == HCBT_ACTIVATE && hwnd) {
             DispatchEvent(hwnd, WindowEventKind::Activated);
         } else if (nCode == HCBT_DESTROYWND && hwnd) {
             DispatchEvent(hwnd, WindowEventKind::Destroyed);
@@ -132,7 +153,12 @@ void CALLBACK WinEventProc(
     if (!g_running.load(std::memory_order_acquire)) return;
     if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
 
-    if (event == EVENT_OBJECT_SHOW) {
+    if (event == EVENT_OBJECT_CREATE) {
+        DispatchVisibility(hwnd, WindowEventKind::Created);
+    } else if (event == EVENT_OBJECT_HIDE) {
+        DispatchVisibility(hwnd, WindowEventKind::Hidden);
+    } else if (event == EVENT_OBJECT_SHOW) {
+        DispatchVisibility(hwnd, WindowEventKind::Shown);
         DispatchEvent(hwnd, WindowEventKind::Shown);
     } else if (event == EVENT_OBJECT_DESTROY) {
         DispatchEvent(hwnd, WindowEventKind::Destroyed);
@@ -159,8 +185,8 @@ bool Win32DialogObserver::Start(DWORD mainThreadId) {
 
     g_cbtHook = SetWindowsHookExW(WH_CBT, CbtHookProc, nullptr, g_mainTid);
     g_winEventHook = SetWinEventHook(
-        EVENT_OBJECT_DESTROY,
-        EVENT_OBJECT_SHOW,
+        EVENT_OBJECT_CREATE,
+        EVENT_OBJECT_HIDE,
         nullptr,
         WinEventProc,
         g_targetPid,
@@ -186,6 +212,7 @@ void Win32DialogObserver::Stop() {
     }
     std::lock_guard<std::mutex> lock(g_obsMutex);
     g_subs.clear();
+    g_visibilitySubs = std::make_shared<VisibilityList>();
 }
 
 Win32DialogObserver::Token Win32DialogObserver::Subscribe(Callback cb) {
@@ -196,9 +223,20 @@ Win32DialogObserver::Token Win32DialogObserver::Subscribe(Callback cb) {
     return tok;
 }
 
+Win32DialogObserver::Token Win32DialogObserver::SubscribeVisibility(VisibilityCallback cb) {
+    if (!cb) return 0;
+    const Token tok = g_nextObsToken.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_obsMutex);
+    if (g_visibilitySubs.use_count() > 1) g_visibilitySubs = std::make_shared<VisibilityList>(*g_visibilitySubs);
+    g_visibilitySubs->push_back({tok, std::move(cb)});
+    return tok;
+}
+
 void Win32DialogObserver::Unsubscribe(Token token) {
     if (token == 0) return;
     std::lock_guard<std::mutex> lock(g_obsMutex);
+    if (g_visibilitySubs.use_count() > 1) g_visibilitySubs = std::make_shared<VisibilityList>(*g_visibilitySubs);
+    std::erase_if(*g_visibilitySubs, [token](const auto& sub) { return sub.token == token; });
     g_subs.erase(
         std::remove_if(g_subs.begin(), g_subs.end(),
                        [token](const ObserverSub& s) { return s.token == token; }),

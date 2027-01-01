@@ -32,16 +32,20 @@ std::vector<Control> Controls(MediaItem* item, const std::set<int>& numbers, std
     int n = 0, count = 0, text = 0;
     MIDI_CountEvts(take, &n, &count, &text);
     std::vector<Control> out;
+    const double start = Start(item), length = Length(item);
     for (int i = 0; i < count; ++i) {
         Control c{};
         double ppq = 0;
         if (!MIDI_GetCC(take, i, &c.selected, &c.muted, &ppq, &c.status, &c.channel, &c.number, &c.value) ||
             c.status != 0xB0 || !numbers.contains(c.number)) continue;
-        c.pos = (MIDI_GetProjTimeFromPPQPos(take, ppq) - Start(item)) / Length(item);
+        c.pos = (MIDI_GetProjTimeFromPPQPos(take, ppq) - start) / length;
         if (c.pos < -epsilon || c.pos >= 1 - epsilon) continue;
+        if (indices) {
+            indices->push_back(i);
+            continue;
+        }
         MIDI_GetCCShape(take, i, &c.shape, &c.tension);
         out.push_back(c);
-        if (indices) indices->push_back(i);
     }
     return out;
 }
@@ -58,8 +62,9 @@ bool PasteControls(MediaItem* item) {
     int n = 0, index = 0, text = 0;
     MIDI_CountEvts(take, &n, &index, &text);
     const bool defer = true;
-    for (auto c : clipboard.controls) {
-        auto ppq = MIDI_GetPPQPosFromProjTime(take, Start(item) + c.pos * Length(item));
+    const double start = Start(item), length = Length(item);
+    for (const auto& c : clipboard.controls) {
+        auto ppq = MIDI_GetPPQPosFromProjTime(take, start + c.pos * length);
         if (!MIDI_InsertCC(take, c.selected, c.muted, ppq, c.status, c.channel, c.number, c.value) ||
             !MIDI_SetCCShape(take, index++, c.shape, c.tension, &defer)) {
             ok = false;
@@ -67,6 +72,7 @@ bool PasteControls(MediaItem* item) {
         }
     }
     MIDI_Sort(take);
+    MidiEditorContext::InvalidateControllers(take);
     return ok;
 }
 

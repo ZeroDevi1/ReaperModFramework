@@ -153,4 +153,52 @@ REAPER 的音符主体没有独立的上下半区修饰键，因此力度使用 
 - [NativeEditorLayout](framework/native/src/native_editor_layout.cpp) 按 HWND 协同管理左侧检查器（`Slot::Inspector`）、原生轨道列表（`Slot::TrackList`）与居中工具栏（`Slot::Toolbar`），维护左侧保留宽度与托管子窗口注册，在宿主处理尺寸和 DPI 变化后顺序应用调整。卸载布局项时请求宿主重新布局。
 - 修改工程数据使用 `ScopedUndoBlock`。绘制路径避免磁盘 I/O 和大型 Chunk 解析。新增 SDK 调用在 [reaper_api.h](framework/native/include/rmf/reaper_api.h) 按需声明。构建产物留在 `dist/`。
 
+### 共享上下文的读取与刷新
+
+框架在 REAPER 主线程先采集工程和 MIDI 编辑器状态，再运行各 Mod 的定时回调。Mod 用 `EventBus` 接收变化通知，从对应的 Context 读取快照。首次启用时主动读取一次，以覆盖订阅前已经生效的状态。
+
+[ContextServices](framework/native/src/context_services.cpp) 通过官方 SDK 的 `csurf_inst` 注册一个后台 `IReaperControlSurface`，并通过 `hookpostcommand2` 接收动作完成通知。回调只设置原子标志，同一帧的重复通知合并到下一次主线程采集。回调参数中的宿主指针不会被保存。卸载时注销这两个接口。启用日志时可通过 `[Context] csurf_inst=1 hookpostcommand2=1` 确认注册结果。
+
+| 使用场景 | 读取方式 | 更新条件 |
+|---|---|---|
+| 工程与编排选区 | `ProjectContext::Snapshot()`、`SelectedItems()` | 跨工程比较 `version`。轨道多选使用 `selectionVersion`，Item 选区使用 `itemSelectionVersion` 和 `project.item_selection_changed`。 |
+| 播放指针和编辑光标 | `ProjectSnapshot::ReferencePositionSec()` | `project.position_changed` 通知参考位置、编辑光标或播放状态变化。播放和暂停时取播放位置，停止时快照的 `playPosSec` 与编辑光标一致。 |
+| 活动轨道发送 | `ProjectContext::ActiveTrackSends()` | 按 `sendsVersion` 刷新。查询其他轨道或执行依赖最新路由的命令时使用 `QueryTrackSends(track)`。 |
+| FX 链与音源 | `ProjectSnapshot::routingVersion` | FX 重排、轨道结构、发送目标或 MIDI 路由变化会使发现缓存失效。音源浮窗状态实时查询，关闭旧浮窗前通过 FX GUID 核对实例。 |
+| 混音台与波形 | `project.mixer_scroll_changed`、`project.fx_display_changed`、`project.send_values_changed`、`project.mix_changed` | 滚动后重新定位抽屉。FX 链或参数信息变化时清理插件缓存。电平、静音和独奏变化在稳定 150 ms 后刷新波形。 |
+| 标记和和弦绘制 | `ProjectContext::SharedMarkers()`、`HarmonyContext::SharedChordTimeline()` | 持有只读快照，分别比较 `markersVersion` 和 `timelineVersion`。需要独立副本时使用 `Markers()`、`ChordTimeline()`。 |
+| 调性和实时和弦 | `HarmonyContext::Snapshot()`、`ChordAtTime()` | 排谱使用 `scaleVersion` 和 `timelineVersion`。高亮和跟随模式分别订阅 `harmony.chord_changed` 和 `harmony.follow_changed`。和弦区间包含起点，不含终点。 |
+| MIDI 编辑器 | `MidiEditorContext::VisibleTakes()`、`EditableTakes()` | `midi_editor.takes_changed` 分别提供 `visible_changed`、`editable_changed`。可见集合与可编辑列表各有版本号。 |
+| 原生窗口布局 | `MidiEditorSnapshot::trackListOpen`、`ProjectContext::ArrangeTrackViewHwnd()` | 用 `midi_editor.layout_changed` 同步编辑器、视图模式和轨道列表开关。用 `project.arrange_view_changed` 重新绑定编排窗口。尺寸和分隔条变化由原生窗口消息处理。 |
+| CC 与演奏法 | `MidiEditorContext::Controllers(take)` | 包络和表达映射共享未静音的 CC 编号及 Bank/Program 事件。快照保存 PPQ，使用方按当前工程换算时间。依赖事件索引的写操作前后调用 `InvalidateControllers(take)`。 |
+| MIDI 设备 | `MidiDeviceContext::Snapshot()` | 设备变化使用 `midi.devices_changed`，面板采集到的新输入摘要使用 `midi.input_changed`。热插拔使用系统设备通知，延后重连由 `project.transport_changed` 唤醒。 |
+
+工程身份、编辑计数和编辑光标按宿主帧读取。播放或暂停时额外读取播放位置。选轨、走带、轨道标题、发送、FX、标记和速度依靠 Control Surface 回调触发更新。工程稳定时每秒核对轨道和走带状态，未收到标记通知的编辑也会在一秒内核对标记。若 `csurf_inst` 注册失败，框架逐帧读取走带状态和首条选轨，每 200 ms 校准轨道详情。Item 选区独立按工程变化、主窗口动作及 200 ms 间隔核对。
+
+连续编辑期间，和弦轨在 100 ms 内合并重复刷新，切换工程和工作台写入立即同步。重叠和弦以起点最晚且仍覆盖当前位置的和弦为准。
+
+MIDI 编辑器打开时跟踪活动 Take。编辑器切换、子窗口创建、缓存句柄失效或显式调用 `RefreshNow()` 时重新查找视图。MIDI 动作结束后重新核对 Take 和控制器哈希，并通过 `midi_editor.action_completed` 通知通道。乐谱模式每 80 ms 核对布局，其他模式每 200 ms 核对布局。所有模式的 Take 列表每 200 ms 校准一次。控制器缓存非空时每 5 秒清理过期条目。
+
+快照中的宿主指针由 REAPER 持有。跨帧使用前在主线程调用 `ProjectContext::IsCurrent(snapshot)`，使用缓存的 Take 时还应核对 `MidiEditorSnapshot::projectVersion`。需要在命令内立即读取宿主变更时调用对应的 `RefreshNow()`，绘制回调只读缓存。
+
+### 周期回调与延时任务
+
+导航器和混音台启用时查找已有窗口，之后通过 [Win32DialogObserver::SubscribeVisibility](framework/native/include/rmf/dialog_observer.h) 接收主线程控件及停靠容器的创建、显示和隐藏事件。回调内筛选窗口并合并挂载请求，等宿主完成窗口初始化再绑定。销毁时通过 `WM_NCDESTROY` 解除子类化，停用时取消待执行任务。弹窗订阅仍使用 `Subscribe`。
+
+一次性工作使用 [ReaperBridge::ScheduleUiTask](framework/native/include/rmf/reaper_bridge.h)。任务在主线程周期回调结束后按到期时间派发，返回的令牌可传给 `RemoveTimerCallback` 取消。关闭窗口、禁用 Mod 或卸载时取消未执行的任务。表达映射在 80 ms 内合并连续工程编辑，音频自动跟速在 100 ms 内合并请求，录音结束后再检查。
+
+MIDI 控制器快照按 Take 按需创建。工程版本变化或距离上次校验达到 200 ms 后，下次读取会通过 `MIDI_GetHash` 核对内容。相同内容复用原快照，切换工程时清空缓存。乐句复制、粘贴等需要静音状态、曲线形状或实时索引的命令仍直接读取 SDK。
+
+多轨编辑和 MIDI 检查器订阅 `midi_editor.selection_invalidated`。框架合并原生编辑器输入、活动 Take 和工程版本变化，在鼠标释放且内部同步结束后通知订阅者。事件只表示选区需要复查。编排区选轨使用 `project.item_selection_changed`，文件夹分组维护按工程事件合并到 100 ms 内执行。
+
+`AddTimerCallback(callback, intervalMs)` 的间隔为 0 时按宿主帧派发，指定正值时按最小间隔派发，错过的周期不会补跑。以下间隔是主线程调度目标，实际延迟受宿主负载影响。
+
+| 功能 | 主要触发条件 | 保留的周期工作 |
+|---|---|---|
+| 垂直乐谱 | 编辑器、和声和演奏法事件触发同步。普通工程编辑在 120 ms 内合并。播放位置事件只更新播放指针和滚动。 | 乐谱显示期间每 150 ms 核对循环区。 |
+| 波形概览 | 工程、选轨和和弦事件更新背景。可见时合并 50 ms 内的编排区重绘、滚动和缩放消息，同步视野和时间选区。播放位置跨过像素列时局部重绘。 | 仅在波形可见且采集队列未完成时逐帧处理 Take。 |
+| 通道效果链 | 轨道、效果器和发送事件触发刷新。窗口显示、滚动、尺寸和 DPI 消息触发抽屉布局。 | 仅可见的增益衰减表逐帧采样，停播时仍响应实时输入。展开动画结束后停止动画计时器。 |
+
+默认缩放仅在打开编辑器后短时采样，设备面板关闭时注销信号灯回调，音阶助理和原生 MIDI 通道完成初始化后注销启动回调。
+
 更完整的贡献与验收约定见 [AGENTS.md](AGENTS.md)。

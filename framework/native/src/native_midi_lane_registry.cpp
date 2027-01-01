@@ -50,7 +50,30 @@ HWND GetEditorHwnd(void* editor) noexcept {
     return *reinterpret_cast<HWND*>(reinterpret_cast<uint8_t*>(editor) + g_abi.editorHwndOff);
 }
 
+namespace {
+// 同次 LICE 派发的所有通道共用一次宿主查询，嵌套绘制返回后恢复外层现场。
+struct LaneDispatch;
+thread_local LaneDispatch* currentDispatch = nullptr;
+struct LaneDispatch {
+    LaneDispatch* previous = currentDispatch;
+    void* editor;
+    MediaItem_Take* take = nullptr;
+    MediaItem* item = nullptr;
+    MediaTrack* track = nullptr;
+    bool resolved = false;
+    explicit LaneDispatch(void* ed) : editor(ed) { currentDispatch = this; }
+    ~LaneDispatch() { currentDispatch = previous; }
+};
+}
+
 bool GetEditorContext(void* editor, MediaItem_Take*& outTake, MediaItem*& outItem, MediaTrack*& outTrack) noexcept {
+    auto* frame = currentDispatch;
+    if (frame && frame->editor == editor && frame->resolved) {
+        outTake = frame->take;
+        outItem = frame->item;
+        outTrack = frame->track;
+        return outTrack != nullptr;
+    }
     outTake = nullptr;
     outItem = nullptr;
     outTrack = nullptr;
@@ -60,6 +83,12 @@ bool GetEditorContext(void* editor, MediaItem_Take*& outTake, MediaItem*& outIte
     if (!outTake) return false;
     outItem = GetMediaItemTake_Item ? GetMediaItemTake_Item(outTake) : nullptr;
     outTrack = GetMediaItemTake_Track ? GetMediaItemTake_Track(outTake) : nullptr;
+    if (frame && frame->editor == editor) {
+        frame->take = outTake;
+        frame->item = outItem;
+        frame->track = outTrack;
+        frame->resolved = true;
+    }
     return outTrack != nullptr;
 }
 
@@ -188,6 +217,7 @@ void* __fastcall Hook_DrawAllEvents(
 
     std::vector<Lane> lanes;
     const int count = g_abi.getNumVelLanes(editor, 0);
+    if (count > 0) lanes.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
         int top = 0;
         int height = g_abi.getVelLaneTopAndH(editor, i, &top, 0);
@@ -201,6 +231,7 @@ void* __fastcall Hook_DrawAllEvents(
         for (const auto& lane : lanes)
             if (result.firstLaneY < 0 || lane.top < result.firstLaneY) result.firstLaneY = lane.top;
     }
+    LaneDispatch frame(editor);
     for (auto& c : clients)
         if (*c.enabled) c.draw(editor, liceBmp, w, lanes);
     return ret;
@@ -214,6 +245,7 @@ const char* __fastcall Hook_GetCCLaneDisplayName(
 
     const char* label = orig ? orig(editor, laneType, channel, outBuf, outBufSize, includeNum) : "";
     if (guard.ShouldRun() && editor && outBuf && outBufSize > 8) {
+        LaneDispatch frame(editor);
         for (auto& c : clients)
             if (*c.enabled && c.name) label = c.name(editor, laneType, outBuf, outBufSize, label);
     }
@@ -488,6 +520,10 @@ void Register(Client client) {
     clients.push_back(client);
     if (!timer) timer = ReaperBridge::AddTimerCallback([] {
         if (!g_hooksInstalled && !g_hooksUnavailable) TryInstallNativeHooks();
+        if (g_hooksInstalled || g_hooksUnavailable) {
+            ReaperBridge::RemoveTimerCallback(timer);
+            timer = 0;
+        }
     });
 }
 

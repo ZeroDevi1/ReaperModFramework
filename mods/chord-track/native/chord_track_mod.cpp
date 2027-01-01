@@ -156,7 +156,7 @@ struct CachedCanvas {
     }
 };
 
-std::atomic<bool> g_ctEnabled{true};
+std::atomic<bool> g_ctEnabled{false};
 std::mutex g_ctMutex;
 
 HWND g_wbHwnd = nullptr;
@@ -172,9 +172,8 @@ int g_cmdCreateAndOpen = 0;
 int g_cmdOpenWorkbench = 0;
 HWND g_arrangeViewHwnd = nullptr;
 bool g_arrangeSubclassed = false;
-ULONGLONG g_ctActivateTickMs = 0;
+uint64_t g_prewarmTask = 0;
 bool g_wbPrewarmed = false;
-bool g_tcpHookInstalled = false;
 void ShowChordWorkbench();
 
 // 五度圈逻辑坐标参数
@@ -184,14 +183,9 @@ constexpr float kCofOuterR = 148.0f;
 constexpr float kCofMidR = 100.0f;
 constexpr float kCofInnerR = 54.0f;
 
-void SyncChordTimelineToHarmonyContext(bool force = false);
-void PollActiveChordAndBroadcast();
-std::string g_lastBroadcastSig;
-ULONGLONG g_lastPollTick = 0;
-double g_lastPolledPos = -9999.0;
-int g_lastPlayState = -1;
-ULONGLONG g_lastTrackLookupTick = 0;
-MediaTrack* g_cachedChordTrack = nullptr;
+void RefreshChordTrack();
+uint64_t g_timelineTask = 0;
+ULONGLONG g_lastTimelineSyncMs = 0;
 
 Gdiplus::Color RgbToGdip(uint32_t rgb, BYTE a = 255) {
     return Gdiplus::Color(a,
@@ -280,7 +274,6 @@ MediaTrack* FindChordTrack(ReaProject* proj = nullptr) {
 
 MediaTrack* EnsureChordTrack(ReaProject* proj = nullptr) {
     if (MediaTrack* existing = FindChordTrack(proj)) {
-        g_cachedChordTrack = existing;
         return existing;
     }
     if (!InsertTrackAtIndex || !GetTrack || !GetSetMediaTrackInfo_String || !SetMediaTrackInfo_Value) {
@@ -301,7 +294,6 @@ MediaTrack* EnsureChordTrack(ReaProject* proj = nullptr) {
     SetMediaTrackInfo_Value(tr, "I_HEIGHTOVERRIDE", 48.0);
     SetMediaTrackInfo_Value(tr, "I_CUSTOMCOLOR", static_cast<double>(MakeReaperColor(0xD99B38)));
 
-    g_cachedChordTrack = tr;
     if (TrackList_AdjustWindows) TrackList_AdjustWindows(false);
     if (UpdateArrange) UpdateArrange();
     return tr;
@@ -321,7 +313,7 @@ bool ReadChordFromItem(MediaItem* item, theory::ChordSpec& out) {
     return false;
 }
 
-void SelectReferenceChord(const std::string& symbol, bool updatePrev) {
+void SelectReferenceChord(const std::string& symbol, bool updatePrev, bool preview = true) {
     theory::ParsedChord parsed;
     if (!theory::ParseChordSymbol(symbol, parsed)) return;
     const theory::ChordSpec spec = theory::ChordSpecFromSymbol(symbol);
@@ -356,15 +348,17 @@ void SelectReferenceChord(const std::string& symbol, bool updatePrev) {
         chordMask = parsed.mask;
         cleanLabel = parsed.clean;
     }
-    HarmonyContext::SetActiveChord(
-        true, cleanLabel, newRoot, chordMask, newMinor ? "minor" : "major", 0.0, 0.0, "chord-track");
-    EventBus::Publish("chord_track.active_chord_changed", {
-        {"has_chord", "1"},
-        {"root", std::to_string(newRoot)},
-        {"scale_id", newMinor ? "minor" : "major"},
-        {"label", cleanLabel},
-        {"chord_mask", std::to_string(static_cast<int>(chordMask))},
-    });
+    // 播放联动只更新工作台，保留时间线中的实际区间与建议音阶。
+    if (preview && HarmonyContext::SetActiveChord(
+            true, cleanLabel, newRoot, chordMask, newMinor ? "minor" : "major", 0.0, 0.0, "chord-track")) {
+        EventBus::Publish("chord_track.active_chord_changed", {
+            {"has_chord", "1"},
+            {"root", std::to_string(newRoot)},
+            {"scale_id", newMinor ? "minor" : "major"},
+            {"label", cleanLabel},
+            {"chord_mask", std::to_string(static_cast<int>(chordMask))},
+        });
+    }
     if (g_wbHwnd && IsWindow(g_wbHwnd)) {
         InvalidateRect(g_wbHwnd, nullptr, FALSE);
     }
@@ -417,7 +411,6 @@ void NavigateChordTrackSlot(int dir) {
             // 已在最后一个和弦之后：跳到最后一个和弦末尾，方便直接续写新和弦
             const double endPos = slots.back().pos + slots.back().len;
             SetEditCurPos2(nullptr, endPos, true, false);
-            g_lastPolledPos = -9999.0;
             return;
         }
     }
@@ -426,9 +419,8 @@ void NavigateChordTrackSlot(int dir) {
         SetEditCurPos2(nullptr, target->pos, true, false);
         theory::ChordSpec spec;
         if (ReadChordFromItem(target->item, spec)) {
-            SelectReferenceChord(spec.FormatLabel(false), false);
+            SelectReferenceChord(spec.FormatLabel(false), false, false);
         }
-        g_lastPolledPos = -9999.0;
     }
 }
 
@@ -514,12 +506,8 @@ bool InsertChordSymbolAtCursor(const std::string& symbol, bool respectAutoAdvanc
         SetEditCurPos2(nullptr, advanceToSec, true, false);
     }
 
-    SelectReferenceChord(label, true);
-    g_lastBroadcastSig.clear();
-    g_lastPolledPos = -9999.0;
-    g_lastPollTick = 0;
-    SyncChordTimelineToHarmonyContext(true);
-    PollActiveChordAndBroadcast();
+    SelectReferenceChord(label, true, false);
+    RefreshChordTrack();
     return true;
 }
 
@@ -590,12 +578,8 @@ bool DetectSelectedMidiToChordTrack() {
 
     if (UpdateItemInProject) UpdateItemInProject(item);
     if (UpdateArrange) UpdateArrange();
-    SelectReferenceChord(label, true);
-    g_lastBroadcastSig.clear();
-    g_lastPolledPos = -9999.0;
-    g_lastPollTick = 0;
-    SyncChordTimelineToHarmonyContext(true);
-    PollActiveChordAndBroadcast();
+    SelectReferenceChord(label, true, false);
+    RefreshChordTrack();
     return true;
 }
 
@@ -710,116 +694,63 @@ void ApplyMidiVoicingOp(VoicingOp op) {
     if (UpdateArrange) UpdateArrange();
 }
 
-void SyncChordTimelineToHarmonyContext(bool force) {
-    static int s_lastSyncedProjState = -1;
-    static MediaTrack* s_lastSyncedChordTrack = nullptr;
-    if (force && !g_cachedChordTrack) {
-        g_cachedChordTrack = FindChordTrack(nullptr);
-    }
-    const ProjectSnapshot ps = ProjectContext::Snapshot();
-    const int projState = ps.stateChangeCount;
-    if (!force && g_cachedChordTrack == s_lastSyncedChordTrack && projState == s_lastSyncedProjState) {
-        return;
-    }
-    s_lastSyncedChordTrack = g_cachedChordTrack;
-    s_lastSyncedProjState = projState;
+void SyncChordTimelineToHarmonyContext() {
+    ReaperBridge::RemoveTimerCallback(g_timelineTask);
+    g_timelineTask = 0;
+    g_lastTimelineSyncMs = GetTickCount64();
+    MediaTrack* chordTrack = FindChordTrack();
     std::vector<TimedChord> timeline;
-    if (g_cachedChordTrack && CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value) {
-        const int cnt = CountTrackMediaItems(g_cachedChordTrack);
+    if (chordTrack && CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value) {
+        const int cnt = CountTrackMediaItems(chordTrack);
         timeline.reserve(static_cast<size_t>((std::max)(0, cnt)));
         for (int i = 0; i < cnt; ++i) {
-            MediaItem* item = GetTrackMediaItem(g_cachedChordTrack, i);
+            MediaItem* item = GetTrackMediaItem(chordTrack, i);
             if (!item) continue;
             theory::ChordSpec sp;
             if (!ReadChordFromItem(item, sp)) continue;
             const double pos = GetMediaItemInfo_Value(item, "D_POSITION");
             const double len = GetMediaItemInfo_Value(item, "D_LENGTH");
+            if (len <= 0.0) continue;
             const std::string lbl = sp.FormatLabel(false);
             theory::ParsedChord pc;
             const uint16_t mask = theory::ParseChordSymbol(lbl, pc) ? pc.mask : 0;
             timeline.push_back(TimedChord{
-                pos, pos + (std::max)(0.05, len), lbl, sp.root, mask, sp.suggestedScaleId
+                pos, pos + len, lbl, sp.root, mask, sp.suggestedScaleId, sp.quality, sp.bass
             });
         }
     }
-    std::sort(timeline.begin(), timeline.end(), [](const TimedChord& a, const TimedChord& b) {
-        return a.startSec < b.startSec;
-    });
     HarmonyContext::SetChordTimeline(std::move(timeline), "chord-track");
 }
 
-// 极低开销轮询：复用统一 ProjectContext 快照，停播且光标未变化时 0 轨道遍历、0 Item 读取
-void PollActiveChordAndBroadcast() {
+void SyncActiveChord() {
     if (!g_ctEnabled.load(std::memory_order_acquire)) return;
-    const ULONGLONG now = GetTickCount64();
-    if (now - g_lastPollTick < 100) return;
-    g_lastPollTick = now;
-
-    const ProjectSnapshot ps = ProjectContext::Snapshot();
-    const int playState = ps.playState;
-    const bool transportActive = ps.isPlaying || ps.isPaused;
-    const double curPos = transportActive ? ps.playPosSec : ps.editCursorSec;
-
-    // 每 1.5s 或工程切换/变更时验证缓存轨道指针
-    static int s_lastCheckedProjState = -1;
-    if (!g_cachedChordTrack || ps.stateChangeCount != s_lastCheckedProjState || now - g_lastTrackLookupTick >= 1500) {
-        g_cachedChordTrack = FindChordTrack(nullptr);
-        s_lastCheckedProjState = ps.stateChangeCount;
-        g_lastTrackLookupTick = now;
-        SyncChordTimelineToHarmonyContext(false);
-    }
-
-    if (!transportActive && playState == g_lastPlayState && std::fabs(curPos - g_lastPolledPos) < 1e-6) {
-        return; // 静止且光标未动，直接退出
-    }
-    g_lastPlayState = playState;
-    g_lastPolledPos = curPos;
-
-    bool found = false;
-    theory::ChordSpec activeSpec;
-    double activeStart = 0.0;
-    double activeEnd = 0.0;
-    if (g_cachedChordTrack && CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value) {
-        const int n = CountTrackMediaItems(g_cachedChordTrack);
-        for (int i = 0; i < n; ++i) {
-            MediaItem* item = GetTrackMediaItem(g_cachedChordTrack, i);
-            if (!item) continue;
-            const double pos = GetMediaItemInfo_Value(item, "D_POSITION");
-            const double len = GetMediaItemInfo_Value(item, "D_LENGTH");
-            if (curPos >= pos - 0.001 && curPos < pos + len) {
-                if (ReadChordFromItem(item, activeSpec)) {
-                    activeStart = pos;
-                    activeEnd = pos + len;
-                    found = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    std::string sig = found ? activeSpec.Serialize() : "NONE";
-    if (sig == g_lastBroadcastSig) return;
-    g_lastBroadcastSig = sig;
-
-    if (found) {
-        const std::string label = activeSpec.FormatLabel(false);
-        theory::ParsedChord pcInfo;
-        const uint16_t chordMask = theory::ParseChordSymbol(label, pcInfo) ? pcInfo.mask : 0;
-        HarmonyContext::SetActiveChord(
-            true, label, activeSpec.root, chordMask, activeSpec.suggestedScaleId, activeStart, activeEnd, "chord-track");
+    TimedChord chord;
+    if (HarmonyContext::ChordAtTime(ProjectContext::Snapshot().ReferencePositionSec(), chord)) {
+        if (!HarmonyContext::SetActiveChord(true, chord.label, chord.rootPc, chord.pitchClassMask,
+                                            chord.scaleId, chord.startSec, chord.endSec, "chord-track")) return;
         EventBus::Publish("chord_track.active_chord_changed", {
             {"has_chord", "1"},
-            {"root", std::to_string(activeSpec.root)},
-            {"quality", activeSpec.quality},
-            {"bass", std::to_string(activeSpec.bass)},
-            {"scale_id", activeSpec.suggestedScaleId},
-            {"label", label},
-            {"chord_mask", std::to_string(chordMask)},
+            {"root", std::to_string(chord.rootPc)},
+            {"quality", chord.quality},
+            {"bass", std::to_string(chord.bass)},
+            {"scale_id", chord.scaleId},
+            {"label", chord.label},
+            {"chord_mask", std::to_string(chord.pitchClassMask)},
         });
-        SelectReferenceChord(label, false);
-    } else {
-        HarmonyContext::SetActiveChord(false, "", 0, 0, "major", 0.0, 0.0, "chord-track");
+        SelectReferenceChord(chord.label, false, false);
+    } else if (HarmonyContext::SetActiveChord(false, "", 0, 0, "major", 0.0, 0.0, "chord-track")) {
         EventBus::Publish("chord_track.active_chord_changed", {{"has_chord", "0"}, {"chord_mask", "0"}});
+    }
+}
+
+void RefreshChordTrack() {
+    if (!g_ctEnabled.load(std::memory_order_acquire)) return;
+    // 写入时撤销块可能还未结束。若刷新未触发工程事件，就在这里同步一次。
+    const auto version = ProjectContext::Snapshot().version;
+    ProjectContext::RefreshNow();
+    if (g_timelineTask || version == ProjectContext::Snapshot().version) {
+        SyncChordTimelineToHarmonyContext();
+        SyncActiveChord();
     }
 }
 
@@ -1446,10 +1377,10 @@ void HandleWorkbenchClick(HWND hwnd, POINT pt, bool rightClick) {
             }
         }
         if (!scId.empty()) {
-            EventBus::Publish("scale_assistant.lock_scale", {
-                {"root", std::to_string(r)},
-                {"scale_id", scId},
-            });
+            if (const auto* scale = theory::FindScaleById(scId)) {
+                HarmonyContext::SetKeyScale(r, scId, scale->mask, "chord-track");
+                HarmonyContext::SetFollowChordTrack(false, "chord-track");
+            }
         }
         break;
     }
@@ -1774,9 +1705,8 @@ LRESULT CALLBACK ArrangeViewChordSubclassProc(
                 }
                 theory::ChordSpec spec;
                 if (ReadChordFromItem(hitItem, spec)) {
-                    SelectReferenceChord(spec.FormatLabel(false), false);
+                    SelectReferenceChord(spec.FormatLabel(false), false, false);
                 }
-                g_lastPolledPos = -9999.0;
                 ShowChordWorkbench();
                 return 0;
             }
@@ -1786,11 +1716,19 @@ LRESULT CALLBACK ArrangeViewChordSubclassProc(
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
+void PrewarmWhenIdle() {
+    g_prewarmTask = 0;
+    if (g_wbPrewarmed || !g_ctEnabled.load(std::memory_order_acquire)) return;
+    if ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) {
+        g_prewarmTask = ReaperBridge::ScheduleUiTask(200, PrewarmWhenIdle);
+        return;
+    }
+    EnsureWorkbenchWindowCreated(false);
+}
+
 void EnsureArrangeViewSubclassed() noexcept {
     if (g_arrangeSubclassed && g_arrangeViewHwnd && IsWindow(g_arrangeViewHwnd)) return;
-    HWND mainHwnd = ReaperBridge::MainHwnd();
-    if (!mainHwnd || !IsWindow(mainHwnd)) return;
-    HWND tv = GetDlgItem(mainHwnd, 1000);
+    HWND tv = ProjectContext::ArrangeTrackViewHwnd();
     if (!tv || !IsWindow(tv)) return;
     if (SetWindowSubclass(tv, ArrangeViewChordSubclassProc, kArrangeViewSubclassId, 0)) {
         g_arrangeViewHwnd = tv;
@@ -1920,9 +1858,8 @@ void OnObservedWindowEvent(const WindowEvent& ev) {
             SetEditCurPos2(nullptr, pos, true, false);
         }
         if (!sym.empty()) {
-            SelectReferenceChord(sym, false);
+            SelectReferenceChord(sym, false, false);
         }
-        g_lastPolledPos = -9999.0;
         ShowChordWorkbench();
     });
 }
@@ -2014,56 +1951,46 @@ public:
                 InvalidateRect(g_wbHwnd, nullptr, FALSE);
             }
         };
-        scaleSyncToken_ = EventBus::Subscribe("scale_assistant.scale_changed", applyScaleUpdate);
+        projectToken_ = EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
+            if (!g_ctEnabled.load(std::memory_order_acquire)) return;
+            // 拖拽、录制等连续编辑合并到原有的 100 ms 窗口，工程切换立即生效。
+            const auto elapsed = GetTickCount64() - g_lastTimelineSyncMs;
+            if (!ev.GetBool("project_switched") && elapsed < 100) {
+                if (!g_timelineTask) {
+                    g_timelineTask = ReaperBridge::ScheduleUiTask(static_cast<unsigned>(100 - elapsed), [] {
+                        g_timelineTask = 0;
+                        SyncChordTimelineToHarmonyContext();
+                        SyncActiveChord();
+                    });
+                }
+                return;
+            }
+            SyncChordTimelineToHarmonyContext();
+            SyncActiveChord();
+        });
+        positionToken_ = EventBus::Subscribe("project.position_changed", [](const EventPayload&) {
+            SyncActiveChord();
+        });
         harmonyScaleSyncToken_ = EventBus::Subscribe("harmony.scale_changed", applyScaleUpdate);
 
         refreshToken_ = EventBus::Subscribe("chord_track.refresh", [](const EventPayload& ev) {
             const std::string firstChord = ev.GetString("first_chord");
             ReaperBridge::PostUiTask([firstChord]() {
-                g_cachedChordTrack = nullptr;
-                g_lastTrackLookupTick = 0;
-                g_lastBroadcastSig.clear();
-                g_lastPolledPos = -9999.0;
-                g_cachedChordTrack = FindChordTrack(nullptr);
-
+                RefreshChordTrack();
                 std::string targetSym = firstChord;
-                if (targetSym.empty() && g_cachedChordTrack && CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value) {
-                    const int n = CountTrackMediaItems(g_cachedChordTrack);
-                    double bestPos = 1e18;
-                    MediaItem* firstItem = nullptr;
-                    for (int i = 0; i < n; ++i) {
-                        MediaItem* it = GetTrackMediaItem(g_cachedChordTrack, i);
-                        if (!it) continue;
-                        const double p = GetMediaItemInfo_Value(it, "D_POSITION");
-                        if (p < bestPos) {
-                            bestPos = p;
-                            firstItem = it;
-                        }
-                    }
-                    theory::ChordSpec spec;
-                    if (firstItem && ReadChordFromItem(firstItem, spec)) {
-                        targetSym = spec.FormatLabel(false);
-                    }
+                if (targetSym.empty()) {
+                    const auto timeline = HarmonyContext::SharedChordTimeline();
+                    if (!timeline->empty()) targetSym = timeline->front().label;
                 }
-                if (!targetSym.empty()) {
-                    SelectReferenceChord(targetSym, false);
-                }
-                g_lastPollTick = 0;
-                SyncChordTimelineToHarmonyContext(true);
-                PollActiveChordAndBroadcast();
+                if (!targetSym.empty()) SelectReferenceChord(targetSym, false, false);
             });
         });
 
         openWbToken_ = EventBus::Subscribe("chord_track.open_workbench", [](const EventPayload& ev) {
             const std::string firstChord = ev.GetString("first_chord");
             ReaperBridge::PostUiTask([firstChord]() {
-                g_cachedChordTrack = nullptr;
-                g_lastTrackLookupTick = 0;
-                g_lastBroadcastSig.clear();
-                g_lastPolledPos = -9999.0;
-                g_cachedChordTrack = FindChordTrack(nullptr);
                 if (!firstChord.empty()) {
-                    SelectReferenceChord(firstChord, false);
+                    SelectReferenceChord(firstChord, false, false);
                 }
                 ShowChordWorkbench();
             });
@@ -2073,33 +2000,21 @@ public:
             OnObservedWindowEvent(ev);
         });
 
-        g_ctActivateTickMs = GetTickCount64();
+        arrangeToken_ = EventBus::Subscribe("project.arrange_view_changed", [](const EventPayload&) {
+            EnsureArrangeViewSubclassed();
+        });
+        EnsureArrangeViewSubclassed();
         g_wbPrewarmed = false;
-        g_tcpHookInstalled = false;
-        timerToken_ = ReaperBridge::AddTimerCallback([]() {
-            const ULONGLONG elapsed = GetTickCount64() - g_ctActivateTickMs;
-            // 避开 REAPER 初始画面首帧绘制，空闲 900ms 后以批量原子方式挂载 TCP 右键菜单 Hook
-            if (!g_tcpHookInstalled && elapsed >= 900) {
-                g_tcpHookInstalled = true;
-                if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
-                    if (void* tpmAddr = reinterpret_cast<void*>(GetProcAddress(user32, "TrackPopupMenu"))) {
-                        if (HookRegistry::RegisterHook(
-                                "chord-track", "TrackPopupMenu_TCP", tpmAddr,
-                                reinterpret_cast<void*>(&Hook_ChordTrackTcpMenu), g_tcpMenuHook, HookPolicy::Chainable, false)) {
-                            HookRegistry::EnableModHooksBatched("chord-track");
-                        }
+        hookTask_ = ReaperBridge::ScheduleUiTask(900, [] {
+            if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+                if (void* tpmAddr = reinterpret_cast<void*>(GetProcAddress(user32, "TrackPopupMenu"))) {
+                    if (HookRegistry::RegisterHook(
+                            "chord-track", "TrackPopupMenu_TCP", tpmAddr,
+                            reinterpret_cast<void*>(&Hook_ChordTrackTcpMenu), g_tcpMenuHook, HookPolicy::Chainable, false)) {
+                        HookRegistry::EnableModHooksBatched("chord-track");
                     }
                 }
             }
-            EnsureArrangeViewSubclassed();
-            // 推迟到启动 4.5 秒且鼠标未按下时再静默预热隐藏和弦工作台，杜绝启动后前几秒的卡顿感
-            if (!g_wbPrewarmed && g_ctEnabled.load(std::memory_order_acquire) &&
-                elapsed >= 4500 &&
-                (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0 &&
-                (GetAsyncKeyState(VK_RBUTTON) & 0x8000) == 0) {
-                EnsureWorkbenchWindowCreated(false);
-            }
-            PollActiveChordAndBroadcast();
         });
 
         SettingsUi::RegisterSection(SettingsSection{
@@ -2118,22 +2033,35 @@ public:
     }
 
     void OnStateChanged(const StateSnapshot& state) override {
-        g_ctEnabled.store(IsEnabledInState(state), std::memory_order_release);
+        const bool enabled = IsEnabledInState(state);
+        if (g_ctEnabled.exchange(enabled, std::memory_order_acq_rel) == enabled) return;
+        if (enabled) {
+            if (!g_wbPrewarmed) g_prewarmTask = ReaperBridge::ScheduleUiTask(4500, PrewarmWhenIdle);
+            SyncChordTimelineToHarmonyContext();
+            SyncActiveChord();
+        } else {
+            ReaperBridge::RemoveTimerCallback(g_timelineTask);
+            ReaperBridge::RemoveTimerCallback(g_prewarmTask);
+            g_timelineTask = g_prewarmTask = 0;
+            HarmonyContext::SetChordTimeline({}, "chord-track");
+            if (HarmonyContext::SetActiveChord(false, "", 0, 0, "major", 0.0, 0.0, "chord-track")) {
+                EventBus::Publish("chord_track.active_chord_changed", {{"has_chord", "0"}, {"chord_mask", "0"}});
+            }
+        }
     }
 
     void Shutdown(bool isProcessTerminating) override {
-        if (timerToken_) {
-            ReaperBridge::RemoveTimerCallback(timerToken_);
-            timerToken_ = 0;
-        }
+        ReaperBridge::RemoveTimerCallback(hookTask_);
+        ReaperBridge::RemoveTimerCallback(g_timelineTask);
+        ReaperBridge::RemoveTimerCallback(g_prewarmTask);
+        hookTask_ = g_timelineTask = g_prewarmTask = 0;
         if (dialogToken_) {
             Win32DialogObserver::Unsubscribe(dialogToken_);
             dialogToken_ = 0;
         }
-        if (scaleSyncToken_) {
-            EventBus::Unsubscribe(scaleSyncToken_);
-            scaleSyncToken_ = 0;
-        }
+        EventBus::Unsubscribe(projectToken_);
+        EventBus::Unsubscribe(arrangeToken_);
+        EventBus::Unsubscribe(positionToken_);
         if (harmonyScaleSyncToken_) {
             EventBus::Unsubscribe(harmonyScaleSyncToken_);
             harmonyScaleSyncToken_ = 0;
@@ -2157,13 +2085,15 @@ public:
             g_wbHwnd = nullptr;
         }
         g_canvas.ReleaseAll();
-        g_cachedChordTrack = nullptr;
+        g_ctEnabled.store(false, std::memory_order_release);
     }
 
 private:
-    uint64_t timerToken_ = 0;
+    uint64_t hookTask_ = 0;
     Win32DialogObserver::Token dialogToken_ = 0;
-    EventBus::Token scaleSyncToken_ = 0;
+    EventBus::Token projectToken_ = 0;
+    EventBus::Token arrangeToken_ = 0;
+    EventBus::Token positionToken_ = 0;
     EventBus::Token harmonyScaleSyncToken_ = 0;
     EventBus::Token refreshToken_ = 0;
     EventBus::Token openWbToken_ = 0;

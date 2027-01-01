@@ -181,7 +181,6 @@ MidiRenderAbi g_probedAbi;
 std::thread g_probeThread;
 std::array<EditorTrackEntry, kEditorRingSize> g_editorTrack = {};
 size_t g_editorTrackNext = 0;
-ReaProject* g_lastProject = nullptr;
 ULONGLONG g_lastTickMs = 0;
 bool g_multiTrackNoteNamesBootSynced = false;
 
@@ -448,7 +447,8 @@ BOOL CALLBACK InvalidateMidiChildProc(HWND child, LPARAM /*lParam*/) {
     return TRUE;
 }
 
-BOOL CALLBACK EnumMidiEditorWindowsProc(HWND hwnd, LPARAM /*lParam*/) {
+BOOL CALLBACK EnumMidiEditorWindowsProc(HWND hwnd, LPARAM active) {
+    if (hwnd == reinterpret_cast<HWND>(active)) return TRUE;
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid != GetCurrentProcessId()) return TRUE;
@@ -460,13 +460,17 @@ BOOL CALLBACK EnumMidiEditorWindowsProc(HWND hwnd, LPARAM /*lParam*/) {
 }
 
 void RepaintAllMidiEditors() {
-    if (MIDIEditor_GetActive) {
-        HWND active = MIDIEditor_GetActive();
-        if (active && IsWindow(active)) {
-            EnumChildWindows(active, InvalidateMidiChildProc, 0);
+    const auto ms = MidiEditorContext::Snapshot();
+    if (ms.editorHwnd && IsWindow(ms.editorHwnd)) {
+        if (ms.midiViewHwnd && ms.pianoViewHwnd &&
+            IsChild(ms.editorHwnd, ms.midiViewHwnd) && IsChild(ms.editorHwnd, ms.pianoViewHwnd)) {
+            InvalidateRect(ms.midiViewHwnd, nullptr, FALSE);
+            InvalidateRect(ms.pianoViewHwnd, nullptr, FALSE);
+        } else {
+            EnumChildWindows(ms.editorHwnd, InvalidateMidiChildProc, 0);
         }
     }
-    EnumWindows(EnumMidiEditorWindowsProc, 0);
+    EnumWindows(EnumMidiEditorWindowsProc, reinterpret_cast<LPARAM>(ms.editorHwnd));
 }
 
 void SaveProjectScaleState() {
@@ -478,37 +482,43 @@ void SaveProjectScaleState() {
             << g_saState.lockedScaleId << "|"
             << static_cast<int>(g_saState.degreeStyle);
     }
-    ReaperBridge::SetProjectExt("scale_assistant", oss.str());
+    const auto value = oss.str();
+    if (value == ReaperBridge::GetProjectExt("scale_assistant")) return;
+    ScopedUndoBlock undo("RMF：更新工程音阶");
+    ReaperBridge::SetProjectExt("scale_assistant", value);
 }
 
 void LoadProjectScaleState() {
     const std::string raw = ReaperBridge::GetProjectExt("scale_assistant");
-    if (raw.empty()) return;
     std::vector<std::string> parts;
     std::istringstream iss(raw);
     std::string tok;
     while (std::getline(iss, tok, '|')) parts.push_back(tok);
+    // 空工程和损坏的扩展状态均从默认值开始，避免沿用上一工程的调性。
+    ScaleRuntimeState next;
     if (parts.size() >= 3) {
-        std::lock_guard<std::mutex> lock(g_saMutex);
         try {
-            g_saState.mode = (std::stoi(parts[0]) == 1) ? ScaleFollowMode::FollowChordTrack : ScaleFollowMode::LockScale;
-            g_saState.lockedRoot = std::clamp(std::stoi(parts[1]), 0, 11);
-            g_saState.lockedScaleId = parts[2];
+            next.mode = std::stoi(parts[0]) == 1 ? ScaleFollowMode::FollowChordTrack : ScaleFollowMode::LockScale;
+            next.lockedRoot = std::clamp(std::stoi(parts[1]), 0, 11);
+            if (theory::FindScaleById(parts[2])) next.lockedScaleId = parts[2];
             if (parts.size() >= 4) {
-                g_saState.degreeStyle = static_cast<theory::DegreeStyle>(std::clamp(std::stoi(parts[3]), 0, 3));
+                next.degreeStyle = static_cast<theory::DegreeStyle>(std::clamp(std::stoi(parts[3]), 0, 3));
             }
-            PublishPackedRenderStateLocked();
         } catch (...) {
+            next = {};
         }
     }
-    int root = 0;
-    std::string scId = "major";
-    bool follow = false;
+    const int root = next.lockedRoot;
+    const auto& scId = next.lockedScaleId;
+    const bool follow = next.mode == ScaleFollowMode::FollowChordTrack;
     {
         std::lock_guard<std::mutex> lock(g_saMutex);
-        root = g_saState.lockedRoot;
-        scId = g_saState.lockedScaleId;
-        follow = (g_saState.mode == ScaleFollowMode::FollowChordTrack);
+        g_saState.mode = next.mode;
+        g_saState.lockedRoot = root;
+        g_saState.lockedScaleId = scId;
+        g_saState.degreeStyle = next.degreeStyle;
+        g_saState.customMask = 0;
+        PublishPackedRenderStateLocked();
     }
     const auto* scObj = theory::FindScaleById(scId);
     HarmonyContext::SetKeyScale(root, scId, scObj ? scObj->mask : 0x0AB5, "scale-assistant");
@@ -1373,13 +1383,6 @@ void OnLightweightTimerTick() {
             g_multiTrackNoteNamesBootSynced = true;
         }
     }
-
-    ReaProject* curProj = ProjectContext::Snapshot().project;
-    if (curProj != g_lastProject) {
-        g_lastProject = curProj;
-        LoadProjectScaleState();
-        RepaintAllMidiEditors();
-    }
 }
 
 class ScaleAssistantMod final : public IMod {
@@ -1554,15 +1557,23 @@ public:
             []() { SelectOutOfScaleNotes(); },
             "🎯  选中调外音符");
 
-        auto applyActiveChord = [](const EventPayload& ev) {
+        projectToken_ = EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
+            if (!ev.GetBool("project_switched")) return;
+            LoadProjectScaleState();
+            RepaintAllMidiEditors();
+        });
+        LoadProjectScaleState();
+
+        harmonyChordToken_ = EventBus::Subscribe("harmony.chord_changed", [](const EventPayload&) {
+            const auto harmony = HarmonyContext::Snapshot();
             bool changed = false;
             {
                 std::lock_guard<std::mutex> lock(g_saMutex);
-                const bool hasChord = ev.GetBool("has_chord", ev.GetBool("active", false));
-                const int root = std::clamp(ev.GetInt("root", 0), 0, 11);
-                const std::string scaleId = ev.GetString("scale_id", "major");
-                const std::string label = ev.GetString("label", "");
-                const uint16_t chordMask = static_cast<uint16_t>(ev.GetInt("chord_mask", ev.GetInt("mask", 0)) & 0x0FFF);
+                const bool hasChord = harmony.hasActiveChord;
+                const int root = harmony.activeChordRoot;
+                const auto& scaleId = harmony.activeChordScaleId;
+                const auto& label = harmony.activeChordLabel;
+                const uint16_t chordMask = harmony.activeChordMask;
                 if (g_saState.hasActiveChord != hasChord ||
                     g_saState.chordRoot != root ||
                     g_saState.chordScaleId != scaleId ||
@@ -1580,9 +1591,20 @@ public:
             if (changed) {
                 RepaintAllMidiEditors();
             }
-        };
-        chordEventToken_ = EventBus::Subscribe("chord_track.active_chord_changed", applyActiveChord);
-        harmonyChordToken_ = EventBus::Subscribe("harmony.chord_changed", applyActiveChord);
+        });
+
+        harmonyFollowToken_ = EventBus::Subscribe("harmony.follow_changed", [](const EventPayload& ev) {
+            if (ev.GetString("source") == "scale-assistant") return;
+            const auto mode = ev.GetBool("follow") ? ScaleFollowMode::FollowChordTrack : ScaleFollowMode::LockScale;
+            {
+                std::lock_guard<std::mutex> lock(g_saMutex);
+                if (g_saState.mode == mode) return;
+                g_saState.mode = mode;
+                PublishPackedRenderStateLocked();
+            }
+            SaveProjectScaleState();
+            RepaintAllMidiEditors();
+        });
 
         harmonyScaleToken_ = EventBus::Subscribe("harmony.scale_changed", [](const EventPayload& ev) {
             if (ev.GetString("source") == "scale-assistant") return;
@@ -1591,7 +1613,7 @@ public:
             bool changed = false;
             {
                 std::lock_guard<std::mutex> lock(g_saMutex);
-                if (g_saState.lockedRoot != root || g_saState.lockedScaleId != scId) {
+                if (g_saState.lockedRoot != root || g_saState.lockedScaleId != scId || g_saState.customMask != 0) {
                     g_saState.lockedRoot = root;
                     g_saState.lockedScaleId = scId;
                     g_saState.customMask = 0;
@@ -1623,8 +1645,12 @@ public:
             RepaintAllMidiEditors();
         });
 
-        timerToken_ = ReaperBridge::AddTimerCallback([]() {
+        timerToken_ = ReaperBridge::AddTimerCallback([this]() {
             OnLightweightTimerTick();
+            if (g_multiTrackNoteNamesBootSynced && (g_hooksInstalled.load() || g_hooksUnavailable.load())) {
+                ReaperBridge::RemoveTimerCallback(timerToken_);
+                timerToken_ = 0;
+            }
         });
 
         SettingsUi::RegisterSection(SettingsSection{
@@ -1667,10 +1693,8 @@ public:
             ReaperBridge::RemoveTimerCallback(timerToken_);
             timerToken_ = 0;
         }
-        if (chordEventToken_) {
-            EventBus::Unsubscribe(chordEventToken_);
-            chordEventToken_ = 0;
-        }
+        EventBus::Unsubscribe(projectToken_);
+        EventBus::Unsubscribe(harmonyFollowToken_);
         if (harmonyChordToken_) {
             EventBus::Unsubscribe(harmonyChordToken_);
             harmonyChordToken_ = 0;
@@ -1695,7 +1719,8 @@ public:
 
 private:
     uint64_t timerToken_ = 0;
-    EventBus::Token chordEventToken_ = 0;
+    EventBus::Token projectToken_ = 0;
+    EventBus::Token harmonyFollowToken_ = 0;
     EventBus::Token harmonyChordToken_ = 0;
     EventBus::Token harmonyScaleToken_ = 0;
     EventBus::Token lockEventToken_ = 0;

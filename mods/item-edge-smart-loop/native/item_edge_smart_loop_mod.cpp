@@ -34,7 +34,7 @@ struct SmartLoopState {
     std::atomic<bool> enabled{true};
     bool featureActive = true;
     HWND trackView = nullptr;
-    uint64_t timerToken = 0;
+    EventBus::Token viewToken = 0;
 
     HCURSOR curLoop = nullptr;
     HCURSOR curExtend = nullptr;
@@ -389,8 +389,7 @@ void AttachTrackView() noexcept {
     if (g_st.trackView && IsWindow(g_st.trackView)) {
         RemoveWindowSubclass(g_st.trackView, TrackViewSubclassProc, kTrackViewSubclassId);
     }
-    g_st.trackView = tv;
-    SetWindowSubclass(tv, TrackViewSubclassProc, kTrackViewSubclassId, 0);
+    g_st.trackView = SetWindowSubclass(tv, TrackViewSubclassProc, kTrackViewSubclassId, 0) ? tv : nullptr;
 }
 
 void DetachTrackView() noexcept {
@@ -401,13 +400,6 @@ void DetachTrackView() noexcept {
     g_st.hoverZone = EdgeZone::None;
     g_st.pendingDrag = false;
     g_st.savedItems.clear();
-}
-
-void OnTimerTick() {
-    if (!g_st.enabled.load(std::memory_order_acquire)) return;
-    if (!g_st.trackView || !IsWindow(g_st.trackView)) {
-        AttachTrackView();
-    }
 }
 
 class ItemEdgeSmartLoopMod final : public IMod {
@@ -437,7 +429,9 @@ public:
             ++actions;
         }
 
-        g_st.timerToken = ReaperBridge::AddTimerCallback(OnTimerTick);
+        g_st.viewToken = EventBus::Subscribe("project.arrange_view_changed", [](const EventPayload&) {
+            if (g_st.enabled.load(std::memory_order_acquire)) AttachTrackView();
+        });
 
         ModActivationResult res;
         res.status = ModHealthStatus::Active;
@@ -459,10 +453,8 @@ public:
     }
 
     void Shutdown(bool isProcessTerminating) override {
-        if (g_st.timerToken != 0) {
-            ReaperBridge::RemoveTimerCallback(g_st.timerToken);
-            g_st.timerToken = 0;
-        }
+        EventBus::Unsubscribe(g_st.viewToken);
+        g_st.viewToken = 0;
         DetachTrackView();
         if (!isProcessTerminating) {
             ReleaseCursors();

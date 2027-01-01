@@ -8,6 +8,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -25,7 +26,18 @@ void* (*g_getReaperFunc)(const char*) = nullptr;
 std::mutex g_bridgeMutex;
 std::vector<ActionEntry> g_actions;
 std::map<std::string, std::vector<std::string>> g_contextGroups;
-std::vector<std::pair<uint64_t, std::function<void()>>> g_timers;
+struct TimerEntry {
+    TimerEntry(uint64_t id, std::function<void()> fn, unsigned interval)
+        : token(id), callback(std::move(fn)), intervalMs(interval) {}
+    uint64_t token;
+    std::function<void()> callback;
+    unsigned intervalMs;
+    ULONGLONG nextDue = 0; // 仅由主线程派发时推进，跳过错过的周期。
+    std::atomic<bool> cancelled{false};
+};
+using TimerList = std::vector<std::shared_ptr<TimerEntry>>;
+auto g_timers = std::make_shared<TimerList>();
+std::multimap<ULONGLONG, std::pair<uint64_t, std::function<void()>>> g_delayedTasks;
 std::deque<std::function<void()>> g_uiTasks;
 std::atomic<uint64_t> g_nextTimerToken{1};
 std::atomic<bool> g_bridgeActive{false};
@@ -188,21 +200,37 @@ void OnReaperTimer() {
         }
     }
 
-    // 2. 执行所有订阅的周期回调
-    std::vector<std::function<void()>> timers;
+    // 周期回调按注册顺序执行。仅在派发中增删回调时复制列表。
+    std::shared_ptr<const TimerList> timers;
     {
         std::lock_guard<std::mutex> lock(g_bridgeMutex);
-        timers.reserve(g_timers.size());
-        for (const auto& [_, fn] : g_timers) {
-            timers.push_back(fn);
+        timers = g_timers;
+    }
+    const auto frameStart = GetTickCount64();
+    for (const auto& timer : *timers) {
+        if (timer->cancelled.load(std::memory_order_acquire) || timer->nextDue > frameStart) continue;
+        timer->nextDue = frameStart + timer->intervalMs;
+        try {
+            timer->callback();
+        } catch (...) {
         }
     }
-    for (auto& fn : timers) {
-        if (fn) {
-            try {
-                fn();
-            } catch (...) {
-            }
+    timers.reset();
+
+    // 在上下文采集后运行到期任务，回调可取消后续任务。新任务最早下一帧执行。
+    const auto now = GetTickCount64();
+    for (;;) {
+        std::function<void()> task;
+        {
+            std::lock_guard<std::mutex> lock(g_bridgeMutex);
+            const auto it = g_delayedTasks.begin();
+            if (it == g_delayedTasks.end() || it->first > now) break;
+            task = std::move(it->second.second);
+            g_delayedTasks.erase(it);
+        }
+        try {
+            task();
+        } catch (...) {
         }
     }
 }
@@ -262,7 +290,9 @@ void ReaperBridge::Shutdown() {
         plugin_register("-hookcommand2", reinterpret_cast<void*>(&OnCommand2));
     }
     std::lock_guard<std::mutex> lock(g_bridgeMutex);
-    g_timers.clear();
+    for (const auto& timer : *g_timers) timer->cancelled.store(true, std::memory_order_release);
+    g_timers = std::make_shared<TimerList>();
+    g_delayedTasks.clear();
     g_uiTasks.clear();
     g_actions.clear();
     g_contextGroups.clear();
@@ -322,21 +352,41 @@ int ReaperBridge::RegisterAction(
     return cmdId;
 }
 
-uint64_t ReaperBridge::AddTimerCallback(std::function<void()> callback) {
+uint64_t ReaperBridge::AddTimerCallback(std::function<void()> callback, unsigned intervalMs) {
     if (!callback) return 0;
     const uint64_t tok = g_nextTimerToken.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(g_bridgeMutex);
-    g_timers.emplace_back(tok, std::move(callback));
+    if (g_timers.use_count() > 1) g_timers = std::make_shared<TimerList>(*g_timers);
+    g_timers->push_back(std::make_shared<TimerEntry>(tok, std::move(callback), intervalMs));
     return tok;
+}
+
+uint64_t ReaperBridge::ScheduleUiTask(unsigned delayMs, std::function<void()> task) {
+    if (!task) return 0;
+    std::lock_guard<std::mutex> lock(g_bridgeMutex);
+    if (!g_bridgeActive.load(std::memory_order_acquire)) return 0;
+    const auto token = g_nextTimerToken.fetch_add(1, std::memory_order_relaxed);
+    const auto due = GetTickCount64() + (std::max)(1u, delayMs);
+    g_delayedTasks.emplace(due, std::make_pair(token, std::move(task)));
+    return token;
 }
 
 void ReaperBridge::RemoveTimerCallback(uint64_t token) {
     if (token == 0) return;
     std::lock_guard<std::mutex> lock(g_bridgeMutex);
-    g_timers.erase(
-        std::remove_if(g_timers.begin(), g_timers.end(),
-                       [token](const auto& pair) { return pair.first == token; }),
-        g_timers.end());
+    const auto delayed = std::find_if(g_delayedTasks.begin(), g_delayedTasks.end(),
+                                      [token](const auto& entry) { return entry.second.first == token; });
+    if (delayed != g_delayedTasks.end()) {
+        g_delayedTasks.erase(delayed);
+        return;
+    }
+    if (g_timers.use_count() > 1) g_timers = std::make_shared<TimerList>(*g_timers);
+    // 本帧的派发快照仍持有同一条目，注销后也要阻止尚未运行的回调。
+    std::erase_if(*g_timers, [token](const auto& entry) {
+        if (entry->token != token) return false;
+        entry->cancelled.store(true, std::memory_order_release);
+        return true;
+    });
 }
 
 void ReaperBridge::PostUiTask(std::function<void()> task) {

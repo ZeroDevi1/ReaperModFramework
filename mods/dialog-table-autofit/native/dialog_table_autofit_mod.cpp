@@ -5,12 +5,10 @@
 #include <commctrl.h>
 #include <cstdint>
 #include <cstdio>
-#include <deque>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace rmf::mods {
@@ -18,11 +16,13 @@ namespace {
 
 constexpr UINT_PTR kListViewSubclassId = 0x524D4601;
 
-struct PendingFitTask {
-    HWND dialogHwnd = nullptr;
-    ULONGLONG dueTick = 0;
-    int pass = 0;
-    bool forceAutoFit = false;
+struct DialogFitTasks {
+    uint64_t first = 0;
+    uint64_t settled = 0;
+    void Cancel() const {
+        ReaperBridge::RemoveTimerCallback(first);
+        ReaperBridge::RemoveTimerCallback(settled);
+    }
 };
 
 struct SubclassedListInfo {
@@ -36,9 +36,8 @@ std::atomic<int> g_minColPx{36};
 std::atomic<int> g_maxColPx{440};
 
 std::mutex g_dtaMutex;
-std::deque<PendingFitTask> g_pendingTasks;
 std::unordered_map<HWND, SubclassedListInfo> g_subclassedLists;
-std::unordered_set<HWND> g_fittedDialogs;
+std::unordered_map<HWND, DialogFitTasks> g_fittedDialogs;
 std::unordered_map<HWND, int> g_widenedDialogWidth;
 
 double GetDpiScaleForWindow(HWND hwnd) {
@@ -453,14 +452,16 @@ void ProcessDialogFit(HWND dialogHwnd, bool forceAutoFit) {
     }
 }
 
-void EnqueueDialogFit(HWND dialogHwnd, bool forceAutoFit) {
-    if (!dialogHwnd || !IsWindow(dialogHwnd) || dialogHwnd == ReaperBridge::MainHwnd()) return;
-    const ULONGLONG now = GetTickCount64();
+void EnqueueDialogFit(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || hwnd == ReaperBridge::MainHwnd()) return;
     std::lock_guard<std::mutex> lock(g_dtaMutex);
-    g_pendingTasks.push_back(PendingFitTask{dialogHwnd, now + 60, 0, forceAutoFit});
-    if (!forceAutoFit) {
-        g_pendingTasks.push_back(PendingFitTask{dialogHwnd, now + 260, 1, false});
-    }
+    auto [it, inserted] = g_fittedDialogs.try_emplace(hwnd);
+    if (!inserted) return;
+    auto fit = [hwnd] {
+        if (g_modEnabled.load(std::memory_order_acquire)) ProcessDialogFit(hwnd, false);
+    };
+    it->second.first = ReaperBridge::ScheduleUiTask(60, fit);
+    it->second.settled = ReaperBridge::ScheduleUiTask(260, fit);
 }
 
 HWND FindTargetDialogForUserAction() {
@@ -553,45 +554,12 @@ public:
         }
 
         observerToken_ = Win32DialogObserver::Subscribe([](const WindowEvent& evt) {
-            if (!g_modEnabled.load(std::memory_order_acquire)) return;
             if (evt.kind == WindowEventKind::Destroyed) {
                 std::lock_guard<std::mutex> lock(g_dtaMutex);
-                g_fittedDialogs.erase(evt.hwnd);
+                if (auto node = g_fittedDialogs.extract(evt.hwnd)) node.mapped().Cancel();
                 g_widenedDialogWidth.erase(evt.hwnd);
-                return;
-            }
-            if (!evt.isDialog) return;
-
-            bool shouldEnqueue = false;
-            {
-                std::lock_guard<std::mutex> lock(g_dtaMutex);
-                if (g_fittedDialogs.insert(evt.hwnd).second) {
-                    shouldEnqueue = true;
-                }
-            }
-            if (shouldEnqueue) {
-                EnqueueDialogFit(evt.hwnd, false);
-            }
-        });
-
-        timerToken_ = ReaperBridge::AddTimerCallback([]() {
-            if (!g_modEnabled.load(std::memory_order_acquire)) return;
-            const ULONGLONG now = GetTickCount64();
-            std::vector<PendingFitTask> due;
-            {
-                std::lock_guard<std::mutex> lock(g_dtaMutex);
-                auto it = g_pendingTasks.begin();
-                while (it != g_pendingTasks.end()) {
-                    if (it->dueTick <= now) {
-                        due.push_back(*it);
-                        it = g_pendingTasks.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
-            for (const auto& t : due) {
-                ProcessDialogFit(t.dialogHwnd, t.forceAutoFit);
+            } else if (evt.isDialog && g_modEnabled.load(std::memory_order_acquire)) {
+                EnqueueDialogFit(evt.hwnd);
             }
         });
 
@@ -613,7 +581,12 @@ public:
     }
 
     void OnStateChanged(const StateSnapshot& state) override {
-        g_modEnabled.store(IsEnabledInState(state), std::memory_order_release);
+        const bool enabled = IsEnabledInState(state);
+        if (g_modEnabled.exchange(enabled, std::memory_order_acq_rel) && !enabled) {
+            std::lock_guard<std::mutex> lock(g_dtaMutex);
+            for (const auto& [_, tasks] : g_fittedDialogs) tasks.Cancel();
+            g_fittedDialogs.clear();
+        }
         g_autoWidenDialog.store(state.GetBool("dta_auto_widen_dialog", true), std::memory_order_release);
         g_minColPx.store(state.GetInt("dta_min_col_px", 28, 160, 36), std::memory_order_release);
         g_maxColPx.store(state.GetInt("dta_max_col_px", 180, 900, 440), std::memory_order_release);
@@ -624,14 +597,10 @@ public:
             Win32DialogObserver::Unsubscribe(observerToken_);
             observerToken_ = 0;
         }
-        if (timerToken_) {
-            ReaperBridge::RemoveTimerCallback(timerToken_);
-            timerToken_ = 0;
-        }
         std::vector<HWND> lists;
         {
             std::lock_guard<std::mutex> lock(g_dtaMutex);
-            g_pendingTasks.clear();
+            for (const auto& [_, tasks] : g_fittedDialogs) tasks.Cancel();
             g_fittedDialogs.clear();
             g_widenedDialogWidth.clear();
             for (const auto& [h, _] : g_subclassedLists) {
@@ -648,7 +617,6 @@ public:
 
 private:
     Win32DialogObserver::Token observerToken_ = 0;
-    uint64_t timerToken_ = 0;
 };
 
 } // namespace
