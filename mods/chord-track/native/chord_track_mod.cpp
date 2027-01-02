@@ -3,14 +3,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <commctrl.h>
 #include <cstdio>
+#include <cwchar>
 #include <dwmapi.h>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <objidl.h>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <gdiplus.h>
 
@@ -21,11 +25,39 @@ constexpr wchar_t kChordWndClass[] = L"RMF_ChordAssistant5TabClass";
 constexpr UINT_PTR kArrangeViewSubclassId = 0x524D4643u; // 'RMFC'
 constexpr char kChordTrackTagKey[] = "P_EXT:RMF_CHORD_TRACK";
 constexpr char kChordItemDataKey[] = "P_EXT:RMF_CHORD_DATA";
+constexpr char kWorkbenchTabKey[] = "chord_workbench_tab";
+constexpr char kWorkbenchDurationKey[] = "chord_workbench_duration";
+constexpr size_t kBeatInputSize = 128;
 
 // 逻辑矢量画布基准（实际窗口默认 980×690，支持任意拖拽放大与最大化，矢量高清渲染）
 constexpr float kBaseW = 760.0f;
 constexpr float kBaseH = 508.0f;
 constexpr double kPi = 3.14159265358979323846;
+constexpr double kTimeEpsilon = 1e-6;
+
+struct ChordDuration {
+    double amount;
+    bool inBars;
+    std::string number;
+
+    bool operator==(const ChordDuration&) const = default;
+
+    std::wstring Label() const {
+        if (number.size() > 8) {
+            wchar_t compact[24]{};
+            std::swprintf(compact, std::size(compact), L"≈%.4g 拍", amount);
+            return compact;
+        }
+        return ReaperBridge::Utf8ToWide(number) + (inBars ? L" 小节" : L" 拍");
+    }
+};
+
+const ChordDuration kDefaultDuration{1, true, "1"};
+const ChordDuration kDurationPresets[] = {
+    {0.5, true, "1/2"}, kDefaultDuration, {2, true, "2"}, {4, true, "4"},
+    {0.25, false, "1/4"}, {0.5, false, "1/2"}, {1, false, "1"}, {1.5, false, "1.5"},
+    {2, false, "2"}, {3, false, "3"}, {4, false, "4"},
+};
 
 enum class HitKind {
     None = 0,
@@ -33,7 +65,7 @@ enum class HitKind {
     PrevChordSlot,
     NextChordSlot,
     ToggleAutoAdvance,
-    DurCycle,
+    DurationMenu,
     BtnCreateTrack,
     BtnDetectMidi,
     BtnGenMidi,
@@ -61,8 +93,8 @@ struct HitZone {
 };
 
 struct WorkbenchState {
-    int activeTab = 4; // 0=编辑, 1=列表(24), 2=邻近雷达(26), 3=五度圈(360°), 4=色彩和声
-    int durIndex = 1;  // 0=1/2小节, 1=1小节, 2=2小节, 3=4小节
+    int activeTab = 0; // 0=编辑, 1=列表(24), 2=邻近雷达(26), 3=五度圈(360°), 4=色彩和声
+    ChordDuration duration = kDefaultDuration;
     bool autoAdvanceCursor = true; // 写入和弦后自动将播放线推进到下一位置（关闭则原地试听替换）
     int keyRoot = 0;
     bool isMinor = false;
@@ -232,16 +264,6 @@ void EnsureActiveTabDataLocked() {
     g_wb.dirtyTab[tab] = false;
 }
 
-double DurationBarsFromIndex(int idx) {
-    switch (idx) {
-    case 0: return 0.5;
-    case 1: return 1.0;
-    case 2: return 2.0;
-    case 3: return 4.0;
-    default: return 1.0;
-    }
-}
-
 int MakeReaperColor(uint32_t rgb) {
     if (!ColorToNative) return 0;
     const int r = static_cast<int>((rgb >> 16) & 0xFF);
@@ -394,7 +416,7 @@ void NavigateChordTrackSlot(int dir) {
     const SlotInfo* target = nullptr;
     if (dir < 0) {
         for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
-            if (it->pos < cur - 0.02) {
+            if (it->pos < cur - kTimeEpsilon) {
                 target = &(*it);
                 break;
             }
@@ -402,7 +424,7 @@ void NavigateChordTrackSlot(int dir) {
         if (!target) target = &slots.front();
     } else {
         for (const auto& s : slots) {
-            if (s.pos > cur + 0.02) {
+            if (s.pos > cur + kTimeEpsilon) {
                 target = &s;
                 break;
             }
@@ -424,6 +446,44 @@ void NavigateChordTrackSlot(int dir) {
     }
 }
 
+struct ChordSlot {
+    MediaItem* item = nullptr;
+    double start = 0.0;
+    double end = 0.0;
+    double nextStart = 1e18;
+};
+
+ChordSlot FindChordSlot(MediaTrack* track, double cursor) {
+    ChordSlot slot{nullptr, cursor, cursor};
+    if (!track || !CountTrackMediaItems || !GetTrackMediaItem || !GetMediaItemInfo_Value) return slot;
+    const int count = CountTrackMediaItems(track);
+    for (int i = 0; i < count; ++i) {
+        MediaItem* item = GetTrackMediaItem(track, i);
+        if (!item) continue;
+        const double pos = GetMediaItemInfo_Value(item, "D_POSITION");
+        if (pos > cursor + kTimeEpsilon) {
+            slot.nextStart = (std::min)(slot.nextStart, pos);
+        } else if (!slot.item) {
+            const double end = pos + GetMediaItemInfo_Value(item, "D_LENGTH");
+            if (end > cursor + kTimeEpsilon) {
+                slot.item = item;
+                slot.start = pos;
+                slot.end = end;
+            }
+        }
+    }
+    return slot;
+}
+
+double DurationEnd(const ChordSlot& slot, const ChordDuration& duration) {
+    int beatsPerBar = 4;
+    const double startBeat = TimeMap2_timeToBeats(nullptr, slot.start, nullptr, &beatsPerBar, nullptr, nullptr);
+    const double beats = duration.amount * (duration.inBars ? beatsPerBar : 1);
+    const double end = TimeMap2_beatsToTime(nullptr, startBeat + beats, nullptr);
+    // 短拍也按工程拍点落位，遇到下一个和弦只截短当前块。
+    return (std::min)(end, slot.nextStart);
+}
+
 bool InsertChordSymbolAtCursor(const std::string& symbol, bool respectAutoAdvance = true) {
     theory::ChordSpec spec = theory::ChordSpecFromSymbol(symbol);
     MediaTrack* tr = EnsureChordTrack(nullptr);
@@ -432,13 +492,13 @@ bool InsertChordSymbolAtCursor(const std::string& symbol, bool respectAutoAdvanc
         return false;
     }
 
-    double durationBars = 1.0;
+    ChordDuration duration;
     int keyRoot = 0;
     bool isMinor = false;
     bool autoAdvance = true;
     {
         std::lock_guard<std::mutex> lock(g_ctMutex);
-        durationBars = DurationBarsFromIndex(g_wb.durIndex);
+        duration = g_wb.duration;
         keyRoot = g_wb.keyRoot;
         isMinor = g_wb.isMinor;
         autoAdvance = g_wb.autoAdvanceCursor;
@@ -449,51 +509,17 @@ bool InsertChordSymbolAtCursor(const std::string& symbol, bool respectAutoAdvanc
     std::string label = spec.FormatLabel(false);
     std::string serialized = spec.Serialize();
 
-    // 检查播放线是否正落在某个已有和弦块内：若是则原地替换（不破坏前后时值，中间修改极其顺手！）
-    MediaItem* containingItem = nullptr;
-    double containingEnd = startSec;
-    double nextStartSec = 1e18;
-    if (CountTrackMediaItems && GetTrackMediaItem && GetMediaItemInfo_Value) {
-        const int count = CountTrackMediaItems(tr);
-        for (int i = 0; i < count; ++i) {
-            MediaItem* existing = GetTrackMediaItem(tr, i);
-            if (!existing) continue;
-            const double pos = GetMediaItemInfo_Value(existing, "D_POSITION");
-            const double len = GetMediaItemInfo_Value(existing, "D_LENGTH");
-            if (pos <= startSec + 0.02 && pos + len > startSec + 0.02) {
-                containingItem = existing;
-                containingEnd = pos + len;
-                break;
-            }
-            if (pos > startSec + 0.02 && pos < nextStartSec) {
-                nextStartSec = pos;
-            }
-        }
-    }
-
-    ScopedUndoBlock undo(containingItem ? "RMF：原地修改和弦轨和弦" : "RMF：写入和弦到和弦轨");
-
-    MediaItem* targetItem = containingItem;
-    double advanceToSec = containingEnd;
+    // 原地换和弦保留时值，只有新写入才使用工具栏的时长。
+    const ChordSlot slot = FindChordSlot(tr, startSec);
+    MediaItem* targetItem = slot.item;
+    const double advanceToSec = targetItem ? slot.end : DurationEnd(slot, duration);
+    if (!std::isfinite(advanceToSec) || advanceToSec <= startSec + kTimeEpsilon) return false;
+    ScopedUndoBlock undo(targetItem ? "RMF：原地修改和弦轨和弦" : "RMF：写入和弦到和弦轨");
     if (!targetItem) {
-        int measures = 0;
-        int cml = 4;
-        double fullBeats = 0.0;
-        int cdenom = 4;
-        TimeMap2_timeToBeats(nullptr, startSec, &measures, &cml, &fullBeats, &cdenom);
-        const double beatsLen = static_cast<double>(cml > 0 ? cml : 4) * durationBars;
-        double endSec = TimeMap2_beatsToTime(nullptr, fullBeats + beatsLen, nullptr);
-        // 若后方紧邻已有和弦，自动裁剪到该和弦起点，避免重叠覆盖
-        if (nextStartSec < endSec && nextStartSec > startSec + 0.05) {
-            endSec = nextStartSec;
-        }
-        const double lenSec = (std::max)(0.05, endSec - startSec);
-
         targetItem = AddMediaItemToTrack(tr);
         if (!targetItem) return false;
         SetMediaItemInfo_Value(targetItem, "D_POSITION", startSec);
-        SetMediaItemInfo_Value(targetItem, "D_LENGTH", lenSec);
-        advanceToSec = startSec + lenSec;
+        SetMediaItemInfo_Value(targetItem, "D_LENGTH", advanceToSec - startSec);
     }
 
     SetMediaItemInfo_Value(targetItem, "I_CUSTOMCOLOR", static_cast<double>(MakeReaperColor(theory::TierBadgeRgb(col.colorTier))));
@@ -610,7 +636,7 @@ bool GenerateMidiFromChordTrackToSelectedTrack() {
         if (!ReadChordFromItem(src, spec)) continue;
         const double pos = GetMediaItemInfo_Value(src, "D_POSITION");
         const double len = GetMediaItemInfo_Value(src, "D_LENGTH");
-        if (len <= 0.02) continue;
+        if (len <= kTimeEpsilon) continue;
 
         MediaItem* midiItem = CreateNewMIDIItemInProj(dstTr, pos, pos + len, nullptr);
         if (!midiItem) continue;
@@ -618,7 +644,8 @@ bool GenerateMidiFromChordTrackToSelectedTrack() {
         if (!take) continue;
 
         const double startPpq = MIDI_GetPPQPosFromProjTime(take, pos);
-        const double endPpq = MIDI_GetPPQPosFromProjTime(take, pos + len - 0.01);
+        const double gap = (std::min)(0.01, len * 0.05);
+        const double endPpq = MIDI_GetPPQPosFromProjTime(take, pos + len - gap);
         const auto notes = theory::BuildChordMidiNotes(spec, 4);
         bool noSort = true;
         for (int p : notes) {
@@ -875,13 +902,12 @@ void PaintWorkbench(HWND hwnd, HDC hdc) {
         tx += tw + 4.0f;
     }
 
-    drawPill(HitKind::PrevChordSlot, 0, "", 350.0f, 9.0f, 26.0f, 26.0f, L"←", false);
-    drawPill(HitKind::NextChordSlot, 0, "", 380.0f, 9.0f, 26.0f, 26.0f, L"→", false);
-    drawPill(HitKind::ToggleAutoAdvance, 0, "", 410.0f, 9.0f, 66.0f, 26.0f,
+    drawPill(HitKind::PrevChordSlot, 0, "", 312.0f, 9.0f, 26.0f, 26.0f, L"←", false);
+    drawPill(HitKind::NextChordSlot, 0, "", 342.0f, 9.0f, 26.0f, 26.0f, L"→", false);
+    drawPill(HitKind::ToggleAutoAdvance, 0, "", 372.0f, 9.0f, 66.0f, 26.0f,
              st.autoAdvanceCursor ? L"自动后移" : L"原地修改", st.autoAdvanceCursor, 0x458A63);
 
-    static constexpr const wchar_t* kDurLabels[4] = {L"1/2小节", L"1小节", L"2小节", L"4小节"};
-    drawPill(HitKind::DurCycle, 0, "", 480.0f, 9.0f, 58.0f, 26.0f, kDurLabels[std::clamp(st.durIndex, 0, 3)], false);
+    drawPill(HitKind::DurationMenu, 0, "", 442.0f, 9.0f, 96.0f, 26.0f, st.duration.Label() + L" ▾", false);
     drawPill(HitKind::BtnCreateTrack, 0, "", 542.0f, 9.0f, 64.0f, 26.0f, L"+ 和弦轨", false);
     drawPill(HitKind::BtnDetectMidi, 0, "", 610.0f, 9.0f, 68.0f, 26.0f, L"识别 MIDI", false);
     drawPill(HitKind::BtnGenMidi, 0, "", 682.0f, 9.0f, 68.0f, 26.0f, L"生成 MIDI", false);
@@ -1291,6 +1317,157 @@ bool HitTestCofWheelLogical(Gdiplus::PointF lpt, bool& outIsMinorRing, int& outS
     return true;
 }
 
+bool ParseBeatCount(std::string_view text, double& beats) {
+    if (text.size() >= kBeatInputSize - 1) return false;
+    auto positiveNumber = [](std::string_view part, double& value) {
+        while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) part.remove_prefix(1);
+        while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) part.remove_suffix(1);
+        if (part.empty()) return false;
+        const char* end = part.data() + part.size();
+        const auto result = std::from_chars(part.data(), end, value, std::chars_format::fixed);
+        return result.ec == std::errc{} && result.ptr == end && std::isfinite(value) && value > 0;
+    };
+    const auto slash = text.find('/');
+    double numerator = 0, denominator = 1;
+    if (!positiveNumber(text.substr(0, slash), numerator)) return false;
+    if (slash != std::string_view::npos && !positiveNumber(text.substr(slash + 1), denominator)) return false;
+    beats = numerator / denominator;
+    return beats >= 1.0 / 960.0 && beats <= 1024.0;
+}
+
+ChordDuration ReadProjectDuration() {
+    const auto saved = ReaperBridge::GetProjectExt(kWorkbenchDurationKey);
+    if (saved.starts_with("bars:")) {
+        const auto number = saved.substr(5);
+        for (const auto& preset : kDurationPresets) {
+            if (preset.inBars && preset.number == number) return preset;
+        }
+    } else if (saved.starts_with("beats:")) {
+        const auto number = saved.substr(6);
+        double beats = 0;
+        if (ParseBeatCount(number, beats)) return {beats, false, number};
+    }
+    return kDefaultDuration;
+}
+
+void RestoreWorkbenchSettings() {
+    const auto saved = ReaperBridge::GetProjectExt(kWorkbenchTabKey);
+    const int tab = saved.size() == 1 && saved[0] >= '0' && saved[0] <= '4' ? saved[0] - '0' : 0;
+    const auto duration = ReadProjectDuration();
+    {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        if (g_wb.activeTab == tab && g_wb.duration == duration) return;
+        g_wb.activeTab = tab;
+        g_wb.duration = duration;
+        g_hoverZoneIdx = -1;
+        g_hitZones.clear();
+    }
+    if (g_wbHwnd) InvalidateRect(g_wbHwnd, nullptr, FALSE);
+}
+
+bool PromptBeatCount(const char* title, ChordDuration& duration) {
+    if (!GetUserInputs) return false;
+    char input[kBeatInputSize]{};
+    std::snprintf(input, sizeof(input), "%s", duration.number.c_str());
+    while (GetUserInputs(title, 1, "拍数", input, sizeof(input))) {
+        std::string number(input);
+        double beats = 0;
+        if (ParseBeatCount(number, beats)) {
+            std::erase(number, ' ');
+            std::erase(number, '\t');
+            duration = {beats, false, number};
+            return true;
+        }
+        if (ShowMessageBox) ShowMessageBox("拍数无效，有效范围为 1/960 至 1024 拍。", title, 0);
+    }
+    return false;
+}
+
+void ResizeCurrentChord(const ChordSlot& original) {
+    if (!original.item || !SetMediaItemInfo_Value || !TimeMap2_timeToBeats || !TimeMap2_beatsToTime) return;
+    const double beats = TimeMap2_timeToBeats(nullptr, original.end, nullptr, nullptr, nullptr, nullptr)
+                       - TimeMap2_timeToBeats(nullptr, original.start, nullptr, nullptr, nullptr, nullptr);
+    char number[48]{};
+    std::snprintf(number, sizeof(number), "%.10g", beats);
+    ChordDuration duration{beats, false, number};
+    if (!PromptBeatCount("调整当前和弦拍数", duration)) return;
+
+    // 模态输入结束后重新定位，避免使用失效的 Item 或过期的相邻边界。
+    const auto slot = FindChordSlot(FindChordTrack(), original.start);
+    if (slot.item != original.item || slot.start != original.start || slot.end != original.end) return;
+    const double end = DurationEnd(slot, duration);
+    if (!std::isfinite(end) || end <= slot.start + kTimeEpsilon || std::abs(end - slot.end) < kTimeEpsilon) return;
+    ScopedUndoBlock undo("RMF：调整和弦拍数");
+    if (!SetMediaItemInfo_Value(slot.item, "D_LENGTH", end - slot.start)) return;
+    if (UpdateItemInProject) UpdateItemInProject(slot.item);
+    if (UpdateArrange) UpdateArrange();
+    RefreshChordTrack();
+}
+
+void ShowDurationMenu(HWND hwnd, const Gdiplus::RectF& button) {
+    if (!GetCursorPositionEx || !TimeMap2_timeToBeats) return;
+    ReaProject* project = EnumProjects ? EnumProjects(-1, nullptr, 0) : nullptr;
+    ChordDuration duration;
+    {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        duration = g_wb.duration;
+    }
+    const double cursor = GetCursorPositionEx(nullptr);
+    const auto slot = FindChordSlot(FindChordTrack(), cursor);
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    constexpr int kCustom = 100, kResize = 101;
+    bool isPreset = false;
+    for (size_t i = 0; i < std::size(kDurationPresets); ++i) {
+        const auto& preset = kDurationPresets[i];
+        if (i && preset.inBars != kDurationPresets[i - 1].inBars) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        const bool selected = duration.inBars == preset.inBars && duration.amount == preset.amount;
+        isPreset |= selected;
+        AppendMenuW(menu, MF_STRING | (selected ? MF_CHECKED : 0), i + 1, preset.Label().c_str());
+    }
+    AppendMenuW(menu, MF_STRING | (isPreset ? 0 : MF_CHECKED), kCustom, L"自定义拍数…");
+    if (slot.item) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kResize, L"调整当前和弦拍数…");
+    }
+
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    POINT anchor{static_cast<LONG>(button.X * static_cast<float>(client.right) / kBaseW),
+                 static_cast<LONG>(button.GetBottom() * static_cast<float>(client.bottom) / kBaseH)};
+    ClientToScreen(hwnd, &anchor);
+    NativeUi::PreparePopup(hwnd, menu);
+    const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, anchor.x, anchor.y, 0, hwnd, nullptr);
+    DestroyMenu(menu);
+    if (cmd == kResize) {
+        ResizeCurrentChord(slot);
+        return;
+    }
+    if (cmd == kCustom) {
+        if (duration.inBars) {
+            int beatsPerBar = 4;
+            TimeMap2_timeToBeats(nullptr, cursor, nullptr, &beatsPerBar, nullptr, nullptr);
+            char number[32]{};
+            std::snprintf(number, sizeof(number), "%g", duration.amount * beatsPerBar);
+            duration.number = number;
+        }
+        if (!PromptBeatCount("自定义拍数", duration)) return;
+    } else if (cmd > 0 && cmd <= static_cast<int>(std::size(kDurationPresets))) {
+        duration = kDurationPresets[cmd - 1];
+    } else {
+        return;
+    }
+    if (EnumProjects && EnumProjects(-1, nullptr, 0) != project) return;
+    {
+        std::lock_guard<std::mutex> lock(g_ctMutex);
+        if (g_wb.duration == duration) return;
+        g_wb.duration = duration;
+    }
+    // 保留原单位和分数，避免变拍号时把一小节固定成若干拍。
+    ScopedUndoBlock undo("RMF：设置和弦写入时长", project, 0);
+    ReaperBridge::SetProjectExt(kWorkbenchDurationKey, (duration.inBars ? "bars:" : "beats:") + duration.number, project);
+}
+
 void HandleWorkbenchClick(HWND hwnd, POINT pt, bool rightClick) {
     const Gdiplus::PointF lpt = ClientToLogical(hwnd, pt);
 
@@ -1333,8 +1510,13 @@ void HandleWorkbenchClick(HWND hwnd, POINT pt, bool rightClick) {
 
     switch (hit.kind) {
     case HitKind::Tab: {
-        std::lock_guard<std::mutex> lock(g_ctMutex);
-        g_wb.activeTab = hit.param;
+        {
+            std::lock_guard<std::mutex> lock(g_ctMutex);
+            if (g_wb.activeTab == hit.param) break;
+            g_wb.activeTab = hit.param;
+        }
+        ScopedUndoBlock undo("RMF：切换和弦工作台标签", nullptr, 0);
+        ReaperBridge::SetProjectExt(kWorkbenchTabKey, std::to_string(hit.param));
         break;
     }
     case HitKind::PrevChordSlot:
@@ -1353,11 +1535,9 @@ void HandleWorkbenchClick(HWND hwnd, POINT pt, bool rightClick) {
         StateStore::SetBool("ct_auto_advance", nextVal, true);
         break;
     }
-    case HitKind::DurCycle: {
-        std::lock_guard<std::mutex> lock(g_ctMutex);
-        g_wb.durIndex = (g_wb.durIndex + 1) % 4;
+    case HitKind::DurationMenu:
+        ShowDurationMenu(hwnd, hit.rc);
         break;
-    }
     case HitKind::BtnCreateTrack: EnsureChordTrack(nullptr); break;
     case HitKind::BtnDetectMidi: DetectSelectedMidiToChordTrack(); break;
     case HitKind::BtnGenMidi: GenerateMidiFromChordTrackToSelectedTrack(); break;
@@ -1668,6 +1848,7 @@ void EnsureWorkbenchWindowCreated(bool showNow) {
 }
 
 void ShowChordWorkbench() {
+    RestoreWorkbenchSettings();
     EnsureWorkbenchWindowCreated(true);
 }
 
@@ -1949,9 +2130,11 @@ public:
         };
         projectToken_ = EventBus::Subscribe("project.state_changed", [](const EventPayload& ev) {
             if (!g_ctEnabled.load(std::memory_order_acquire)) return;
+            const bool switched = ev.GetBool("project_switched");
+            if (switched) RestoreWorkbenchSettings();
             // 拖拽、录制等连续编辑合并到原有的 100 ms 窗口，工程切换立即生效。
             const auto elapsed = GetTickCount64() - g_lastTimelineSyncMs;
-            if (!ev.GetBool("project_switched") && elapsed < 100) {
+            if (!switched && elapsed < 100) {
                 if (!g_timelineTask) {
                     g_timelineTask = ReaperBridge::ScheduleUiTask(static_cast<unsigned>(100 - elapsed), [] {
                         g_timelineTask = 0;
