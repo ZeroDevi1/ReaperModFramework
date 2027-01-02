@@ -1016,12 +1016,8 @@ public:
                            std::function<void()> cb,
                            const std::string& menuLabel,
                            std::function<int()> toggle = nullptr) {
-            if (CommandRegistry::Register(ModDomain::Orchestration, idMain, desc, cb, menuLabel, "🎼  多轨乐谱", 0, toggle) > 0) {
-                ++actions;
-            }
-            if (CommandRegistry::Register(ModDomain::Orchestration, idMidi, desc, cb, "", "", 32060, toggle) > 0) {
-                ++actions;
-            }
+            actions += CommandRegistry::RegisterPair(ModDomain::Orchestration, idMain, idMidi, desc,
+                                                     std::move(cb), menuLabel, "🎼  多轨乐谱", toggle);
         };
 
         regBoth(

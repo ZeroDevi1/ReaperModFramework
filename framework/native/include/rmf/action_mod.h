@@ -37,10 +37,11 @@ protected:
         auto action = [this, run] { if (enabled) run(); };
         const std::string group = MenuGroup();
         const std::string menuLabel = std::string(icon && *icon ? icon : MenuIcon()) + "  " + label;
-        if (CommandRegistry::Register(Domain(), id, std::string("RMF: ") + DisplayName() + " · " + label,
-                                      action, menuLabel, group, 0, checked) > 0) ++count;
-        if (MidiActions() && CommandRegistry::Register(Domain(), id + "_MIDI",
-                std::string("RMF: ") + DisplayName() + " · " + label, action, menuLabel, group, 32060, checked) > 0)
+        const auto description = std::string("RMF: ") + DisplayName() + " · " + label;
+        if (MidiActions())
+            count += CommandRegistry::RegisterPair(Domain(), id, id + "_MIDI", description,
+                                                   action, menuLabel, group, checked, true);
+        else if (CommandRegistry::Register(Domain(), id, description, action, menuLabel, group, 0, checked) > 0)
             ++count;
     }
     void Context(const char* menu) { ReaperBridge::AddContextGroup(menu, MenuGroup()); }

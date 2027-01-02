@@ -6,6 +6,10 @@ Reaper Mod Framework（RMF）是运行在 Windows x64 版 REAPER 中的 C++20 �
 
 ## 快速开始
 
+使用 Windows x64 发布包时，先完整解压 ZIP，保存工程并退出 REAPER，在解压目录运行 `.\scripts\install.ps1 -NoLog`。也可单独下载 DLL 并复制到 `%APPDATA%\REAPER\UserPlugins\`。重新启动 REAPER 后生效。
+
+从源码构建时按以下步骤操作。
+
 1. 安装 Python 3.10 或更高版本、Visual Studio C++ x64 工具链和 Windows SDK。
 2. 在仓库根目录执行 `python .\build.py`，生成 `dist\reaper_mod_framework.dll`。
 3. 保存工程并退出 REAPER。
@@ -67,7 +71,7 @@ python .\build.py --release-zip v0.1.0
 
 按 `Shift+?` 打开动作列表，选择「主」分区，搜索 `RMF`。**扩展 → ReaperModFramework** 下的可执行菜单项都可以分配快捷键，包括带勾选状态的开关。分组标题和分隔线没有动作。菜单短名称与动作全名可能不同。
 
-需要在钢琴卷帘内使用快捷键时，切到「MIDI 编辑器」分区单独绑定。该分区只列出已为 MIDI 编辑器注册的动作，例如「按力度着色」「聚焦当前乐句」「下一可见轨」。两个分区的绑定互相独立。
+在钢琴卷帘内按 `Shift+?`，选择「MIDI 编辑器」分区，搜索 `RMF`，选中动作后点击「添加」分配快捷键。主分区的所有非状态操作都能在这里找到，例如「打开设置」「打开和弦工作台」「多轨共编打开选中 MIDI 片段」。已有的 MIDI 开关和快捷键保留，两个分区独立绑定，新增入口没有默认按键。命令仍使用原来的操作对象，例如工程选中的轨道或 Item。
 
 ### 钢琴卷帘配色与缩放
 
@@ -164,6 +168,7 @@ REAPER 的音符主体没有独立的上下半区修饰键，因此力度使用 
 - [build.py](build.py) 发现 MSVC x64 工具链。[mod_builder.py](tools/mod_builder.py) 读取各目录的 `mod.json`，检查重复 ID 和源文件路径，收集框架与 Mod 源码。
 - [mod_api.h](framework/native/include/rmf/mod_api.h) 定义 `IMod` 和 `RMF_REGISTER_MOD`。在 `mods/<id>/native/` 实现独立模块，声明 `ModDomain`，在清单的 `native.sources` 中列出源文件。动作型模块可复用 [ActionMod](framework/native/include/rmf/action_mod.h)。
 - [共享上下文](framework/native/include/rmf/context_services.h) 集中采集工程、活动轨道/发送路由（含 `CreateAuxSendTrack`）、和弦、演奏法、MIDI 选区与只读幽灵音符状态。通过 `EventBus` 通知变化，由 `CommandRegistry` 注册动作。需要编辑 MIDI 乐句时，通过 [PhraseContext](framework/native/include/rmf/phrase_context.h) 查询绑定和键位开关。
+- `CommandRegistry::Register` 为主分区中没有 `toggleState` 的动作自动注册同名 MIDI 动作，ID 追加 `_MIDI`。已有独立 MIDI ID、MIDI 右键菜单或双分区开关时使用 `RegisterPair`，保留原 ID。仅在指定分区注册的开关不自动复制。
 - [NativeMidiLaneRegistry](framework/native/src/native_midi_lane_registry.cpp) 统一探测宿主 ABI，管理通道命名、原生菜单、LICE 绘制、坐标换算、命中检测及输入派发。探测失败时跳过该组挂钩。底层使用仓库随附的 [MinHook](framework/native/third_party/minhook/LICENSE.txt)。
 - [NativeEditorLayout](framework/native/src/native_editor_layout.cpp) 按 HWND 协同管理左侧检查器（`Slot::Inspector`）、原生轨道列表（`Slot::TrackList`）与居中工具栏（`Slot::Toolbar`），维护左侧保留宽度与托管子窗口注册，在宿主处理尺寸和 DPI 变化后顺序应用调整。卸载布局项时请求宿主重新布局。
 - 修改工程数据使用 `ScopedUndoBlock`。绘制路径避免磁盘 I/O 和大型 Chunk 解析。新增 SDK 调用在 [reaper_api.h](framework/native/include/rmf/reaper_api.h) 按需声明。构建产物留在 `dist/`。

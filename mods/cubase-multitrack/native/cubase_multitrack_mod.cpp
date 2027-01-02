@@ -17,7 +17,6 @@ constexpr int kMainCmdOpenInMidiEditor = 40153;   // Item: Open in built-in MIDI
 constexpr int kMainCmdSplitAtCursor = 40012;      // Item: Split items at edit or play cursor
 constexpr int kMainCmdSplitAtEditNoSel = 40757;   // Item: Split items at edit cursor (no change selection)
 constexpr int kMainCmdToggleGrouping = 1156;      // Options: Toggle item grouping enabled
-constexpr int kMidiSectionId = 32060;
 constexpr char kFolderGroupExtKey[] = "P_EXT:RMF_FOLDER_GROUP_EDIT";
 constexpr char kScoreTrackExtKey[] = "P_EXT:RMF_SCORE_TRACK";
 
@@ -869,13 +868,8 @@ public:
 
         auto regDual = [&](const char* id, const char* desc, std::function<void()> cb,
                            const char* menuLbl, std::function<int()> toggleFn = nullptr) {
-            if (CommandRegistry::Register(Domain(), id, desc, cb, menuLbl, "🎛️  多轨编辑", 0, toggleFn) > 0) {
-                ++actions;
-            }
-            std::string midiId = std::string(id) + "_MIDI";
-            if (CommandRegistry::Register(Domain(), midiId, desc, std::move(cb), {}, {}, kMidiSectionId, std::move(toggleFn)) > 0) {
-                ++actions;
-            }
+            actions += CommandRegistry::RegisterPair(Domain(), id, std::string(id) + "_MIDI", desc,
+                                                     std::move(cb), menuLbl, "🎛️  多轨编辑", toggleFn);
         };
 
         regDual(

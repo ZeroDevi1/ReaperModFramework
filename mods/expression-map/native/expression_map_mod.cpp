@@ -3879,14 +3879,6 @@ public:
         }
         if (CommandRegistry::Register(
                 ModDomain::Orchestration,
-                "RMF_EXPR_OPEN_SETUP_MIDI",
-                "RMF：表达映射管理器",
-                []() { OpenSetupWindow(); },
-                "", "", 32060) > 0) {
-            ++actions;
-        }
-        if (CommandRegistry::Register(
-                ModDomain::Orchestration,
                 "RMF_EXPR_IMPORT_CUBASE",
                 "RMF：导入 Cubase .expressionmap",
                 []() { TriggerImportDialog(true); },

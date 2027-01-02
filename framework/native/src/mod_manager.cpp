@@ -47,10 +47,11 @@ int ModManager::ActivateAll(const ModContext& ctx) {
         rec.modId = mod->Id();
         rec.displayName = mod->DisplayName();
         try {
+            const int before = CommandRegistry::Count();
             ModActivationResult res = mod->Activate(ctx);
             rec.status = res.status;
             rec.installedHooks = res.installedHooks;
-            rec.registeredActions = res.registeredActions;
+            rec.registeredActions = CommandRegistry::Count() - before;
             rec.detail = res.detail;
             if (res.status == ModHealthStatus::Active || res.status == ModHealthStatus::Degraded) {
                 ++activeCount;

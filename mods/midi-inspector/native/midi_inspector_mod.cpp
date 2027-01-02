@@ -2825,8 +2825,8 @@ public:
         auto regBoth = [&](const std::string& idMain, const std::string& idMidi,
                            const std::string& desc, std::function<void()> cb,
                            const std::string& label, std::function<int()> toggle = nullptr) {
-            if (CommandRegistry::Register(Domain(), idMain, desc, cb, label, "🎹  钢琴卷帘", 0, toggle) > 0) ++actions;
-            if (CommandRegistry::Register(Domain(), idMidi, desc, cb, "", "", kMidiSectionId, toggle) > 0) ++actions;
+            actions += CommandRegistry::RegisterPair(Domain(), idMain, idMidi, desc,
+                                                     std::move(cb), label, "🎹  钢琴卷帘", toggle);
         };
 
         regBoth("RMF_MIDI_INSPECTOR_TOGGLE", "RMF_MIDI_EDITOR_INSPECTOR_TOGGLE",

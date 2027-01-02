@@ -1410,12 +1410,8 @@ public:
                                 std::function<void()> cb,
                                 const std::string& menuLabel,
                                 std::function<int()> toggle = nullptr) {
-            if (CommandRegistry::Register(ModDomain::Harmony, idMain, desc, cb, menuLabel, "🎹  音阶助理", 0, toggle) > 0) {
-                ++actions;
-            }
-            if (CommandRegistry::Register(ModDomain::Harmony, idMidi, desc, cb, "", "", 32060, toggle) > 0) {
-                ++actions;
-            }
+            actions += CommandRegistry::RegisterPair(ModDomain::Harmony, idMain, idMidi, desc,
+                                                     std::move(cb), menuLabel, "🎹  音阶助理", toggle);
         };
 
         registerBoth(

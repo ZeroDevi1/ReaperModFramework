@@ -1895,12 +1895,8 @@ public:
 
         auto regBoth = [&](const std::string& idMain, const std::string& idMidi,
                            const std::string& desc, std::function<void()> cb, const std::string& menu) {
-            if (CommandRegistry::Register(ModDomain::Harmony, idMain, desc, cb, menu, "🎼  和弦轨道", 0) > 0) {
-                ++actions;
-            }
-            if (CommandRegistry::Register(ModDomain::Harmony, idMidi, desc, cb, "", "", 32060) > 0) {
-                ++actions;
-            }
+            actions += CommandRegistry::RegisterPair(ModDomain::Harmony, idMain, idMidi, desc,
+                                                     std::move(cb), menu, "🎼  和弦轨道");
         };
 
         g_cmdOpenWorkbench = regMain("RMF_CT_OPEN_WORKBENCH", "RMF：打开和弦工作台",

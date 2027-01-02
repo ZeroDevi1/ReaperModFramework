@@ -73,7 +73,8 @@ REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE hI
     rmf::Win32DialogObserver::Start(rmf::ReaperBridge::MainThreadId());
     rmf::ContextServices::Initialize();
 
-    rmf::ReaperBridge::RegisterAction(
+    rmf::CommandRegistry::Register(
+        rmf::ModDomain::NativeUi,
         "RMF_OPEN_SETTINGS",
         "RMF：打开设置",
         []() { rmf::SettingsUi::ShowDialog(); },

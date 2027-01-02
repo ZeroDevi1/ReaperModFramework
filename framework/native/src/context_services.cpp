@@ -2182,14 +2182,10 @@ void MidiEditorContext::RefreshNow() {
 // ============================================================================
 // CommandRegistry
 // ============================================================================
-int CommandRegistry::Register(ModDomain domain,
-                              const std::string& idStr,
-                              const std::string& description,
-                              std::function<void()> callback,
-                              const std::string& menuLabel,
-                              const std::string& menuGroup,
-                              int sectionId,
-                              std::function<int()> toggleState) {
+static int RegisterSectionAction(ModDomain domain, const std::string& idStr,
+                                 const std::string& description, std::function<void()> callback,
+                                 const std::string& menuLabel, const std::string& menuGroup,
+                                 int sectionId, std::function<int()> toggleState) {
     const int cmdId = ReaperBridge::RegisterAction(
         idStr, description, std::move(callback), menuLabel, menuGroup, sectionId, std::move(toggleState));
     if (cmdId > 0) {
@@ -2198,6 +2194,38 @@ int CommandRegistry::Register(ModDomain domain,
         g_cmdById[idStr] = cmdId;
     }
     return cmdId;
+}
+
+int CommandRegistry::Register(ModDomain domain, const std::string& idStr,
+                              const std::string& description, std::function<void()> callback,
+                              const std::string& menuLabel, const std::string& menuGroup,
+                              int sectionId, std::function<int()> toggleState) {
+    if (sectionId != 0 || toggleState)
+        return RegisterSectionAction(domain, idStr, description, std::move(callback),
+                                     menuLabel, menuGroup, sectionId, std::move(toggleState));
+
+    const int main = RegisterSectionAction(domain, idStr, description, callback, menuLabel, menuGroup, 0, {});
+    // MIDI 入口只加入动作列表，不重复挂菜单，也不预设快捷键。
+    if (main > 0)
+        RegisterSectionAction(domain, idStr + "_MIDI", description, std::move(callback), {}, {}, kMidiSectionId, {});
+    return main;
+}
+
+int CommandRegistry::RegisterPair(ModDomain domain, const std::string& mainId, const std::string& midiId,
+                                  const std::string& description, std::function<void()> callback,
+                                  const std::string& menuLabel, const std::string& menuGroup,
+                                  std::function<int()> toggleState, bool midiMenu) {
+    const int main = RegisterSectionAction(domain, mainId, description, callback,
+                                            menuLabel, menuGroup, 0, toggleState);
+    const int midi = RegisterSectionAction(domain, midiId, description, std::move(callback),
+                                            midiMenu ? menuLabel : "", midiMenu ? menuGroup : "",
+                                            kMidiSectionId, std::move(toggleState));
+    return (main > 0) + (midi > 0);
+}
+
+int CommandRegistry::Count() {
+    std::lock_guard<std::mutex> lock(g_cmdMutex);
+    return static_cast<int>(g_commands.size());
 }
 
 int CommandRegistry::LookupCommandId(const std::string& idStr) {

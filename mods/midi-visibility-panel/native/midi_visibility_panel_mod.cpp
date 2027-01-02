@@ -12,7 +12,6 @@
 namespace rmf::mods {
 namespace {
 
-constexpr int kMidiSectionId = 32060;
 constexpr UINT_PTR kEditorSubclassId = 0x524D5650u;
 constexpr int kSplitterHitHalfPx = 5;
 
@@ -394,8 +393,8 @@ public:
         auto regBoth = [&](const std::string& idMain, const std::string& idMidi,
                            const std::string& desc, std::function<void()> cb,
                            const std::string& label, std::function<int()> toggle = nullptr) {
-            if (CommandRegistry::Register(ModDomain::NativeUi, idMain, desc, cb, label, "🎹  钢琴卷帘", 0, toggle) > 0) ++actions;
-            if (CommandRegistry::Register(ModDomain::NativeUi, idMidi, desc, cb, "", "", kMidiSectionId, toggle) > 0) ++actions;
+            actions += CommandRegistry::RegisterPair(ModDomain::NativeUi, idMain, idMidi, desc,
+                                                     std::move(cb), label, "🎹  钢琴卷帘", toggle);
         };
 
         regBoth("RMF_MVP_TOGGLE", "RMF_MVP_MIDI_TOGGLE",

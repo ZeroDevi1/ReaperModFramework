@@ -128,8 +128,6 @@ public:
         const char* name = "RMF：钢琴卷帘按力度着色";
         if (CommandRegistry::Register(Domain(), "RMF_PR_COLOR_VELOCITY", name, velocity,
                                       "按力度着色", "🎹  钢琴卷帘") > 0) ++actions;
-        if (CommandRegistry::Register(Domain(), "RMF_PR_COLOR_VELOCITY_MIDI", name, velocity,
-                                      {}, {}, kMidiSection) > 0) ++actions;
         editorToken_ = EventBus::Subscribe("midi_editor.changed", [this](const EventPayload&) { OnEditor(); });
         layoutToken_ = EventBus::Subscribe("midi_editor.layout_changed", [this](const EventPayload&) { OnEditor(); });
         modeToken_ = EventBus::Subscribe("midi_editor.mode_changed", [this](const EventPayload&) { OnEditor(); });

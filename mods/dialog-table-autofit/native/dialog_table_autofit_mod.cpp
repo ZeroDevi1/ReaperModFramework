@@ -498,7 +498,8 @@ public:
         ModActivationResult res;
         int actions = 0;
 
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                Domain(),
                 "RMF_DTA_AUTOFIT_ACTIVE",
                 "RMF：适配当前窗口列宽",
                 []() {
@@ -513,7 +514,8 @@ public:
             ++actions;
         }
 
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                Domain(),
                 "RMF_DTA_RESET_ACTIVE",
                 "RMF：重置当前窗口列宽",
                 []() { ResetSavedWidthsForActiveDialog(); },
@@ -523,7 +525,8 @@ public:
             ++actions;
         }
 
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                Domain(),
                 "RMF_DTA_TOGGLE",
                 "RMF：自动适配列宽",
                 []() {
@@ -538,7 +541,8 @@ public:
             ++actions;
         }
 
-        if (ReaperBridge::RegisterAction(
+        if (CommandRegistry::Register(
+                Domain(),
                 "RMF_DTA_TOGGLE_WIDEN",
                 "RMF：自动拓宽弹窗",
                 []() {

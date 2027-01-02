@@ -316,6 +316,7 @@ struct RegisteredCommand {
 
 class CommandRegistry {
 public:
+    // 主分区无状态命令自动以 <id>_MIDI 注册到钢琴卷帘，返回值仍是原分区的命令 ID。
     static int Register(ModDomain domain,
                         const std::string& idStr,
                         const std::string& description,
@@ -325,6 +326,13 @@ public:
                         int sectionId = 0,
                         std::function<int()> toggleState = nullptr);
 
+    // 已有独立 MIDI ID、菜单或双分区开关时显式配对，返回成功注册的动作数。
+    static int RegisterPair(ModDomain domain, const std::string& mainId, const std::string& midiId,
+                            const std::string& description, std::function<void()> callback,
+                            const std::string& menuLabel, const std::string& menuGroup,
+                            std::function<int()> toggleState = nullptr, bool midiMenu = false);
+
+    static int Count();
     static int LookupCommandId(const std::string& idStr);
     static std::vector<RegisteredCommand> ListByDomain(ModDomain domain);
     static void Clear();

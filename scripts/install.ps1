@@ -11,8 +11,12 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $dllSrc = Join-Path $repoRoot "dist\reaper_mod_framework.dll"
 
-if (-not (Test-Path $dllSrc)) {
-    throw "未找到构建产物 $dllSrc，请先在仓库根目录运行: python .\build.py"
+# 发布包与 REAPER 资源目录使用相同的 UserPlugins 布局。
+if (-not (Test-Path -LiteralPath $dllSrc -PathType Leaf)) {
+    $dllSrc = Join-Path $repoRoot "UserPlugins\reaper_mod_framework.dll"
+}
+if (-not (Test-Path -LiteralPath $dllSrc -PathType Leaf)) {
+    throw "未找到 reaper_mod_framework.dll，请完整解压发布包或在仓库根目录运行 python .\build.py"
 }
 
 $running = Get-Process -Name "reaper" -ErrorAction SilentlyContinue
@@ -24,7 +28,9 @@ $userPluginsDir = Join-Path $ReaperResourceDir "UserPlugins"
 New-Item -ItemType Directory -Path $userPluginsDir -Force | Out-Null
 
 $dllDst = Join-Path $userPluginsDir "reaper_mod_framework.dll"
-Copy-Item -Path $dllSrc -Destination $dllDst -Force
+if ([System.IO.Path]::GetFullPath($dllSrc) -ne [System.IO.Path]::GetFullPath($dllDst)) {
+    Copy-Item -LiteralPath $dllSrc -Destination $dllDst -Force
+}
 
 $disableLogMarker = Join-Path $userPluginsDir "rmf_disable_log"
 if ($NoLog) {

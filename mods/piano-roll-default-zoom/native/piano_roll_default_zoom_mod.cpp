@@ -762,8 +762,6 @@ public:
         const char* fitName = "RMF：钢琴卷帘聚焦当前乐句";
         if (CommandRegistry::Register(Domain(), "RMF_PR_FOCUS_PHRASE", fitName, fit,
                                       "聚焦当前乐句", "🎹  钢琴卷帘") > 0) ++actions;
-        if (CommandRegistry::Register(Domain(), "RMF_PR_FOCUS_PHRASE_MIDI", fitName, fit,
-                                      {}, {}, 32060) > 0) ++actions;
         if (CommandRegistry::Register(
                 ModDomain::Workflow,
                 "RMF_PR_DEFAULT_ZOOM_TOGGLE",
