@@ -67,11 +67,15 @@ inline int PerceivedLuma(ColorRgb c) noexcept {
     return (static_cast<int>(c.r) * 299 + static_cast<int>(c.g) * 587 + static_cast<int>(c.b) * 114) / 1000;
 }
 
-inline ColorRgb QueryThemeKey(const char* iniKey, ColorRgb fallback) noexcept {
+// Win32 UxTheme 也声明了 GetThemeColor，避免 SDK 同名全局函数指针冲突。
+inline int ReadThemeColor(const char* iniKey) noexcept {
     using ReaperGetThemeColorFn = int (*)(const char*, int);
-    static ReaperGetThemeColorFn fn = reinterpret_cast<ReaperGetThemeColorFn>(ReaperBridge::GetReaperFunc("GetThemeColor"));
-    if (!fn || !iniKey) return fallback;
-    const int c = fn(iniKey, 0);
+    static const auto fn = reinterpret_cast<ReaperGetThemeColorFn>(ReaperBridge::GetReaperFunc("GetThemeColor"));
+    return fn && iniKey ? fn(iniKey, 0) : -1;
+}
+
+inline ColorRgb QueryThemeKey(const char* iniKey, ColorRgb fallback) noexcept {
+    const int c = ReadThemeColor(iniKey);
     if (c == -1) return fallback;
     const COLORREF cr = static_cast<COLORREF>(c & 0x00FFFFFF);
     return {GetRValue(cr), GetGValue(cr), GetBValue(cr)};
@@ -113,19 +117,27 @@ struct NativePalette {
 
     // MIDI 编辑器原生主题色（供演奏法通道 / 左侧检查器 / 标尺统一跟随宿主主题）
     ColorRgb midiBg;
+    ColorRgb midiOuterBg;
+    ColorRgb midiSelection;
+    float midiSelectionAlpha = 0.14f;
     ColorRgb midiHeaderBg;
     ColorRgb midiGridMajor;
     ColorRgb midiGridMinor;
 };
 
+inline ULONGLONG lastPaletteRefresh = 0;
+
+inline void InvalidatePalette() noexcept {
+    lastPaletteRefresh = 0;
+}
+
 inline const NativePalette& CurrentPalette() noexcept {
     static NativePalette cached{};
-    static ULONGLONG lastRefresh = 0;
     const ULONGLONG now = GetTickCount64();
-    if (lastRefresh != 0 && (now - lastRefresh) < 500) {
+    if (lastPaletteRefresh != 0 && (now - lastPaletteRefresh) < 500) {
         return cached;
     }
-    lastRefresh = now;
+    lastPaletteRefresh = now;
 
     // 读取 REAPER 真实主题色（兜底为 Reapertips / Default 7.0 中性暗灰）
     const ColorRgb mainBg2 = QueryThemeKey("col_main_bg2", FromRgb24(0x2B2B2B));
@@ -192,6 +204,11 @@ inline const NativePalette& CurrentPalette() noexcept {
     cached.recRed = FromRgb24(0xAD3030);
 
     cached.midiBg = QueryThemeKey("midi_trackbg1", cached.wellBg);
+    cached.midiOuterBg = QueryThemeKey("midi_trackbg_outer1", cached.midiBg);
+    cached.midiSelection = QueryThemeKey("midi_selbg", cached.accent);
+    const int selectionMode = ReadThemeColor("midi_selbg_drawmode");
+    cached.midiSelectionAlpha = selectionMode >= 0x20000 && selectionMode <= 0x30000
+        ? static_cast<float>((selectionMode - 0x20000) >> 8) / 256.0f : 0.14f;
     cached.midiHeaderBg = QueryThemeKey("midi_rulerbg", cached.toolbarBg);
     cached.midiGridMajor = QueryThemeKey("midi_grid2", cached.border);
     cached.midiGridMinor = QueryThemeKey("midi_grid3", cached.borderSubtle);

@@ -1,6 +1,7 @@
 #include "rmf/mod_api.h"
 #include "rmf/music_theory.h"
 #include "rmf/native_midi_lane_registry.h"
+#include "rmf/native_theme.h"
 
 #include <algorithm>
 #include <array>
@@ -608,8 +609,8 @@ int64_t __fastcall DetourDrawPianoRollNoteRows(
         // Studio One / Cubase 风格纯净浅色卷帘（仅区分调内亮白通道 vs 调外柔和冷灰，绝不给主音画整行蓝条）：
         // - 活动片段内部：所有调内行保持干净纸白（调内黑键适度提亮融入亮通道），调外行温和沉灰
         // - 片段外围：保持平静统一浅灰，仅极微弱区分调外，不打扰主视觉
-        constexpr uint32_t kLightOutColor = LiceRgb(108, 114, 126);
-        constexpr uint32_t kLightInBlackLift = LiceRgb(245, 247, 250);
+        constexpr uint32_t kLightOutColor = LiceRgb(112, 112, 112);
+        constexpr uint32_t kLightInBlackLift = LiceRgb(248, 248, 248);
         constexpr uint32_t kLightChordFill = LiceRgb(28, 182, 134);
 
         for (int curY = y; curY < yEnd; curY += rowH) {
@@ -633,7 +634,8 @@ int64_t __fastcall DetourDrawPianoRollNoteRows(
 
             if (!inScale) {
                 if (st.shadeOut) {
-                    const float a = kIsBlackKeyPc[pc] ? 0.18f : 0.25f;
+                    // 黑键行已有底色层次，避免调外阴影再次大幅压暗。
+                    const float a = kIsBlackKeyPc[pc] ? 0.04f : 0.20f;
                     g_lice.fillRect(liceBmp, x, curY, w, drawH, kLightOutColor, a, 0);
                 }
             } else {
@@ -646,19 +648,17 @@ int64_t __fastcall DetourDrawPianoRollNoteRows(
                 }
             }
         }
-        // 当处于浅色钢琴卷帘模式且下方存在力度/CC 通道时，在 REAPER 绘制 CC 网格线与力度柱之前，
-        // 直接把底部 CC 通道背景同步为与 Cubase 图3 一致的柔和浅灰纸面（不改动暗色顶部标尺与暗色主编曲界面）
+        // 在宿主绘制网格和力度柱前铺底，保持力度区和卷帘自然音行同色。
         if (mode == 0 && g_abi.getVelLaneHeight) {
             const int velH = g_abi.getVelLaneHeight(editor, 0);
             if (velH > 2) {
                 const int dpi256 = *reinterpret_cast<const int*>(
                     reinterpret_cast<const uint8_t*>(editor) + g_abi.dpiScaleOff);
                 const int pad = (dpi256 > 0) ? ((12 * dpi256) / 256) : 12;
-                const bool inSel = (isTimeSel != 0);
-                uint32_t ccBg = outer
-                                    ? (inSel ? LiceRgb(186, 202, 222) : LiceRgb(198, 198, 198))
-                                    : (inSel ? LiceRgb(210, 226, 244) : LiceRgb(228, 228, 228));
-                g_lice.fillRect(liceBmp, x, yEnd, w, velH + pad, ccBg, 1.0f, 0);
+                const auto& pal = theme::CurrentPalette();
+                const auto bg = outer ? pal.midiOuterBg : pal.midiBg;
+                const auto ccBg = isTimeSel ? theme::MixRgb(bg, pal.midiSelection, pal.midiSelectionAlpha) : bg;
+                g_lice.fillRect(liceBmp, x, yEnd, w, velH + pad, ccBg.PackBgra(), 1.0f, 0);
             }
         }
         return ret;

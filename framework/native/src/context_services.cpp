@@ -87,6 +87,8 @@ std::atomic<bool> g_servicesActive{false};
 ULONGLONG g_lastTakePollMs = 0;
 ULONGLONG g_lastLayoutCheckMs = 0;
 ULONGLONG g_lastControllerPruneMs = 0;
+ULONGLONG g_lastThemeCheckMs = 0;
+std::string g_themeFile;
 Win32DialogObserver::Token g_windowToken = 0;
 bool g_midiLayoutDirty = false;
 bool g_midiChildrenDirty = false;
@@ -309,7 +311,7 @@ void SyncMultiTrackVisualClarity(HWND ed, bool multi) {
     }
 
     if (!g_userPinnedColorMode.load(std::memory_order_acquire) &&
-        StateStore::GetBool("midi_auto_color_by_track_multitrack", true)) {
+        StateStore::GetBool("midi_auto_color_by_track_multitrack", false)) {
         const bool isTrackColor = (GetToggleCommandStateEx(kMidiSectionId, kMidiCmdColorByTrack) == 1);
         if (multi && !isTrackColor) {
             if (MIDIEditor_OnCommand(ed, kMidiCmdColorByTrack)) {
@@ -902,6 +904,15 @@ void OnContextTick() {
     if (changes & Reset) g_midiChildrenDirty = g_arrangeDirty = true;
     RefreshProjectSnapshot(false, changes);
     RefreshMidiEditorSnapshot(false, (changes & MidiAction) != 0);
+    // 主题切换没有专用的控制面通知，统一在主线程低频核对宿主当前路径。
+    if (now - g_lastThemeCheckMs >= 500) {
+        g_lastThemeCheckMs = now;
+        if (const char* path = GetLastColorThemeFile(); path && g_themeFile != path) {
+            g_themeFile = path;
+            theme::InvalidatePalette();
+            EventBus::Publish("native_ui.theme_changed");
+        }
+    }
     if ((changes & (Tracks | Titles | Reset)) && g_selectionEditor) g_selectionPending = true;
     if (changes & (MidiAction | Reset)) EventBus::Publish("midi_editor.action_completed");
     if (changes & (MixerScroll | Reset)) EventBus::Publish("project.mixer_scroll_changed");
@@ -2442,6 +2453,7 @@ void ContextServices::Initialize() {
     RefreshProjectSnapshot();
     RefreshMidiEditorSnapshot(true);
     g_lastArrangeView = ProjectContext::ArrangeTrackViewHwnd();
+    if (const char* path = GetLastColorThemeFile()) g_themeFile = path;
     g_windowToken = Win32DialogObserver::SubscribeVisibility([](HWND hwnd, const wchar_t* cls, WindowEventKind kind) {
         if (kind != WindowEventKind::Hidden && GetParent(hwnd) == ReaperBridge::MainHwnd() &&
             (GetDlgCtrlID(hwnd) == 1000 || _wcsicmp(cls, L"REAPERTrackListWindow") == 0)) {
@@ -2471,6 +2483,8 @@ void ContextServices::Shutdown() {
     g_windowToken = 0;
     g_midiChildrenDirty = g_midiLayoutDirty = g_arrangeDirty = false;
     g_lastTakePollMs = g_lastLayoutCheckMs = g_lastControllerPruneMs = 0;
+    g_lastThemeCheckMs = 0;
+    g_themeFile.clear();
     g_lastProjectDetailsMs = 0;
     WatchSelectionInput(g_selectionEditor, nullptr);
     WatchSelectionInput(g_selectionView, nullptr);

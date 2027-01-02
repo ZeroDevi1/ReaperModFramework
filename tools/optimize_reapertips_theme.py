@@ -1,14 +1,6 @@
-"""基于用户现有的 Reapertips Theme.ReaperThemeZip 生成 Cubase / Studio One 风格浅色柔和钢琴卷帘变体。
+"""从 Reapertips 生成 RMF Clarity 主题副本，保留原主题和 WALTER 布局。
 
-特性：
-1. 不覆盖原始 Reapertips Theme.ReaperThemeZip。
-2. 100% 保留原版 Reapertips 的 TCP/MCP/图标/WALTER 布局与暗色工具栏/标尺外框。
-3. 对齐 Cubase / Studio One 浅色钢琴卷帘视觉规范：
-   - 整张卷帘统一柔和浅灰纸面（消除刺眼黑白断层与大黑力度栏）：
-     * 活动 MIDI 片段内：柔和纸白 (#E6E6E6) / 浅银灰 (#D0D0D0)
-     * 活动片段外围与底部力度栏：统一平静中浅灰 (#C4C4C4 / #BEBEBE)
-   - 使用 REAPER 正确的网格键位（midi_grid2=小节线、midi_grid3=拍线、midi_grid1=细分线，196608=100%不透明）
-   - 深炭黑编辑/播放指针 (#14181E) + 亮白/深黑琴键 + 清晰 C 八度分隔线
+钢琴卷帘使用浅灰音高行、灰黑琴键、紫色标尺和黑边平涂力度色。
 """
 
 from __future__ import annotations
@@ -32,55 +24,57 @@ def rgb_to_colorref(hex_rgb: str) -> int:
 
 
 def drawmode_normal(alpha_0_to_1: float) -> int:
-    # REAPER 混合模式编码：0x20000 | (alpha_0_to_256 << 8) | 0，其中 1.0 -> 256 -> 0x30000 (196608)
+    # 普通混合以 256 为单位，完全不透明为 0x30000。
     a = max(0, min(256, int(round(alpha_0_to_1 * 256.0))))
     return 0x20000 + (a << 8)
 
 
-# 对齐 Cubase 图3 & Studio One 浅色卷帘的整张柔和浅灰纸面配色
+# 与 piano-roll-colors 的运行时配色一致。
 MIDI_OVERRIDES: dict[str, int] = {
-    # 活动 MIDI 片段内部：不刺眼的柔和浅纸白 (#E6E6E6) vs 浅灰黑键行 (#D0D0D0)
     "midi_trackbg1": rgb_to_colorref("#E6E6E6"),
-    "midi_trackbg2": rgb_to_colorref("#D0D0D0"),
-    # 活动片段外围（同时覆盖底部力度/CC 栏底色）：与 Cubase 一致的平静中浅灰，消除黑白割裂感
-    "midi_trackbg_outer1": rgb_to_colorref("#C4C4C4"),
-    "midi_trackbg_outer2": rgb_to_colorref("#BEBEBE"),
-    # 内联 MIDI 编辑器背景
+    "midi_trackbg2": rgb_to_colorref("#CECECE"),
+    "midi_trackbg_outer1": rgb_to_colorref("#D4D4D4"),
+    "midi_trackbg_outer2": rgb_to_colorref("#BFBFBF"),
+    "midi_selpitch1": rgb_to_colorref("#D8D8D8"),
+    "midi_selpitch2": rgb_to_colorref("#C0C0C0"),
+    "midi_selbg": rgb_to_colorref("#989898"),
+    "midi_selbg_drawmode": drawmode_normal(0.08),
+    # 小节、拍、细分线使用三个不透明灰阶，深浅音高行共用。
+    "midi_grid2": rgb_to_colorref("#7D7D7D"),
+    "midi_griddm2": drawmode_normal(1.0),
+    "midi_grid3": rgb_to_colorref("#A3A3A3"),
+    "midi_griddm3": drawmode_normal(1.0),
+    "midi_grid1": rgb_to_colorref("#D0D0D0"),
+    "midi_griddm1": drawmode_normal(1.0),
+    "midioct": rgb_to_colorref("#AEAEAE"),
+    "midi_gridh": rgb_to_colorref("#D0D0D0"),
+    "midi_gridhdm": drawmode_normal(1.0),
+    "midi_gridhc": rgb_to_colorref("#A3A3A3"),
+    "midi_gridhcdm": drawmode_normal(1.0),
+    "midi_pkey1": rgb_to_colorref("#A7A8A9"),
+    "midi_pkey2": rgb_to_colorref("#121314"),
+    "midi_pkey3": rgb_to_colorref("#FFFFFF"),
+    "midi_noteon_flash": rgb_to_colorref("#E6E6E6"),
+    "midi_rulerbg": rgb_to_colorref("#725BE5"),
+    "midi_rulerfg": rgb_to_colorref("#F0EEFC"),
+    "midi_leftbg": rgb_to_colorref("#242627"),
+    "midi_ccbut": rgb_to_colorref("#D4D4D4"),
+    "midi_ccbut_text": rgb_to_colorref("#BDBDBD"),
+    "midi_ccbut_arrow": rgb_to_colorref("#D4D4D4"),
+    "midi_editcurs": rgb_to_colorref("#14181E"),
+    "midi_endpt": rgb_to_colorref("#58595A"),
+    "midi_ofsn": rgb_to_colorref("#AB3E5B"),
+    "midi_ofsnsel": rgb_to_colorref("#5138C1"),
+    # 音符色图优先于后备色，文字由宿主按底色明暗选择。
+    "midi_notebg": rgb_to_colorref("#AB3E5B"),
+    "midi_notefg": rgb_to_colorref("#F3A9BB"),
+    "midifont_col_light_unsel": rgb_to_colorref("#FFFFFF"),
+    "midifont_col_dark_unsel": rgb_to_colorref("#303234"),
+    "midifont_col_light": rgb_to_colorref("#FFFFFF"),
+    "midifont_col_dark": rgb_to_colorref("#121314"),
     "midi_inline_trackbg1": rgb_to_colorref("#E4E4E4"),
     "midi_inline_trackbg2": rgb_to_colorref("#D0D0D0"),
-    # REAPER 竖向网格线（注意：grid2=小节线，grid3=拍线，grid1=细分线！）
-    "midi_grid2": rgb_to_colorref("#7A7E86"),
-    "midi_griddm2": drawmode_normal(1.0),    # 196608: 小节线 100% 清晰实线
-    "midi_grid3": rgb_to_colorref("#9FA3AB"),
-    "midi_griddm3": drawmode_normal(0.80),   # 拍线清晰可见
-    "midi_grid1": rgb_to_colorref("#B4B8C0"),
-    "midi_griddm1": drawmode_normal(0.55),   # 细分网格线轻盈柔和
-    # 横向音高行分隔线与 C 八度分隔线
-    "midi_gridh": rgb_to_colorref("#B8BCC4"),
-    "midi_gridhdm": drawmode_normal(0.68),
-    "midi_gridhc": rgb_to_colorref("#868A92"),
-    "midi_gridhcdm": drawmode_normal(1.0),   # C 八度横线清晰稳定
-    # 左侧钢琴键与八度文字（暗色边框内的亮白/纯黑琴键，高对比度）
-    "midi_pkey1": rgb_to_colorref("#ECEEEF"),
-    "midi_pkey2": rgb_to_colorref("#1D2026"),
-    "midi_pkey3": rgb_to_colorref("#8F95A0"),
-    "midioct": rgb_to_colorref("#2E3440"),
     "midioct_inline": rgb_to_colorref("#3B4252"),
-    # 选中音高行：柔和淡钢蓝
-    "midi_selpitch1": rgb_to_colorref("#D4E3F4"),
-    "midi_selpitch2": rgb_to_colorref("#C2D5EB"),
-    # 顶部标尺与左下角 CC 按钮边栏保持 Reapertips 暗色框体（右侧 CC 网格底色由 RMF 原生 LICE 渲染同步为浅纸灰，对齐 Cubase 图3）
-    "midi_rulerbg": rgb_to_colorref("#2B2E34"),
-    "midi_rulerfg": rgb_to_colorref("#D8DEE8"),
-    "midi_leftbg": rgb_to_colorref("#2B2E34"),
-    "midi_ccbut": rgb_to_colorref("#D0D6E0"),
-    "midi_ccbut_text": rgb_to_colorref("#D8DEE8"),
-    "midi_ccbut_arrow": rgb_to_colorref("#D8DEE8"),
-    # 时间选区与高可见度编辑/播放指针（100% 实色不透明，消除原版 50% 半透明发虚问题）
-    "midi_selbg": rgb_to_colorref("#3B82F6"),
-    "midi_selbg_drawmode": drawmode_normal(0.14),
-    "midi_editcurs": rgb_to_colorref("#14181E"),
-    "midi_endpt": rgb_to_colorref("#6B7280"),
     "col_cursor": rgb_to_colorref("#42A8FF"),
     "col_cursor2": rgb_to_colorref("#42A8FF"),
     "playcursor_color": rgb_to_colorref("#FFA51F"),
@@ -90,27 +84,21 @@ MIDI_OVERRIDES: dict[str, int] = {
 
 def patch_reaper_theme_text(text: str) -> tuple[str, int]:
     lines = text.splitlines()
-    seen: set[str] = set()
-    patched = 0
-    out_lines: list[str] = []
-
-    for line in lines:
-        if "=" in line and not line.lstrip().startswith(";"):
-            key = line.split("=", 1)[0].strip()
-            if key in MIDI_OVERRIDES:
-                out_lines.append(f"{key}={MIDI_OVERRIDES[key]}")
-                seen.add(key)
-                patched += 1
-                continue
-        out_lines.append(line)
-
-    missing = [k for k in MIDI_OVERRIDES if k not in seen]
-    if missing:
-        for k in missing:
-            out_lines.append(f"{k}={MIDI_OVERRIDES[k]}")
-            patched += 1
-
-    return "\r\n".join(out_lines) + "\r\n", patched
+    # 颜色键必须写在 [color theme] 内，文件末尾通常已经是 [REAPER]。
+    header = next((i for i, line in enumerate(lines)
+                   if line.lstrip("\ufeff").strip().lower() == "[color theme]"), None)
+    if header is None:
+        raise ValueError("主题缺少 [color theme] 段")
+    missing = MIDI_OVERRIDES.copy()
+    end = header + 1
+    while end < len(lines) and not lines[end].lstrip().startswith("["):
+        key = lines[end].partition("=")[0].strip()
+        if key in MIDI_OVERRIDES:
+            lines[end] = f"{key}={MIDI_OVERRIDES[key]}"
+            missing.pop(key, None)
+        end += 1
+    lines[end:end] = [f"{key}={value}" for key, value in missing.items()]
+    return "\r\n".join(lines) + "\r\n", len(MIDI_OVERRIDES)
 
 
 def _paeth(a: int, b: int, c: int) -> int:
@@ -198,64 +186,36 @@ def _lerp_rgb(c0: tuple[int, int, int], c1: tuple[int, int, int], t: float) -> t
 
 
 def _cubase_velocity_rgb(vel: int) -> tuple[int, int, int]:
-    # Cubase 风格自然平滑力度梯度：弱音清透钢蓝 -> 中弱青绿 -> 中强琥珀金 -> 强音暖橙 -> 极强亮红
+    # 依据力度柱高度与填色取样，弱音延伸到蓝紫色。
     stops = [
-        (0.00, (72, 130, 206)),   # 弱音：柔和钢蓝
-        (0.28, (64, 162, 178)),   # 中弱：清爽青蓝
-        (0.52, (98, 178, 128)),   # 中等：自然柔绿
-        (0.74, (226, 158, 58)),   # 中强：暖琥珀橙
-        (0.90, (228, 96, 54)),    # 强音：珊瑚橘红
-        (1.00, (214, 54, 62)),    # 极强：饱和深红
+        (0, (55, 119, 207)),
+        (49, (108, 93, 154)),
+        (89, (171, 62, 91)),
+        (103, (194, 51, 68)),
+        (124, (228, 34, 34)),
+        (127, (233, 31, 29)),
     ]
-    u = max(0.0, min(1.0, vel / 127.0))
-    for i in range(len(stops) - 1):
-        u0, c0 = stops[i]
-        u1, c1 = stops[i + 1]
-        if u <= u1:
-            return _lerp_rgb(c0, c1, (u - u0) / max(1e-6, u1 - u0))
+    for (v0, c0), (v1, c1) in zip(stops, stops[1:]):
+        if vel <= v1:
+            return _lerp_rgb(c0, c1, (vel - v0) / (v1 - v0))
     return stops[-1][1]
 
 
 def patch_velocity_colormap_png(data: bytes) -> bytes:
     w, h, rows = _decode_rgb_png(data)
-    if w < 128 or h < 130:
+    if (w, h) != (157, 130):
         return data
 
-    # 仅重写 x=0..127（力度映射列），完整保留 x=128..156 的通道/音高配色列
-    half = h // 2  # 65px 未选中 + 65px 选中
-    for x in range(128):
-        base = _cubase_velocity_rgb(x)
-        # 未选中（y = 0 .. half-1）：柔和立体渐变 + 清晰深色细边框（增强活动轨与只读淡化轨边界反差）
-        border_un = tuple(max(0, int(c * 0.36)) for c in base)
-        top_un = tuple(min(255, int(c * 1.12 + 8)) for c in base)
-        bot_un = tuple(max(0, int(c * 0.84)) for c in base)
-        for y in range(half):
-            if y == 0 or y == half - 1:
-                rgb = border_un
-            else:
-                t = (y - 1) / max(1, half - 3)
-                rgb = _lerp_rgb(top_un, bot_un, t)
-            off = x * 3
-            rows[y][off] = rgb[0]
-            rows[y][off + 1] = rgb[1]
-            rows[y][off + 2] = rgb[2]
-
-        # 选中（y = half .. h-1）：更亮饱和提亮 + 清晰深黑外框，一眼区分选中状态
-        sel_base = tuple(min(255, int(c * 1.15 + 34)) for c in base)
-        border_sel = (28, 34, 46)
-        top_sel = tuple(min(255, int(c * 1.06 + 14)) for c in sel_base)
-        bot_sel = tuple(max(0, int(c * 0.92)) for c in sel_base)
-        for y in range(half, h):
-            ly = y - half
-            if ly == 0 or ly == (h - half - 1):
-                rgb = border_sel
-            else:
-                t = (ly - 1) / max(1, (h - half) - 3)
-                rgb = _lerp_rgb(top_sel, bot_sel, t)
-            off = x * 3
-            rows[y][off] = rgb[0]
-            rows[y][off + 1] = rgb[1]
-            rows[y][off + 2] = rgb[2]
+    # 前 12 列是音高，后 17 列是静音及通道。每个状态有 64 行填色和 1 行边框。
+    for velocity in range(128):
+        off = (12 + velocity) * 3
+        base = _cubase_velocity_rgb(velocity)
+        selected = _lerp_rgb(base, (255, 255, 255), 0.50)
+        for start, color in ((0, base), (65, selected)):
+            fill = bytes(color)
+            for y in range(start, start + 64):
+                rows[y][off:off + 3] = fill
+            rows[start + 64][off:off + 3] = b"\x00\x00\x00"
 
     return _encode_rgb_png(w, h, rows)
 
@@ -274,6 +234,12 @@ def build_optimized_theme(src_zip: Path, dst_zip: Path) -> int:
         for info in zin.infolist():
             data = zin.read(info.filename)
             lower = info.filename.lower()
+            # 仅让主题副本回退到原生琴键绘制，避免贴图盖住 midi_pkey 配色。
+            if Path(lower).name in {
+                "piano_white_key.png", "piano_black_key.png",
+                "piano_white_key_sel.png", "piano_black_key_sel.png",
+            }:
+                continue
             if lower.endswith(".reapertheme"):
                 text = data.decode("utf-8", errors="replace")
                 new_text, patched_keys = patch_reaper_theme_text(text)

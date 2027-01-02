@@ -1,0 +1,13 @@
+{
+  "id": "piano-roll-colors",
+  "displayName": "钢琴卷帘配色 · CubaseLike",
+  "version": "1.0.0",
+  "priority": 38,
+  "enabled": true,
+  "description": "打开钢琴卷帘默认按力度着色，使用浅灰选区、分级网格、紫色标尺与深边力度柱。共编切轨保留手动选择。",
+  "native": {
+    "sources": [
+      "native/piano_roll_colors_mod.cpp"
+    ]
+  }
+}

@@ -4,6 +4,7 @@
 
 namespace rmf::NativeMidiLaneRegistry {
 using LiceFillRectFn = void (*)(void* dest, int x, int y, int w, int h, uint32_t color, float alpha, int mode);
+using LiceGetPixelFn = uint32_t (*)(void* bm, int x, int y);
 using LiceLineIntFn = void (*)(void* dest, int x1, int y1, int x2, int y2, uint32_t color, float alpha, int mode, bool aa);
 using LiceCreateFontFn = void* (*)();
 using LiceDestroyFontFn = void (*)(void* font);
@@ -30,6 +31,7 @@ using PpqToProjTimeFn = double(__fastcall*)(void* editor, double ppq);
 
 struct LiceApi {
     LiceFillRectFn fillRect = nullptr;
+    LiceGetPixelFn getPixel = nullptr;
     LiceLineIntFn lineInt = nullptr;
     LiceCreateFontFn createFont = nullptr;
     LiceDestroyFontFn destroyFont = nullptr;

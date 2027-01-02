@@ -66,6 +66,7 @@
 #define REAPERAPI_WANT_GetHZoomLevel
 #define REAPERAPI_WANT_GetItemFromPoint
 #define REAPERAPI_WANT_GetItemStateChunk
+#define REAPERAPI_WANT_GetLastColorThemeFile
 #define REAPERAPI_WANT_GetLastTouchedFX
 #define REAPERAPI_WANT_GetLastTouchedTrack
 #define REAPERAPI_WANT_GetMainHwnd
@@ -175,6 +176,7 @@
 #define REAPERAPI_WANT_SetOnlyTrackSelected
 #define REAPERAPI_WANT_SetProjExtState
 #define REAPERAPI_WANT_SetTempoTimeSigMarker
+#define REAPERAPI_WANT_SetThemeColor
 #define REAPERAPI_WANT_SetTrackSelected
 #define REAPERAPI_WANT_SetTrackSendInfo_Value
 #define REAPERAPI_WANT_SetTrackUIVolume

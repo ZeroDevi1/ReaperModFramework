@@ -312,6 +312,7 @@ int64_t __fastcall Hook_ShowCCLaneMenu(
 
 void LoadLiceApi() noexcept {
     lice.fillRect = reinterpret_cast<LiceFillRectFn>(ReaperBridge::GetReaperFunc("LICE_FillRect"));
+    lice.getPixel = reinterpret_cast<LiceGetPixelFn>(ReaperBridge::GetReaperFunc("LICE_GetPixel"));
     lice.lineInt = reinterpret_cast<LiceLineIntFn>(ReaperBridge::GetReaperFunc("LICE_LineInt"));
     lice.createFont = reinterpret_cast<LiceCreateFontFn>(ReaperBridge::GetReaperFunc("LICE_CreateFont"));
     lice.destroyFont = reinterpret_cast<LiceDestroyFontFn>(ReaperBridge::GetReaperFunc("LICE__DestroyFont"));

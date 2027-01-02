@@ -23,6 +23,7 @@ constexpr int kZoomInVert = 40111;
 constexpr int kZoomOutVert = 40112;
 constexpr int kZoomToLoop = 40726;
 constexpr int kZoomToContent = 40466;
+constexpr int kShowNoteNames = 40045;
 constexpr int kOpenMidiEditor = 40153;
 std::atomic<bool> g_enabled{true};
 
@@ -54,6 +55,8 @@ struct Bounds {
     int low = 128;
     int high = -1;
     std::array<int, 128> pitches{};
+    double shortQn = 0;
+    double shortSeconds = 0;
 };
 
 double LoopLengthPpq(MediaItem_Take* take, MediaItem* item) {
@@ -264,19 +267,21 @@ Bounds EditingWindow(const LayoutKey& key) {
         });
     }
 
-    // 取附近常见时值，忽略少数装饰音、延长音的影响。以四分音符为单位，变速时保持节拍比例。
+    // 下四分位兼顾密集短音和延音，避免单个装饰音把整句放得过大。
     auto& values = local.size() >= 4 ? local : durations;
-    double typical = 1;
+    double pxPerQn = 48;
     if (!values.empty()) {
-        const auto mid = values.begin() + values.size() / 2;
-        std::nth_element(values.begin(), mid, values.end());
-        typical = *mid;
+        const auto shortNote = values.begin() + values.size() / 4;
+        std::nth_element(values.begin(), shortNote, values.end());
+        bounds.shortQn = *shortNote;
+        bounds.shortSeconds = time(anchor + *shortNote) - time(anchor);
+        pxPerQn = std::clamp(24.0 / *shortNote, 48.0, 192.0);
     }
-    const double pxPerQn = std::clamp(2.5 * kRowDip / typical, 37.5, 172.0) * key.dpi / 96.0;
-    double width = key.width / pxPerQn;
+    // 为 40726 的左右留白预留空间，超宽屏也只打开约 12 个 4/4 小节。
+    double width = std::min(44.0, key.width * 96.0 / (pxPerQn * key.dpi));
     const double length = last - first;
     // 接近一屏的短句允许少量调整，超短片段也不会被放大成巨型音符。
-    if (length >= 0.80 * width && length <= 1.12 * width) width = length;
+    if (length >= 0.80 * width && length <= 1.08 * width) width = length;
     if (nearest <= width * 0.12) anchor = focusQn;
     const double left = std::clamp(anchor - width * 0.18, first, std::max(first, last - width));
     bounds.start = time(left);
@@ -326,11 +331,89 @@ struct Opening {
     LayoutKey key;
     std::string chunkBuffer;
     Bounds bounds;
-    int passes = 0, fittedRow = 0;
-    bool cancelled = false, preparing = false, paintDeferred = false;
+    int passes = 0, fittedRow = 0, attempts = 0;
+    bool cancelled = false, preparing = false, paintDeferred = false, manual = false;
 };
 Opening g_open;
 bool g_applying = false;
+
+// 原生 40045 以整个编辑器为单位。只有原本显示音名的视图才需要临时收起。
+struct LabelDensity {
+    HWND editor = nullptr, view = nullptr;
+    double qn = 0, seconds = 0;
+    bool hidden = false, manual = false;
+    uint64_t pending = 0;
+};
+LabelDensity g_labels;
+bool g_settingLabels = false;
+constexpr UINT_PTR kLabelSubclass = 0x524D464C;
+
+void UpdateLabels(bool restore = false) {
+    auto& s = g_labels;
+    if (s.manual || !s.editor || !IsWindow(s.editor) || !GetToggleCommandStateEx ||
+        !MIDIEditor_GetActive || MIDIEditor_GetActive() != s.editor || !MIDIEditor_OnCommand ||
+        !MIDIEditor_GetSetting_int || g_settingLabels) return;
+    const int shown = GetToggleCommandStateEx(32060, kShowNoteNames);
+    if (shown < 0 || (!s.hidden && !shown)) return;
+    if (s.hidden && shown) {
+        s.hidden = false;
+        s.manual = true;
+        return;
+    }
+    if (!restore) {
+        const int scale = MIDIEditor_GetSetting_int(s.editor, "pixels_per_timebase_unit");
+        const int unit = MIDIEditor_GetSetting_int(s.editor, "timebase_unit");
+        if (scale <= 0 || unit < 0) return;
+        const double dip = (unit == 1 ? s.qn : s.seconds) * scale / 1024.0 * 96 / QueryWindowDpi(s.editor);
+        // 回差避免在两个相邻缩放档位之间反复开关。
+        if (s.hidden ? dip < 20 : dip >= 15) return;
+    } else if (!s.hidden) return;
+    g_settingLabels = true;
+    if (MIDIEditor_OnCommand(s.editor, kShowNoteNames)) s.hidden = !s.hidden;
+    g_settingLabels = false;
+}
+
+void QueueLabels() {
+    if (!g_labels.editor || g_labels.manual || g_labels.pending) return;
+    g_labels.pending = ReaperBridge::ScheduleUiTask(35, [] {
+        g_labels.pending = 0;
+        UpdateLabels();
+    });
+}
+
+void ReleaseLabels();
+LRESULT CALLBACK WatchLabels(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_CLOSE || msg == WM_DESTROY) ReleaseLabels();
+    else if (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) UpdateLabels(true);
+    else if (msg == WM_ACTIVATE || msg == WM_MOUSEWHEEL || msg == WM_GESTURE || msg == WM_SIZE) QueueLabels();
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+void ReleaseLabels() {
+    if (!g_labels.editor) return;
+    if (g_labels.pending) ReaperBridge::RemoveTimerCallback(g_labels.pending);
+    for (HWND hwnd : {g_labels.editor, g_labels.view})
+        if (IsWindow(hwnd)) RemoveWindowSubclass(hwnd, WatchLabels, kLabelSubclass);
+    UpdateLabels(true);
+    g_labels = {};
+}
+
+void TrackLabels(const Opening& request) {
+    if (!g_enabled.load() || request.bounds.shortQn <= 0 || request.bounds.shortSeconds <= 0) {
+        ReleaseLabels();
+        return;
+    }
+    if (g_labels.editor != request.editor || g_labels.view != request.view) {
+        ReleaseLabels();
+        if (!SetWindowSubclass(request.editor, WatchLabels, kLabelSubclass, 0)) return;
+        SetWindowSubclass(request.view, WatchLabels, kLabelSubclass, 0);
+        g_labels.editor = request.editor;
+        g_labels.view = request.view;
+    }
+    g_labels.qn = request.bounds.shortQn;
+    g_labels.seconds = request.bounds.shortSeconds;
+    QueueLabels();
+}
 
 // 支持按秒和按四分音符的时间基准。优先使用原生绘制坐标，独立构建时从 SDK 与视图参数还原。
 bool FitTime(HWND editor, MediaItem_Take* take, const Opening& request,
@@ -357,18 +440,16 @@ bool FitTime(HWND editor, MediaItem_Take* take, const Opening& request,
     if (contained && coverage >= 0.86 && coverage <= 0.97)
         return false;
 
-    // 40726 有时只完成定位。回读后按实测占宽比修正比例，下一帧检查缩放中心有无漂移。
-    if (request.passes == 1 && measured && scale > 0 && (coverage < 0.86 || coverage > 0.97) &&
-        (contained || coverage > 0.97)) {
-        const double adjusted = std::clamp(scale * 0.90 / coverage, 1.0, 2147483647.0);
+    // 首次用循环区定位。若宿主恢复了全曲比例，即便目标在屏外或尚无绘制样本也校正缩放。
+    if (request.passes == 1 && scale > 0 && (!measured || coverage < 0.86 || coverage > 0.97)) {
+        const double adjusted = std::clamp(1024.0 * width * 0.92 / span, 1.0, 2147483647.0);
         if (MIDIEditor_SetSetting_int(editor, "pixels_per_timebase_unit",
                                       static_cast<int>(std::round(adjusted)))) return true;
     }
-    if (request.passes && !measured) return false;
+    if (request.passes >= 2 && !measured) return false;
     const double center = start + span / 2;
     double half = span * 0.525;
     // 校正的是编辑窗口，长片段的其余部分保留在屏外。
-    if (request.passes >= 2 && contained && coverage < 0.86) return false;
     if (request.passes && measured && coverage > 0.97)
         half *= std::clamp(coverage / 0.90, 1.0, 2.0);
     const double left = time(center - half);
@@ -523,7 +604,7 @@ void FitOnOpen() {
     ReleaseFirstPaint();
     const ULONGLONG now = GetTickCount64();
     const HWND editor = g_open.editor;
-    if (!g_enabled.load() || g_open.cancelled || !IsWindow(editor) || now - g_open.started > 1200 ||
+    if ((!g_enabled.load() && !g_open.manual) || g_open.cancelled || !IsWindow(editor) || now - g_open.started > 1200 ||
         !MIDIEditor_GetActive || MIDIEditor_GetActive() != editor || !MIDIEditor_GetTake ||
         !MIDIEditor_OnCommand || !MIDIEditor_GetSetting_int || !MIDIEditor_SetSetting_int ||
         !GetItemStateChunk || !CountTakes || !GetMediaItemTakeInfo_Value ||
@@ -548,7 +629,8 @@ void FitOnOpen() {
 
     auto key = CurrentLayout(ms, rect);
     if (key != g_open.key) {
-        if (g_open.passes && key.active != g_open.key.active) return StopFit();
+        // 多轨打开时，宿主可能先交付临时 Take 和停靠前尺寸。用户输入已由 WatchInput 取消。
+        g_open.passes = 0;
         g_open.key = std::move(key);
         g_open.stableSince = now;
         NativeMidiLaneRegistry::EndViewportMeasurement(editor);
@@ -583,20 +665,23 @@ void FitOnOpen() {
         changed = FitPitch(ms, g_open, live, layout, index, buffer);
         changed |= FitTime(editor, ms.activeTake, g_open, live, layout);
     }
+    TrackLabels(g_open);
     if (!changed && g_open.passes) return StopFit();
+    ++g_open.attempts;
     ++g_open.passes;
     if (g_open.passes < 3)
         NativeMidiLaneRegistry::BeginViewportMeasurement(editor, bounds.start, bounds.end);
     if (g_open.view) InvalidateRect(g_open.view, nullptr, FALSE);
     if (g_open.piano) InvalidateRect(g_open.piano, nullptr, FALSE);
-    if (g_open.passes >= 3) return StopFit();
-    g_open.nextCheck = GetTickCount64() + (g_open.passes == 1 ? 65 : 35);
+    if (g_open.passes >= 3 || g_open.attempts >= 5) return StopFit();
+    g_open.nextCheck = GetTickCount64() + (g_open.passes == 1 ? 160 : 65);
 }
 
-void QueueFit(HWND editor) {
-    if (!editor || !g_enabled.load() || g_applying) return;
-    if (g_fitTimer && g_open.editor == editor && !g_open.cancelled) return;
+void QueueFit(HWND editor, bool manual = false) {
+    if (!editor || (!manual && !g_enabled.load()) || g_applying) return;
+    if (!manual && g_fitTimer && g_open.editor == editor && !g_open.cancelled) return;
     StopFit();
+    g_open.manual = manual;
     WatchWindow(g_open.editor, editor);
     const auto ms = MidiEditorContext::Snapshot();
     if (ms.editorHwnd == editor) {
@@ -629,6 +714,7 @@ void ObserveWindow(const WindowEvent& event) {
 
 void ObserveEditor(const EventPayload&) {
     const auto ms = MidiEditorContext::Snapshot();
+    if (g_labels.editor != ms.editorHwnd || ms.mode != MidiViewMode::PianoRoll) ReleaseLabels();
     std::erase_if(g_sessions, [&](const auto& entry) {
         return entry.first != ms.editorHwnd && !IsWindowVisible(entry.first);
     });
@@ -648,6 +734,10 @@ void ObserveEditor(const EventPayload&) {
 
 void OnPostCommand(KbdSectionInfo* section, int command, int, int, int, HWND, ReaProject*) {
     if (g_applying || MidiEditorContext::IsInInternalSync()) return;
+    if (section && section->uniqueID == 32060 && !g_settingLabels && g_labels.editor) {
+        if (command == kShowNoteNames) g_labels.manual = true;
+        else QueueLabels();
+    }
     if (g_fitTimer && section && section->uniqueID == 32060 &&
         (command == kZoomInVert || command == kZoomOutVert || command == kZoomToContent ||
          command == kZoomToLoop || command == 1011 || command == 1012)) g_open.cancelled = true;
@@ -668,6 +758,12 @@ public:
         g_enabled.store(StateStore::GetBool("mod_piano_roll_default_zoom_enabled", true), std::memory_order_release);
 
         int actions = 0;
+        auto fit = [] { QueueFit(MidiEditorContext::ActiveEditorHwnd(), true); };
+        const char* fitName = "RMF：钢琴卷帘聚焦当前乐句";
+        if (CommandRegistry::Register(Domain(), "RMF_PR_FOCUS_PHRASE", fitName, fit,
+                                      "聚焦当前乐句", "🎹  钢琴卷帘") > 0) ++actions;
+        if (CommandRegistry::Register(Domain(), "RMF_PR_FOCUS_PHRASE_MIDI", fitName, fit,
+                                      {}, {}, 32060) > 0) ++actions;
         if (CommandRegistry::Register(
                 ModDomain::Workflow,
                 "RMF_PR_DEFAULT_ZOOM_TOGGLE",
@@ -710,7 +806,16 @@ public:
     }
 
     void OnStateChanged(const StateSnapshot& state) override {
-        g_enabled.store(state.GetBool("mod_piano_roll_default_zoom_enabled", true), std::memory_order_release);
+        const bool next = IsEnabledInState(state);
+        const bool previous = g_enabled.exchange(next);
+        if (previous && !next) {
+            ReleaseLabels();
+            StopFit();
+            g_sessions.clear();
+        } else if (next && (!previous || g_sessions.empty())) {
+            // 共享上下文可能在 Mod 订阅前已经发现恢复的编辑器。
+            ObserveEditor({});
+        }
     }
 
     void Shutdown(bool /*isProcessTerminating*/) override {
@@ -729,6 +834,7 @@ public:
         if (postHook_ && plugin_register)
             plugin_register("-hookpostcommand2", reinterpret_cast<void*>(&OnPostCommand));
         postHook_ = false;
+        ReleaseLabels();
         StopFit();
         g_sessions.clear();
     }
